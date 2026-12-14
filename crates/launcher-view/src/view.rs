@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, DragMoveEvent,
+    AnyElement, AnyView, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, DragMoveEvent,
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, HoverListenerMode, Hsla, Image,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
@@ -30,7 +30,7 @@ use crate::icons::{
 };
 use crate::model::{
     BrandMenuAction, ItemMenuAction, LauncherContext, LauncherData, LauncherEvent, LauncherItem,
-    SearchOutcome,
+    PanelState, SearchOutcome,
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, FIRST_NOTE_HEIGHT, GROUP_GAP,
@@ -57,12 +57,18 @@ struct FieldMetrics {
     boundaries: Vec<(usize, f32)>,
 }
 
+/// 面板顶栏高度；返回按钮、名称与关闭按钮共用同一几何，验收点击坐标可直接复用。
+pub const PANEL_TOPBAR_HEIGHT: f32 = 48.0;
+/// 嵌入式插件面板默认逻辑高度，受工作区最大高度约束。
+pub const PANEL_WINDOW_HEIGHT: f32 = 600.0;
+
 /// 启动器视图实体；宿主通过公开方法喂入真实数据，并订阅 `LauncherEvent` 执行动作。
 pub struct LauncherView {
     controller: LauncherController,
     focus_handle: FocusHandle,
     field_metrics: Rc<RefCell<FieldMetrics>>,
     drag_generation: u64,
+    panel: Option<PanelState>,
     _activation_subscription: Option<gpui_kit::Subscription>,
 }
 
@@ -76,6 +82,7 @@ impl LauncherView {
             focus_handle: cx.focus_handle(),
             field_metrics: Rc::new(RefCell::new(FieldMetrics::default())),
             drag_generation: 0,
+            panel: None,
             _activation_subscription: None,
         }
     }
@@ -208,9 +215,70 @@ impl LauncherView {
         self.finish(cx);
     }
 
+    /// 显示嵌入式插件面板；启动器控制器状态（查询、选中、展开、滚动）保持不动。
+    ///
+    /// 面板实体由宿主创建并传入类型擦除句柄；视图只负责标题栏、返回与布局，不解析
+    /// 插件类型，也不接触宿主通道或插件代码。
+    pub fn show_panel(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: Option<String>,
+        view: AnyView,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel = Some(PanelState {
+            title: title.into(),
+            subtitle,
+            view,
+        });
+        cx.notify();
+    }
+
+    /// 关闭嵌入式面板，回到启动器原有查询/选中/展开/滚动状态。
+    pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        if self.panel.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 当前是否显示嵌入式插件面板。
+    pub fn panel_active(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    /// 当前面板标题，供宿主/验收确认打开的是请求插件。
+    pub fn panel_title(&self) -> Option<&str> {
+        self.panel.as_ref().map(|panel| panel.title.as_str())
+    }
+
+    /// 当前面板副标题（通常是插件标识/命令）。
+    pub fn panel_subtitle(&self) -> Option<&str> {
+        self.panel
+            .as_ref()
+            .and_then(|panel| panel.subtitle.as_deref())
+    }
+
+    /// 当前面板期望窗口高度；适配器与渲染阶段共用同一数值。
+    pub fn panel_window_height(&self) -> f32 {
+        self.controller
+            .max_window_height()
+            .clamp(crate::theme::MIN_WINDOW_HEIGHT, PANEL_WINDOW_HEIGHT)
+    }
+
+    /// 等价于点击面板顶栏返回按钮：发出返回意图，由宿主关闭面板并恢复焦点。
+    pub fn request_panel_back(&mut self, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            cx.emit(LauncherEvent::PanelBackRequested);
+        }
+    }
+
     /// 当前逻辑宽度下的期望窗口逻辑尺寸，供适配器打开/调整真实窗口。
     pub fn desired_window_height(&self) -> f32 {
-        self.controller.layout().height
+        if self.panel.is_some() {
+            self.panel_window_height()
+        } else {
+            self.controller.layout().height
+        }
     }
 
     /// 当前面板默认宽度。
@@ -274,8 +342,23 @@ impl LauncherView {
         }
     }
 
-    /// 键盘事件入口：把 GPUI 修饰键和键名交给状态机，并阻止已消费事件继续传播。
+    /// 键盘事件入口：面板模式下只截获 Esc 返回，其余按键留给面板内嵌视图处理，
+    /// 避免插件输入被启动器查询状态机误消费。
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            let modifiers = event.keystroke.modifiers;
+            if event.keystroke.key == "escape"
+                && !modifiers.control
+                && !modifiers.alt
+                && !modifiers.shift
+                && !modifiers.platform
+            {
+                cx.emit(LauncherEvent::PanelBackRequested);
+                cx.stop_propagation();
+                window.invalidate_character_coordinates();
+            }
+            return;
+        }
         let modifiers = event.keystroke.modifiers;
         let chord = KeyChord {
             key: event.keystroke.key.clone(),
@@ -538,10 +621,11 @@ impl Render for LauncherView {
         let groups = self.controller.build_groups();
         let layout = self.controller.layout_for(&groups);
         let theme = ThemePalette::for_kind(self.controller.theme());
+        let target_height = self.desired_window_height();
         let width_mismatch = (viewport.width.as_f32() - layout.width).abs() > 0.5;
-        let height_mismatch = (viewport.height.as_f32() - layout.height).abs() > 0.5;
+        let height_mismatch = (viewport.height.as_f32() - target_height).abs() > 0.5;
         if width_mismatch || height_mismatch {
-            let target = size(px(layout.width), px(layout.height));
+            let target = size(px(layout.width), px(target_height));
             window.on_next_frame(move |window, _cx| {
                 let current = window.viewport_size();
                 if (current.width.as_f32() - target.width.as_f32()).abs() > 0.5
@@ -551,7 +635,11 @@ impl Render for LauncherView {
                 }
             });
         }
-        self.build_root(layout, groups, theme, cx)
+        if self.panel.is_some() {
+            self.build_panel_root(theme, cx)
+        } else {
+            self.build_root(layout, groups, theme, cx)
+        }
     }
 }
 
@@ -675,6 +763,104 @@ impl LauncherView {
                 },
             ))
             .children(children)
+            .into_any_element()
+    }
+
+    /// 面板外壳：顶栏提供返回、插件标题与关闭，下方嵌入真实插件视图。
+    ///
+    /// 根节点不在面板模式下抢占鼠标/键盘焦点，避免内嵌 NSH AppView 输入被启动器
+    /// 输入框偷走；返回动作统一交给宿主清理实例并恢复启动器焦点。
+    fn build_panel_root(&self, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(panel) = &self.panel else {
+            return div().into_any_element();
+        };
+        let back_button = div()
+            .id("runba-panel-back")
+            .size(px(30.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.hover))
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.request_panel_back(cx);
+            }))
+            .child(mono_icon("back", 15.0, theme.text2));
+        let close_button = div()
+            .id("runba-panel-close")
+            .size(px(30.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.hover))
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.request_panel_back(cx);
+            }))
+            .child(mono_icon("close", 13.0, theme.muted));
+        let mut title_block = div().min_w(px(0.0)).flex_1().flex().flex_col();
+        title_block = title_block.child(
+            div()
+                .font(ui_font(600.0))
+                .text_size(px(13.0))
+                .text_color(theme.text)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(panel.title.clone()),
+        );
+        if let Some(subtitle) = &panel.subtitle {
+            title_block = title_block.child(
+                div()
+                    .font(ui_font(450.0))
+                    .text_size(px(10.5))
+                    .text_color(theme.muted)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(subtitle.clone()),
+            );
+        }
+        let panel_view = panel.view.clone();
+        div()
+            .id("runba-panel-root")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(RADIUS_WINDOW))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.win_bottom)
+            .font(ui_font(450.0))
+            .text_color(theme.text)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(PANEL_TOPBAR_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .bg(theme.card)
+                    .child(back_button)
+                    .child(title_block)
+                    .child(close_button),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(panel_view),
+            )
             .into_any_element()
     }
 

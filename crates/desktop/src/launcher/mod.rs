@@ -9,16 +9,25 @@
 
 mod backend;
 mod integration;
+mod panel;
+mod plugins;
 mod runtime;
+mod settings_host;
 mod state;
 #[cfg(unix)]
 mod unix_platform;
 
-pub use integration::{NoPlugins, PluginIntegration};
+pub use integration::{
+    HostAction, InstantCallback, NoPlugins, PluginCallCallback, PluginCallResult, PluginCommand,
+    PluginIntegration,
+};
+pub use panel::{PanelHost, PanelOpenOptions};
+pub use plugins::LivePlugins;
 pub use runtime::{
     LauncherRunOutcome, LauncherRuntime, LauncherShutdown, LauncherStartOptions, LauncherTick,
     run_gui_session,
 };
+pub use settings_host::DesktopSettingsHost;
 pub use state::{
     LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, LauncherHistoryEvent, LauncherPersistedState,
     MAX_HISTORY_EVENTS, MAX_PINNED_ITEMS, MAX_RECENT_ITEMS, MAX_SUGGESTED_APPS,

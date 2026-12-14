@@ -1,0 +1,35 @@
+# @author kongweiguang
+
+[package]
+name = "runba-plugin-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+description = "Runba P14 宿主安装桥：组合 P11 管理与 P12/P13 运行时的可复用宿主引擎与 NDJSON 桥"
+
+[lib]
+name = "runba_plugin_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "runba-plugin-host"
+path = "src/bin/runba-plugin-host.rs"
+
+[dependencies]
+runba-application = { path = "../application" }
+runba-contracts = { path = "../contracts" }
+runba-infrastructure = { path = "../infrastructure" }
+runba-nsh-runtime = { path = "../nsh-runtime" }
+runba-plugin-manager = { path = "../plugin-manager" }
+runba-script-runtime = { path = "../script-runtime" }
+base64.workspace = true
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2.workspace = true
+ureq = "3"
+url.workspace = true
+
+[dev-dependencies]
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

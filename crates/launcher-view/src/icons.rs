@@ -108,6 +108,7 @@ pub fn mono_svg(name: &str) -> String {
         "search" => r#"<circle cx="10.5" cy="10.5" r="6.2"/><path d="M15.2 15.2L20 20"/>"#,
         "close" => r#"<path d="M6 6l12 12M18 6L6 18"/>"#,
         "chevron-right" => r#"<path d="M9 5l7 7-7 7"/>"#,
+        "back" => r#"<path d="M19 12H5M11 6l-6 6 6 6"/>"#,
         "chevron-down" => r#"<path d="M5 9l7 7 7-7"/>"#,
         "gear" => {
             r#"<circle cx="12" cy="12" r="3.1"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.9 1.9M16.6 16.6l1.9 1.9M18.5 5.5l-1.9 1.9M7.4 16.6l-1.9 1.9"/>"#

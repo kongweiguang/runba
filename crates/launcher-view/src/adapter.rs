@@ -430,12 +430,14 @@ impl GpuiLauncherDriver {
             return;
         };
         let layout = cx.update(|app| self.view.read(app).controller().layout());
+        let logical_height = cx.update(|app| self.view.read(app).desired_window_height());
         let scale = (placement.dpi.max(96) as f32) / 96.0;
         let work_bottom = placement
             .work_area
             .y
             .saturating_add(placement.work_area.height);
-        let height = ((layout.height * scale).round() as i32)
+        let _ = layout;
+        let height = ((logical_height * scale).round() as i32)
             .min(work_bottom.saturating_sub(placement.rect.y))
             .max(1);
         let width = placement.rect.width.max(1);

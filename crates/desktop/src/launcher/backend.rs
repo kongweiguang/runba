@@ -23,12 +23,15 @@ use runba_infrastructure::{
     DiagnosticField, DiagnosticLevel, LogConfig, SqliteConfig, StorageError, StoragePaths,
     StorageService,
 };
-use runba_launcher_view::{IconSpec, LauncherData, LauncherEvent, LauncherItem, SearchOutcome};
+use runba_launcher_view::{
+    IconSpec, InstantResult, LauncherContext, LauncherData, LauncherEvent, LauncherItem,
+    SearchOutcome,
+};
 use runba_platform::{HotkeyState, SessionStatus};
 use runba_search::{QuerySession, SearchEngine, SearchError};
 use tokio::runtime::Handle;
 
-use super::integration::PluginIntegration;
+use super::integration::{PluginCallResult, PluginCommand, PluginIntegration};
 use super::state::{
     LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, LauncherPersistedState, build_catalog,
     build_launcher_data, convert_search_outcome, patch_search_icons,
@@ -51,6 +54,7 @@ pub(super) enum ViewUpdate {
         reason: String,
     },
     ClearError,
+    ClearContext,
     ContextMatches(Vec<LauncherItem>),
 }
 
@@ -101,6 +105,16 @@ pub(super) enum UiMessage {
     },
     PersistFinished {
         result: Result<(), String>,
+    },
+    PluginFinished {
+        item_id: String,
+        query: String,
+        result: PluginCallResult,
+    },
+    InstantFinished {
+        query: String,
+        generation: u64,
+        instant: Option<InstantResult>,
     },
 }
 
@@ -172,6 +186,19 @@ fn drain_messages(queue: &MessageQueue) -> Vec<UiMessage> {
     guard.drain(..).collect()
 }
 
+/// 从拖入/粘贴上下文中找出本地 `.runba` 包路径；只读扩展名，不读取内容。
+fn plugin_package_from_context(context: &LauncherContext) -> Option<std::path::PathBuf> {
+    context
+        .origin_paths
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("runba"))
+        })
+}
+
 /// 存储错误投影成单行可恢复文本；包含稳定类别与恢复说明，不包含设置值或用户输入。
 fn storage_error_text(error: &StorageError) -> String {
     format!(
@@ -190,6 +217,7 @@ async fn initialize_services(
     handle: Handle,
     paths: StoragePaths,
     index_config: IndexConfig,
+    integration: Arc<dyn PluginIntegration>,
 ) -> Result<InitReadyPayload, (&'static str, String)> {
     let storage = StorageService::open(
         handle.clone(),
@@ -234,6 +262,17 @@ async fn initialize_services(
             format!("{}（{}）", error.message(), error.kind().as_str()),
         )
     })?;
+    let plugin_handle = handle.clone();
+    let plugin_storage = storage.clone();
+    let plugin_paths = paths.clone();
+    let plugin_integration = Arc::clone(&integration);
+    handle
+        .spawn_blocking(move || {
+            plugin_integration.initialize_services(plugin_handle, plugin_storage, plugin_paths)
+        })
+        .await
+        .map_err(|error| ("plugins", format!("插件宿主后台任务异常终止：{error}")))?
+        .map_err(|reason| ("plugins", reason))?;
     let mut engine = SearchEngine::new();
     engine.sync_app_index(&index);
     state.apply_to_engine(&mut engine);
@@ -264,6 +303,8 @@ pub(super) struct LauncherBackend {
     loaded_icons: HashMap<String, IconSpec>,
     icon_requested: HashSet<String>,
     context_matches: Vec<LauncherItem>,
+    current_context: Option<LauncherContext>,
+    plugin_commands: HashMap<String, PluginCommand>,
     query_session: QuerySession,
     current_query: String,
     current_search: Option<SearchOutcome>,
@@ -277,6 +318,9 @@ pub(super) struct LauncherBackend {
     refresh_gate: Arc<tokio::sync::Mutex<()>>,
     refresh_sequence: Arc<std::sync::atomic::AtomicU64>,
     applied_refresh_sequence: u64,
+    instant_generation: u64,
+    pending_instant: Option<(u64, String, InstantResult)>,
+    history_enabled: bool,
     persist_tx: Option<tokio::sync::mpsc::UnboundedSender<PersistCommand>>,
     last_persist_error: Option<String>,
     launch_inflight: bool,
@@ -313,6 +357,8 @@ impl LauncherBackend {
             loaded_icons: HashMap::new(),
             icon_requested: HashSet::new(),
             context_matches: Vec::new(),
+            current_context: None,
+            plugin_commands: HashMap::new(),
             query_session: QuerySession::new(),
             current_query: String::new(),
             current_search: None,
@@ -326,6 +372,9 @@ impl LauncherBackend {
             refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
             refresh_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             applied_refresh_sequence: 0,
+            instant_generation: 0,
+            pending_instant: None,
+            history_enabled: true,
             persist_tx: None,
             last_persist_error: None,
             launch_inflight: false,
@@ -349,8 +398,9 @@ impl LauncherBackend {
         let paths = self.storage_paths.clone();
         let config = self.index_config.clone();
         let queue = self.queue.clone();
+        let integration = Arc::clone(&self.integration);
         handle.spawn(async move {
-            let result = initialize_services(task_handle, paths, config).await;
+            let result = initialize_services(task_handle, paths, config, integration).await;
             match result {
                 Ok(payload) => send_message(&queue, UiMessage::InitReady(Box::new(payload))),
                 Err((component, reason)) => {
@@ -423,6 +473,16 @@ impl LauncherBackend {
             self.current_error_item = None;
         }
         self.view_updates.push_back(update);
+    }
+
+    /// 运行时层宿主错误（插件中心/设置窗口启动失败等）进入统一错误卡。
+    pub(super) fn report_host_error(
+        &mut self,
+        item_id: &str,
+        title: &str,
+        reason: impl Into<String>,
+    ) {
+        self.emit_error(item_id, Some(title), reason.into());
     }
 
     /// 推送可恢复错误卡；标题为空时由视图按条目 ID 回退。
@@ -563,9 +623,73 @@ impl LauncherBackend {
         }
     }
 
+    /// 以当前插件命令刷新 P08 命令索引、目录条目、固定/最近与界面数据。
+    ///
+    /// 安装、禁用、升级、卸载或启停后都走这里：旧命令从搜索和目录消失，被移除的
+    /// 最近/固定引用同步清理并持久化；仍活动的命令保留选中与图标字段，不重编宿主。
+    pub(super) fn reload_plugin_commands(&mut self) {
+        let commands = self.integration.commands();
+        let new_ids: HashSet<String> = commands.iter().map(|cmd| cmd.item.id.clone()).collect();
+        let removed: Vec<String> = self
+            .catalog
+            .keys()
+            .filter(|id| !id.starts_with("app:") && !new_ids.contains(*id))
+            .cloned()
+            .collect();
+        if let Some(engine) = &self.engine {
+            let mut guard = engine
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = guard.replace_commands(
+                commands
+                    .iter()
+                    .map(|command| command.search.clone())
+                    .collect(),
+            );
+        }
+        self.rebuild_catalog();
+        for id in &removed {
+            self.catalog.remove(id);
+            self.loaded_icons.remove(id);
+            self.icon_requested.remove(id);
+        }
+        for command in &commands {
+            self.catalog
+                .insert(command.item.id.clone(), command.item.clone());
+            self.icon_requested.insert(command.item.id.clone());
+        }
+        self.plugin_commands = commands
+            .into_iter()
+            .map(|command| (command.item.id.clone(), command))
+            .collect();
+        if !removed.is_empty() {
+            let refs: Vec<&str> = removed.iter().map(String::as_str).collect();
+            if self.state.remove_items(refs) {
+                self.persist_state();
+            }
+        }
+        self.rebuild_and_push_data();
+        if self.current_query.trim().is_empty() {
+            self.instant_generation = self.instant_generation.wrapping_add(1);
+            self.integration.cancel_instant();
+        } else {
+            let query = self.current_query.clone();
+            self.start_search(&query);
+        }
+    }
+
     /// 生成并推送首页数据；同时按当前可见条目触发懒图标加载。
     fn rebuild_and_push_data(&mut self) {
-        let data = build_launcher_data(&self.state, &self.catalog, &self.context_matches);
+        let data = if self.history_enabled {
+            build_launcher_data(&self.state, &self.catalog, &self.context_matches)
+        } else {
+            // 关闭历史保留时只隐藏最近使用/首次推荐中的历史痕迹，不改动已保存数据；
+            // 固定项仍按用户显式选择保留。
+            let mut filtered = self.state.clone();
+            filtered.recent_ids.clear();
+            filtered.history.clear();
+            build_launcher_data(&filtered, &self.catalog, &self.context_matches)
+        };
         self.schedule_icons_from_data(&data);
         self.push_update(ViewUpdate::Data(data));
     }
@@ -636,9 +760,15 @@ impl LauncherBackend {
     }
 
     /// 提交一次 P08 查询并把结果带回主线程；新查询会取消旧令牌并推进代次。
+    ///
+    /// 同时推进即时计算代次并取消上一轮后台命令，迟到结果不会覆盖当前查询。
     fn start_search(&mut self, query: &str) {
         let trimmed = query.trim();
         self.current_query = trimmed.to_owned();
+        self.instant_generation = self.instant_generation.wrapping_add(1);
+        self.pending_instant = None;
+        let generation = self.instant_generation;
+        self.integration.cancel_instant();
         if trimmed.is_empty() {
             self.query_session.cancel_current();
             self.current_search = None;
@@ -661,6 +791,22 @@ impl LauncherBackend {
             };
             send_message(&queue, UiMessage::SearchFinished { outcome });
         });
+        let query_owned = trimmed.to_owned();
+        let queue = self.queue.clone();
+        self.integration.start_instant(
+            trimmed,
+            generation,
+            Box::new(move |result_generation, instant| {
+                send_message(
+                    &queue,
+                    UiMessage::InstantFinished {
+                        query: query_owned,
+                        generation: result_generation,
+                        instant,
+                    },
+                );
+            }),
+        );
     }
 
     /// 处理视图转发来的用户事件；所有外部动作都通过共享执行器和平台外壳完成。
@@ -678,6 +824,17 @@ impl LauncherBackend {
             }
             LauncherEvent::ContextChanged { context } => match context {
                 Some(context) => {
+                    if let Some(path) = plugin_package_from_context(&context) {
+                        // 拖入 .runba 不当作普通文件上下文，也不把路径发给插件；
+                        // 直接打开插件中心进入本地来源预检与显式确认。
+                        self.current_context = None;
+                        self.integration.open_plugin_package(path);
+                        self.context_matches.clear();
+                        self.push_update(ViewUpdate::ClearContext);
+                        self.push_update(ViewUpdate::ContextMatches(Vec::new()));
+                        return;
+                    }
+                    self.current_context = Some(context.clone());
                     let matches = self.integration.context_matches(&context);
                     self.context_matches = matches.clone();
                     self.schedule_icons_from_data(&LauncherData {
@@ -687,6 +844,7 @@ impl LauncherBackend {
                     self.push_update(ViewUpdate::ContextMatches(matches));
                 }
                 None => {
+                    self.current_context = None;
                     self.context_matches.clear();
                     self.push_update(ViewUpdate::ContextMatches(Vec::new()));
                 }
@@ -700,18 +858,22 @@ impl LauncherBackend {
                 if self.launch_inflight {
                     return;
                 }
-                match self
-                    .integration
-                    .execute_instant(&expression, &result, &open)
-                {
-                    Ok(()) => {
-                        let query = self.current_query.clone();
-                        self.record_successful_launch(&open.id, query, shell);
-                    }
-                    Err(reason) => {
-                        self.emit_error(&open.id, Some(&open.title), reason);
-                    }
-                }
+                self.launch_inflight = true;
+                let queue = self.queue.clone();
+                let item_id = open.id.clone();
+                let query = self.current_query.clone();
+                let callback = Box::new(move |call_result| {
+                    send_message(
+                        &queue,
+                        UiMessage::PluginFinished {
+                            item_id,
+                            query,
+                            result: call_result,
+                        },
+                    );
+                });
+                self.integration
+                    .execute_instant(&expression, &result, &open, callback);
             }
             LauncherEvent::CopyText { text, label } => {
                 self.integration.copy_text(&text, &label);
@@ -770,11 +932,12 @@ impl LauncherBackend {
                 self.quit_requested = true;
                 shell.request_quit();
             }
+            LauncherEvent::PanelBackRequested => {}
         }
     }
 
     /// 执行应用或插件条目；应用启动在共享阻塞池调用 P07，成功后记录历史并隐藏。
-    fn execute_item(&mut self, item: &LauncherItem, shell: &mut dyn HostShell) {
+    fn execute_item(&mut self, item: &LauncherItem, _shell: &mut dyn HostShell) {
         if self.launch_inflight {
             return;
         }
@@ -818,48 +981,146 @@ impl LauncherBackend {
             });
             return;
         }
-        match self.integration.execute(item) {
-            Ok(()) => {
-                let query = self.current_query.clone();
-                self.record_successful_launch(&item.id, query, shell);
-            }
-            Err(reason) => self.emit_error(&item.id, Some(&item.title), reason),
-        }
+        let context = self.current_context.clone();
+        let query = self.current_query.clone();
+        self.start_plugin_execute(item, context, &query);
     }
 
     /// 成功启动后的统一收尾：记录学习、重排当前查询、持久化并让启动器无焦点恢复地隐藏。
+    ///
+    /// `hide_for_launch=false` 用于嵌入式插件面板：面板已经显示在同一窗口，不能把
+    /// 窗口隐藏，但仍要记录历史/最近与刷新搜索排序。
     fn record_successful_launch(
         &mut self,
         item_id: &str,
         query: String,
         shell: &mut dyn HostShell,
+        hide_for_launch: bool,
     ) {
         let query_trimmed = query.trim();
         let query_option = (!query_trimmed.is_empty()).then_some(query_trimmed);
-        self.state.record_launch(item_id, query_option);
-        if let Some(engine) = &self.engine {
-            let mut guard = engine
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let id = ItemId(item_id.to_owned());
-            match query_option {
-                Some(query) => guard.record_selection(&id, query),
-                None => guard.record_use(&id),
+        if self.history_enabled {
+            self.state.record_launch(item_id, query_option);
+            if let Some(engine) = &self.engine {
+                let mut guard = engine
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let id = ItemId(item_id.to_owned());
+                match query_option {
+                    Some(query) => guard.record_selection(&id, query),
+                    None => guard.record_use(&id),
+                }
             }
+            self.persist_state();
         }
-        self.persist_state();
         self.push_update(ViewUpdate::ClearError);
         self.rebuild_and_push_data();
         if !self.current_query.trim().is_empty() {
             let query = self.current_query.clone();
             self.start_search(&query);
         }
-        if let Err(error) = shell.hide_for_launch() {
+        if hide_for_launch && let Err(error) = shell.hide_for_launch() {
             self.emit_error(
                 HOST_WINDOW_ERROR_ID,
                 Some("启动器窗口"),
                 format!("启动成功但隐藏窗口失败：{error}"),
             );
+        }
+    }
+
+    /// 供宿主动作（如插件中心“立即使用”）从主线程发起一次插件命令执行。
+    pub(super) fn start_plugin_execute(
+        &mut self,
+        item: &LauncherItem,
+        context: Option<LauncherContext>,
+        query: &str,
+    ) {
+        if self.launch_inflight {
+            return;
+        }
+        self.launch_inflight = true;
+        let queue = self.queue.clone();
+        let item_id = item.id.clone();
+        let query = query.to_owned();
+        let callback_query = query.clone();
+        let callback = Box::new(move |result| {
+            send_message(
+                &queue,
+                UiMessage::PluginFinished {
+                    item_id,
+                    query: callback_query,
+                    result,
+                },
+            );
+        });
+        self.integration
+            .start_execute(item, context.as_ref(), query.as_str(), callback);
+    }
+
+    /// 把 P21 设置页编辑的别名同步到 P10 状态与 P08 搜索引擎。
+    ///
+    /// 设置页是别名编辑权威源：不在新列表中的旧别名会被清除，空列表不会静默
+    /// 保留旧编辑结果；未就绪时仍更新持久状态，等待索引初始化后重放。
+    pub(super) fn apply_settings_aliases(&mut self, aliases: &[runba_settings_view::AliasBinding]) {
+        let desired: std::collections::BTreeMap<String, String> = aliases
+            .iter()
+            .map(|binding| (binding.item_id.clone(), binding.alias.clone()))
+            .collect();
+        let old_ids: Vec<String> = self.state.aliases.keys().cloned().collect();
+        let mut changed = false;
+        for id in old_ids {
+            if !desired.contains_key(&id) {
+                if self.state.set_alias(&id, None) {
+                    changed = true;
+                }
+                if let Some(engine) = &self.engine {
+                    let mut guard = engine
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.clear_alias(&ItemId(id));
+                }
+            }
+        }
+        for (id, alias) in desired {
+            if self.state.set_alias(&id, Some(&alias)) {
+                changed = true;
+            }
+            if let Some(engine) = &self.engine {
+                let mut guard = engine
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = guard.set_alias(&ItemId(id), &alias);
+            }
+        }
+        if changed {
+            self.persist_state();
+        }
+        if !self.current_query.trim().is_empty() {
+            let query = self.current_query.clone();
+            self.start_search(&query);
+        } else {
+            self.rebuild_and_push_data();
+        }
+    }
+
+    /// 应用隐私页“保留搜索历史”开关：关闭后停止写入并隐藏最近使用，不删除已有数据。
+    pub(super) fn set_history_enabled(&mut self, enabled: bool) {
+        if self.history_enabled == enabled {
+            return;
+        }
+        self.history_enabled = enabled;
+        self.rebuild_and_push_data();
+    }
+
+    /// P21 清除历史成功后同步清空内存状态，避免后续持久化用旧快照覆盖清空结果。
+    pub(super) fn clear_history_in_memory(&mut self) {
+        self.state.recent_ids.clear();
+        self.state.history.clear();
+        self.persist_state();
+        self.rebuild_and_push_data();
+        if !self.current_query.trim().is_empty() {
+            let query = self.current_query.clone();
+            self.start_search(&query);
         }
     }
 
@@ -1124,15 +1385,10 @@ impl LauncherBackend {
             UiMessage::InitFailed { component, reason } => {
                 self.initializing = false;
                 self.startup_error_shown = true;
-                let title = if component == "storage" {
-                    "本地数据"
-                } else {
-                    "应用索引"
-                };
-                let label = if component == "storage" {
-                    "本地存储"
-                } else {
-                    "应用索引"
+                let (title, label) = match component {
+                    "storage" => ("本地数据", "本地存储"),
+                    "plugins" => ("插件宿主", "插件宿主"),
+                    _ => ("应用索引", "应用索引"),
                 };
                 self.emit_error(
                     STARTUP_ERROR_ID,
@@ -1153,7 +1409,13 @@ impl LauncherBackend {
                 if let Ok(outcome) = outcome
                     && let Ok(accepted) = self.query_session.accept(outcome)
                 {
-                    let converted = convert_search_outcome(&accepted, &self.catalog);
+                    let mut converted = convert_search_outcome(&accepted, &self.catalog);
+                    if let Some((generation, cached_query, instant)) = &self.pending_instant
+                        && *generation == self.instant_generation
+                        && cached_query == &converted.query
+                    {
+                        converted.instant = Some(instant.clone());
+                    }
                     self.current_search = Some(converted.clone());
                     self.schedule_icons_from_search(&converted);
                     self.push_update(ViewUpdate::Search(converted));
@@ -1180,7 +1442,7 @@ impl LauncherBackend {
             } => {
                 self.launch_inflight = false;
                 match result {
-                    Ok(_) => self.record_successful_launch(&item_id, query, shell),
+                    Ok(_) => self.record_successful_launch(&item_id, query, shell, true),
                     Err(error) => {
                         self.spawn_diagnostic(
                             DiagnosticLevel::Warn,
@@ -1228,6 +1490,57 @@ impl LauncherBackend {
                     );
                 }
             }
+            UiMessage::PluginFinished {
+                item_id,
+                query,
+                result,
+            } => {
+                self.launch_inflight = false;
+                match result {
+                    PluginCallResult::Completed { hide_for_launch } => {
+                        self.record_successful_launch(&item_id, query, shell, hide_for_launch);
+                    }
+                    PluginCallResult::Failed { title, reason } => {
+                        self.spawn_diagnostic(
+                            DiagnosticLevel::Warn,
+                            "plugin-execute-failed",
+                            vec![DiagnosticField::redacted("item_id")],
+                        );
+                        let fallback_title =
+                            self.catalog.get(&item_id).map(|item| item.title.clone());
+                        let title = title.or(fallback_title);
+                        self.emit_error(&item_id, title.as_deref(), reason);
+                    }
+                }
+            }
+            UiMessage::InstantFinished {
+                query,
+                generation,
+                instant,
+            } => {
+                if generation != self.instant_generation
+                    || query != self.current_query.trim()
+                    || self.current_query.trim().is_empty()
+                {
+                    return;
+                }
+                if let Some(instant_value) = &instant {
+                    self.pending_instant = Some((generation, query.clone(), instant_value.clone()));
+                }
+                let Some(search) = self.current_search.as_mut() else {
+                    return;
+                };
+                if search.query != query {
+                    return;
+                }
+                let desired = instant.clone();
+                if search.instant == desired {
+                    return;
+                }
+                search.instant = desired;
+                let updated = search.clone();
+                self.push_update(ViewUpdate::Search(updated));
+            }
         }
     }
 
@@ -1236,15 +1549,11 @@ impl LauncherBackend {
         let InitReadyPayload {
             storage,
             index,
-            mut engine,
+            engine,
             state,
             report,
             parse_warning,
         } = payload;
-        let commands = self.integration.commands();
-        if !commands.is_empty() {
-            let _ = engine.replace_commands(commands);
-        }
         let index_count = report.entry_count;
         self.storage = Some(storage);
         self.index = Some(index);
@@ -1259,12 +1568,7 @@ impl LauncherBackend {
         }
         self.spawn_persist_writer();
         self.spawn_refresh_loop();
-        self.rebuild_catalog();
-        self.rebuild_and_push_data();
-        if !self.current_query.trim().is_empty() {
-            let query = self.current_query.clone();
-            self.start_search(&query);
-        }
+        self.reload_plugin_commands();
         if self.show_when_ready
             && !shell.status().visible
             && let Err(error) = shell.show()
@@ -2244,6 +2548,8 @@ mod tests {
             loaded_icons: HashMap::new(),
             icon_requested: HashSet::new(),
             context_matches: Vec::new(),
+            current_context: None,
+            plugin_commands: HashMap::new(),
             query_session: QuerySession::new(),
             current_query: String::new(),
             current_search: None,
@@ -2257,6 +2563,9 @@ mod tests {
             refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
             refresh_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             applied_refresh_sequence: 0,
+            instant_generation: 0,
+            pending_instant: None,
+            history_enabled: true,
             persist_tx: None,
             last_persist_error: None,
             launch_inflight: false,

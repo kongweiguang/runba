@@ -236,6 +236,7 @@ fn install_demo_host(cx: &mut App, view: &Entity<LauncherView>) -> Subscription 
                     );
                 });
             }
+            LauncherEvent::PanelBackRequested => {}
             LauncherEvent::HideRequested => {
                 println!("[demo] 隐藏窗口请求（演示退出）");
                 cx.quit();

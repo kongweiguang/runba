@@ -374,6 +374,7 @@ fn launcher_item_from_result(
     let mut converted = LauncherItem::from_contract(item);
     if let Some(host_item) = catalog.get(&converted.id) {
         converted.icon = host_item.icon.clone();
+        converted.accepts = host_item.accepts.clone();
         if converted.kind == ItemKind::Application {
             converted.target = host_item.target.clone();
         }
@@ -396,6 +397,7 @@ pub fn patch_search_icons(
     for item in &mut outcome.matches {
         if let Some(host_item) = catalog.get(&item.id) {
             item.icon = host_item.icon.clone();
+            item.accepts = host_item.accepts.clone();
         }
     }
 }

@@ -30,7 +30,7 @@ pub use controller::{
 };
 pub use model::{
     BrandMenuAction, ContextKind, IconSpec, InstantResult, ItemKind, ItemMenuAction, ItemSource,
-    LaunchError, LauncherContext, LauncherData, LauncherEvent, LauncherItem, SearchHit,
+    LaunchError, LauncherContext, LauncherData, LauncherEvent, LauncherItem, PanelState, SearchHit,
     SearchOutcome, TextHighlight,
 };
 pub use theme::{ThemeKind, ThemePalette};

@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use gpui_kit::AnyView;
 use serde::{Deserialize, Serialize};
 
 /// 条目种类，与 P03 契约 `ResultKind` 对齐。
@@ -495,6 +496,18 @@ fn is_image_name(name: &str) -> bool {
         .any(|extension| lower.ends_with(extension))
 }
 
+/// 可嵌入启动器窗口的插件面板状态。
+///
+/// 只保存标题与类型擦除的 GPUI 视图句柄，不在这里判断插件类型；NSH/脚本宿主
+/// 负责创建真实面板实体。面板打开期间启动器控制器状态保持不变，返回时无需重建
+/// 查询、选中、展开或滚动位置。
+#[derive(Clone)]
+pub struct PanelState {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub view: AnyView,
+}
+
 /// 宿主传给视图的完整数据快照。
 ///
 /// `search` 由宿主在收到 `QueryChanged` 后调用 `set_search_outcome` 填入；
@@ -606,6 +619,8 @@ pub enum LauncherEvent {
     HideRequested,
     /// 菜单选择退出 Runba。
     QuitRequested,
+    /// 面板顶栏返回按钮或 Esc 请求回到启动器，由宿主收口面板实例与焦点。
+    PanelBackRequested,
 }
 
 /// 宿主查询结果项在视图内的可见信息；用于测试与场景断言，不暴露内部状态机。

@@ -3535,6 +3535,7 @@ dependencies = [
  "accesskit 0.25.2",
  "accesskit_unix 0.24.2",
  "anyhow",
+ "as-raw-xcb-connection",
  "ashpd",
  "bytemuck",
  "calloop",
@@ -3563,7 +3564,10 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
+ "x11rb",
  "xkbcommon",
+ "zed-scap",
+ "zed-xim",
 ]
 
 [[package]]
@@ -7717,19 +7721,28 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "nsh-engine",
+ "nsh-platform-gpui",
  "runba-app-index",
  "runba-application",
  "runba-contracts",
  "runba-infrastructure",
  "runba-launcher-view",
+ "runba-nsh-runtime",
  "runba-platform",
+ "runba-plugin-center",
+ "runba-plugin-host",
+ "runba-plugin-manager",
  "runba-plugin-runtime",
+ "runba-script-runtime",
  "runba-search",
+ "runba-settings-view",
  "runba-ui",
  "serde",
  "serde_json",
  "tokio",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -7855,6 +7868,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "runba-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "runba-application",
+ "runba-contracts",
+ "runba-infrastructure",
+ "runba-nsh-runtime",
+ "runba-plugin-manager",
+ "runba-script-runtime",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "ureq",
+ "url",
+ "zip",
+]
+
+[[package]]
 name = "runba-plugin-manager"
 version = "0.1.0"
 dependencies = [
@@ -7902,6 +7935,27 @@ dependencies = [
  "runba-contracts",
  "runba-infrastructure",
  "unicode-normalization",
+]
+
+[[package]]
+name = "runba-settings-view"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "gpui-kit",
+ "image",
+ "runba-application",
+ "runba-contracts",
+ "runba-infrastructure",
+ "runba-launcher-view",
+ "runba-platform",
+ "runba-plugin-manager",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

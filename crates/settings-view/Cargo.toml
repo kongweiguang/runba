@@ -1,0 +1,48 @@
+# @author kongweiguang
+
+[package]
+name = "runba-settings-view"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba P21 设置与个性化：真实持久化服务、配置导入导出回滚、热键与插件权限以及独立 GPUI 窗口"
+build = "build.rs"
+
+[lib]
+name = "runba_settings_view"
+path = "src/lib.rs"
+
+[[example]]
+name = "p21_acceptance"
+path = "examples/p21_acceptance.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+runba-application.workspace = true
+runba-contracts = { path = "../contracts" }
+runba-infrastructure.workspace = true
+runba-launcher-view = { path = "../launcher-view" }
+runba-platform.workspace = true
+runba-plugin-manager = { path = "../plugin-manager" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+embed-resource = "3"

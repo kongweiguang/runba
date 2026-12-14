@@ -285,7 +285,7 @@ fn build_launcher_options(
     use runba_infrastructure::{StorageEnvironment, StoragePaths};
     use runba_launcher_view::ThemeKind;
 
-    use crate::launcher::{LauncherStartOptions, NoPlugins};
+    use crate::launcher::{LauncherStartOptions, LivePlugins};
 
     let (storage_paths, index_config, refresh_interval) = match isolated_root.as_deref() {
         Some(root) => {
@@ -330,7 +330,7 @@ fn build_launcher_options(
         index_config,
         refresh_interval,
         theme: ThemeKind::Dark,
-        integration: Arc::new(NoPlugins),
+        integration: Arc::new(LivePlugins::new()),
     })
 }
 

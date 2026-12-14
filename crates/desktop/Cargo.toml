@@ -21,23 +21,32 @@ path = "src/main.rs"
 futures.workspace = true
 # 桌面组合根直接装配 P07 索引、P08 搜索与 P09 GPUI 主窗口；路径依赖在根锁统一刷新。
 gpui-kit.workspace = true
+nsh-engine.workspace = true
+nsh-platform-gpui.workspace = true
 runba-app-index = { path = "../app-index" }
 runba-application.workspace = true
 runba-contracts = { path = "../contracts" }
 runba-infrastructure.workspace = true
 runba-launcher-view = { path = "../launcher-view" }
+runba-nsh-runtime = { path = "../nsh-runtime" }
 runba-platform.workspace = true
+runba-plugin-center = { path = "../plugin-center" }
+runba-plugin-host = { path = "../plugin-host" }
+runba-plugin-manager = { path = "../plugin-manager" }
 runba-plugin-runtime.workspace = true
 runba-search = { path = "../search" }
+runba-script-runtime = { path = "../script-runtime" }
+runba-settings-view = { path = "../settings-view" }
 runba-ui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-# P10 私有桌面验收示例需要把真实 GPUI 渲染帧读回 PNG；正式二进制不启用 test-support。
+# P10/P17 私有桌面验收示例需要把真实 GPUI 渲染帧读回 PNG；正式二进制不启用 test-support。
 gpui-kit = { workspace = true, features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 embed-resource = "3"
