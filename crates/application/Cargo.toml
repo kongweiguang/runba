@@ -1,0 +1,15 @@
+# @author kongweiguang
+
+[package]
+name = "runba-application"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 应用层：生命周期编排、端口定义、任务取消与超时"
+
+[dependencies]
+futures.workspace = true
+runba-domain.workspace = true
+
+[dev-dependencies]

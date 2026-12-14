@@ -1,0 +1,13 @@
+# @author kongweiguang
+
+[package]
+name = "runba-infrastructure"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 基础设施适配器：共享 Tokio 执行器、计时器和隔离工作目录"
+
+[dependencies]
+runba-application.workspace = true
+tokio.workspace = true

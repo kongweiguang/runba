@@ -1,0 +1,6 @@
+# @author kongweiguang
+
+[alias]
+# cargo xtask 只负责定位并运行纯 std 的 xtask 包；实际门禁由 xtask 逐条串行启动，
+# 不在 alias 里串接多条 cargo 命令，避免嵌套持有 Cargo 构建锁。
+xtask = "run --locked -p xtask --"

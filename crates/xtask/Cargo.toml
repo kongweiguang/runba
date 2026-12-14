@@ -1,0 +1,15 @@
+# @author kongweiguang
+
+[package]
+name = "xtask"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 工程任务入口（纯 std，不依赖第三方库）"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]

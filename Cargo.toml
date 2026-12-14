@@ -1,7 +1,19 @@
 # @author kongweiguang
 
 [workspace]
-members = ["crates/contracts", "crates/market-signature", "crates/p01-prototype"]
+members = [
+    "crates/contracts",
+    "crates/market-signature",
+    "crates/p01-prototype",
+    "crates/domain",
+    "crates/application",
+    "crates/platform",
+    "crates/infrastructure",
+    "crates/plugin-runtime",
+    "crates/ui",
+    "crates/desktop",
+    "crates/xtask",
+]
 resolver = "3"
 
 [workspace.package]
@@ -13,6 +25,7 @@ rust-version = "1.100.0"
 anyhow = "1"
 base64 = "0.22"
 ed25519-dalek = "=3.0.0"
+futures = "0.3"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast"] }
 log = "0.4"
 minisign-verify = "=0.3.0"
@@ -21,9 +34,16 @@ nsh-core = "=0.9.0"
 nsh-engine = "=0.9.0"
 nsh-platform-gpui = { version = "=0.9.0", default-features = false, features = ["js"] }
 regex = "1"
+runba-application = { path = "crates/application" }
+runba-domain = { path = "crates/domain" }
+runba-infrastructure = { path = "crates/infrastructure" }
+runba-platform = { path = "crates/platform" }
+runba-plugin-runtime = { path = "crates/plugin-runtime" }
+runba-ui = { path = "crates/ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "=0.11.3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
 url = "2"
 
 [profile.dev]

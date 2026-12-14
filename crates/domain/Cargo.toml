@@ -1,0 +1,11 @@
+# @author kongweiguang
+
+[package]
+name = "runba-domain"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 领域纯逻辑：宿主生命周期阶段与请求代次规则"
+
+[dependencies]

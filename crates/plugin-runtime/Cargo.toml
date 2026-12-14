@@ -1,0 +1,12 @@
+# @author kongweiguang
+
+[package]
+name = "runba-plugin-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 插件运行时生命周期与实例代次守卫"
+
+[dependencies]
+runba-application.workspace = true

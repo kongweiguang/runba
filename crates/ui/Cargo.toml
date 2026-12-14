@@ -1,0 +1,12 @@
+# @author kongweiguang
+
+[package]
+name = "runba-ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 界面呈现边界：错误原因、实际状态与恢复操作"
+
+[dependencies]
+runba-application.workspace = true

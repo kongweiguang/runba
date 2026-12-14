@@ -1,0 +1,12 @@
+# @author kongweiguang
+
+[package]
+name = "runba-platform"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 平台适配层：系统信息探测与后续平台能力入口"
+
+[dependencies]
+runba-application.workspace = true
