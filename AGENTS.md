@@ -39,7 +39,14 @@
 | Node | v24.18.0 / npm 11.16.0 / pnpm 10.33.0 | 供后续 SDK、CLI 与打包使用 |
 | Python | 3.14.5 | 目前无脚本依赖 |
 
-未验证：MSVC 链接器与 Windows SDK、GPUI/NSH 可构建性、macOS 与 Linux 工具链、真实窗口与性能基线。`core.autocrlf=true`（全局）下的换行策略也未决定，P00 未加 `.gitattributes`。
+## P01 运行时候选（2026-12-14）
+
+- 项目工具链锁定 **Rust 1.100.0**。计划中的 1.98.1 在 `gpui-pre-macros 0.3.16` 的 `trim_prefix_suffix` 处构建失败，1.100.0 实测可构建；原因和替代方案见 [P01 技术验证](docs/P01-技术验证.md)。
+- 依赖锁定 `gpui-kit 0.13.0`、`gpui-fast 0.1.22`、`nsh-platform-gpui 0.9.0`；实际 Windows 构建树只有一套 `gpui-fast` 应用类型，编译期测试固定该约束。
+- 原型从磁盘加载两版外置 JS 包，真实 GPUI/NSH 自测覆盖主题、中文文本输入、焦点恢复、逐名 host 拒绝、超时、热替换、迟到回调、坏包回退与释放；剪贴板允许/拒绝全部在 MemoryClipboard 的隔离 Headless 通道验证。命令见 [README](README.md)。
+- 尚未冻结协议、SDK、存储或插件安装事务；这些仍按 P03/P04/P06 进行。
+
+未验证：macOS 与 Linux 工具链、真实微软拼音输入法、性能基线。MSVC 链接器与 Windows SDK 已由 P01 实际构建验证；`core.autocrlf=true`（全局）下的换行策略也未决定，尚未加 `.gitattributes`。
 
 ## 数据与目录边界
 

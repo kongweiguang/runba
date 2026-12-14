@@ -1,0 +1,24 @@
+{
+  "name": "Runba P01 Fixture",
+  "id": "dev.runba.p01.fixture",
+  "version": "1.0.0",
+  "build": 1,
+  "capabilities": {
+    "clipboard": true,
+    "host": [
+      "hold",
+      "ready",
+      "pong",
+      "theme",
+      "submit",
+      "input.focus",
+      "input.blur",
+      "input.key",
+      "clipboard.ok",
+      "clipboard.denied",
+      "held",
+      "host-denied.result",
+      "not.granted"
+    ]
+  }
+}

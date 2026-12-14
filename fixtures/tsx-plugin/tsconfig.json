@@ -1,0 +1,7 @@
+{
+  "extends": "./.nsh/tsconfig.json",
+  "compilerOptions": {
+    "strict": true
+  },
+  "include": ["App.tsx"]
+}

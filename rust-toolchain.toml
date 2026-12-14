@@ -1,0 +1,6 @@
+# @author kongweiguang
+# P01 实测：1.98.1 无法编译 gpui-pre-macros 0.3.16；1.100.0 是首个可构建的稳定版本。
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

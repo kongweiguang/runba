@@ -1,3 +1,12 @@
+# @author kongweiguang
+
+# NSH 生成物：只提交宿主实际加载的 bundle.js。
+fixtures/tsx-plugin/.nsh/
+fixtures/tsx-plugin/dist/**/bundle.js.map
+fixtures/tsx-plugin/dist/**/bundle.nshc
+fixtures/tsx-plugin/dist/**/app.json
+fixtures/tsx-plugin/dist/**/capabilities.json
+
 # Rust 构建产物（workspace 各成员共享 target/，亦可能是子目录内独立 target/）
 **/target/
 *.rs.bk
