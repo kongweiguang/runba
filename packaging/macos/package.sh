@@ -58,7 +58,6 @@ STAGE=""
 APP_DIR=""
 PROMOTION_ACTIVE=0
 PROMOTION_BACKUP_DIR=""
-PROMOTION_BACKED_UP=""
 PROMOTION_INSTALLED=""
 ROLLBACK_INCOMPLETE=0
 
@@ -110,10 +109,12 @@ usage_error() {
 }
 
 # 退出清理：只删除本脚本在 OutDir 下创建的随机暂存目录；若发布中途退出或收到可捕获信号，
-# 先回滚已提升的产物组。回滚不完整时保留暂存与旧文件备份，绝不把旧版留在会被清理的位置。
+# 先回滚已提升的产物组。回滚期间忽略后续 INT/TERM/HUP，避免二次信号打断恢复；
+# 回滚不完整时保留暂存与旧文件备份，绝不把旧版留在会被清理的位置。
 cleanup() {
 	status=$?
 	trap - EXIT INT TERM HUP
+	trap '' INT TERM HUP
 	if [ "${PROMOTION_ACTIVE:-0}" = "1" ]; then
 		if ! rollback_promoted_group; then
 			ROLLBACK_INCOMPLETE=1
@@ -845,8 +846,9 @@ verify_published_group() {
 	return 0
 }
 
-# 发布失败时删除本次已提升的新文件并按逆序恢复备份旧文件；只触碰三个目标文件名，
-# 不删除 OutDir 中任何无关文件。回滚无法完成时保留备份目录并标记，交由 cleanup 保留现场。
+# 发布失败时删除本次已提升的新文件并对私有备份目录按固定目标逆序恢复旧文件；
+# 不依赖“mv 完成后的内存记账”，因此覆盖 mv 已完成但尚未记账时收到信号的窗口。
+# 只触碰三个目标文件名，不删除 OutDir 中任何无关文件；回滚无法完成时保留备份目录并标记。
 rollback_promoted_group() {
 	failed=0
 	for name in $(reverse_words "$PROMOTION_INSTALLED"); do
@@ -869,8 +871,11 @@ rollback_promoted_group() {
 		fi
 	done
 	if [ -n "$PROMOTION_BACKUP_DIR" ] && [ -d "$PROMOTION_BACKUP_DIR" ]; then
-		for name in $(reverse_words "$PROMOTION_BACKED_UP"); do
+		for name in $(reverse_words "$OUTPUT_LIST"); do
 			backup="$PROMOTION_BACKUP_DIR/$name"
+			if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
+				continue
+			fi
 			target="$OUT_DIR/$name"
 			if [ -L "$backup" ] || [ ! -f "$backup" ]; then
 				printf '[ERROR] 旧产物备份缺失或异常：%s\n' "$backup" >&2
@@ -887,11 +892,15 @@ rollback_promoted_group() {
 				failed=1
 			fi
 		done
+		leftover=$(find "$PROMOTION_BACKUP_DIR" ! -path "$PROMOTION_BACKUP_DIR" -print | sed -n '1,5p')
+		if [ -n "$leftover" ]; then
+			printf '[ERROR] 回滚后备项目录仍有意外残留：%s\n' "$leftover" >&2
+			failed=1
+		fi
 	fi
 	if [ "$failed" -eq 0 ]; then
 		printf '[p24m] 发布失败，已恢复旧版产物组\n' >&2
 		PROMOTION_INSTALLED=""
-		PROMOTION_BACKED_UP=""
 		PROMOTION_ACTIVE=0
 		return 0
 	fi
@@ -911,7 +920,6 @@ promote_outputs() {
 		die "无法创建旧产物备份目录"
 	fi
 	PROMOTION_BACKUP_DIR="$backup_dir"
-	PROMOTION_BACKED_UP=""
 	PROMOTION_INSTALLED=""
 	PROMOTION_ACTIVE=1
 	for name in $OUTPUT_LIST; do
@@ -923,7 +931,6 @@ promote_outputs() {
 			if ! mv "$target" "$backup_dir/$name"; then
 				die "备份旧产物失败：$name"
 			fi
-			PROMOTION_BACKED_UP="$PROMOTION_BACKED_UP $name"
 		fi
 	done
 	for name in $OUTPUT_LIST; do

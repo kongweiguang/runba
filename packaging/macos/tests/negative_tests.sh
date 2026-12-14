@@ -457,6 +457,15 @@ for arg in "$@"; do
 	prev=$last
 	last=$arg
 done
+real_mv=""
+if [ -x /usr/bin/mv ]; then
+	real_mv=/usr/bin/mv
+elif [ -x /bin/mv ]; then
+	real_mv=/bin/mv
+else
+	printf 'real mv unavailable\n' >&2
+	exit 127
+fi
 if [ -n "${FAKE_MV_FAIL_BASENAME:-}" ] && [ "$(basename "$last")" = "$FAKE_MV_FAIL_BASENAME" ] && [ "$(dirname "$last")" = "${FAKE_MV_OUT_DIR:-}" ]; then
 	if [ -n "${FAKE_MV_MARKER:-}" ] && [ ! -e "$FAKE_MV_MARKER" ]; then
 		: > "$FAKE_MV_MARKER"
@@ -464,14 +473,34 @@ if [ -n "${FAKE_MV_FAIL_BASENAME:-}" ] && [ "$(basename "$last")" = "$FAKE_MV_FA
 		exit 1
 	fi
 fi
-if [ -x /usr/bin/mv ]; then
-	exec /usr/bin/mv "$@"
+first_signal=0
+if [ -n "${FAKE_MV_SIGNAL:-}" ] && [ -n "${FAKE_MV_SIGNAL_MARKER:-}" ] && [ ! -e "$FAKE_MV_SIGNAL_MARKER" ] && [ "$(basename "$last")" = "${FAKE_MV_SIGNAL_BASENAME:-}" ]; then
+	phase_match=0
+	case "${FAKE_MV_SIGNAL_PHASE:-}" in
+		backup)
+			if [ "$(basename "$(dirname "$last")")" = "previous" ]; then phase_match=1; fi
+			;;
+		install)
+			if [ "$(dirname "$last")" = "${FAKE_MV_OUT_DIR:-}" ]; then
+				case "$(basename "$(dirname "$prev")")" in .runba-package.*) phase_match=1 ;; esac
+			fi
+			;;
+	esac
+	if [ "$phase_match" = "1" ]; then first_signal=1; fi
 fi
-if [ -x /bin/mv ]; then
-	exec /bin/mv "$@"
+if ! "$real_mv" "$@"; then
+	exit $?
 fi
-printf 'real mv unavailable\n' >&2
-exit 127
+if [ "$first_signal" = "1" ]; then
+	: > "$FAKE_MV_SIGNAL_MARKER"
+	kill "-${FAKE_MV_SIGNAL}" "$PPID" 2>/dev/null || true
+	exit 0
+fi
+if [ -n "${FAKE_MV_SECOND_SIGNAL:-}" ] && [ -n "${FAKE_MV_SECOND_SIGNAL_MARKER:-}" ] && [ ! -e "$FAKE_MV_SECOND_SIGNAL_MARKER" ] && [ "$(basename "$(dirname "$prev")")" = "previous" ] && [ "$(dirname "$last")" = "${FAKE_MV_OUT_DIR:-}" ]; then
+	: > "$FAKE_MV_SECOND_SIGNAL_MARKER"
+	kill "-${FAKE_MV_SECOND_SIGNAL}" "$PPID" 2>/dev/null || true
+fi
+exit 0
 SHIM
 cat > "$SHIMS/hdiutil" <<'SHIM'
 #!/usr/bin/env bash
@@ -647,6 +676,46 @@ check_failure "桩环境：无旧产物时注入失败清理半成品" 1 "写入
 	FAKE_MV_OUT_DIR="$OUT_RB_NEW" FAKE_MV_MARKER="$WORK/mv-rb-new.marker" \
 	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_NEW" 1.0.0 arm64
 assert_snapshot_equal "$OUT_RB_NEW" "$SNAP_RB_NEW" "无旧版回滚清除已提升半成品并保留无关文件"
+
+# 9b. 信号时序窗口：在备份 mv 已完成后、内存记账前注入 TERM；不依赖列表也须恢复旧版。
+OUT_SIG_BACKUP="$WORK/out-signal-backup"
+make_old_out "$OUT_SIG_BACKUP"
+SNAP_SIG_BACKUP=$(dir_snapshot "$OUT_SIG_BACKUP")
+check_failure "桩环境：备份 mv 完成瞬间收到 TERM 恢复旧版" 143 "已恢复旧版产物组" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 \
+	FAKE_MV_SIGNAL=TERM FAKE_MV_SIGNAL_PHASE=backup FAKE_MV_SIGNAL_BASENAME="$DMG_NAME" \
+	FAKE_MV_SIGNAL_MARKER="$WORK/mv-sig-backup.marker" \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_BACKUP" 1.0.0 arm64
+assert_snapshot_equal "$OUT_SIG_BACKUP" "$SNAP_SIG_BACKUP" "备份信号窗口恢复旧版与无关文件并清理暂存"
+
+OUT_SIG_INSTALL="$WORK/out-signal-install"
+make_old_out "$OUT_SIG_INSTALL"
+SNAP_SIG_INSTALL=$(dir_snapshot "$OUT_SIG_INSTALL")
+check_failure "桩环境：提升 mv 完成瞬间收到 TERM 恢复旧版" 143 "已恢复旧版产物组" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 \
+	FAKE_MV_SIGNAL=TERM FAKE_MV_SIGNAL_PHASE=install FAKE_MV_SIGNAL_BASENAME="$DMG_NAME" \
+	FAKE_MV_OUT_DIR="$OUT_SIG_INSTALL" FAKE_MV_SIGNAL_MARKER="$WORK/mv-sig-install.marker" \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_INSTALL" 1.0.0 arm64
+assert_snapshot_equal "$OUT_SIG_INSTALL" "$SNAP_SIG_INSTALL" "提升信号窗口移除新文件并恢复旧版与无关文件"
+
+OUT_SIG_RECOVERY="$WORK/out-signal-recovery"
+make_old_out "$OUT_SIG_RECOVERY"
+SNAP_SIG_RECOVERY=$(dir_snapshot "$OUT_SIG_RECOVERY")
+check_failure "桩环境：恢复期间再次收到 TERM 不中断回滚" 143 "已恢复旧版产物组" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 \
+	FAKE_MV_SIGNAL=TERM FAKE_MV_SIGNAL_PHASE=backup FAKE_MV_SIGNAL_BASENAME="$DMG_NAME" \
+	FAKE_MV_SIGNAL_MARKER="$WORK/mv-sig-recovery.marker" \
+	FAKE_MV_SECOND_SIGNAL=TERM FAKE_MV_SECOND_SIGNAL_MARKER="$WORK/mv-sig-recovery-second.marker" \
+	FAKE_MV_OUT_DIR="$OUT_SIG_RECOVERY" \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_RECOVERY" 1.0.0 arm64
+assert_snapshot_equal "$OUT_SIG_RECOVERY" "$SNAP_SIG_RECOVERY" "恢复期二次信号未打断回滚且旧版与无关文件完整"
+if [ -e "$WORK/mv-sig-recovery-second.marker" ]; then
+	record_pass "恢复期二次 TERM 已实际注入"
+else
+	CASE_OUT=""
+	CASE_ERR=""
+	record_fail "恢复期二次 TERM 未注入"
+fi
 
 # 10. 只读图标源在整个测试与打包脚本执行后保持原字节不变。
 ICON_HASH_AFTER=""

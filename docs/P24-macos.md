@@ -4,7 +4,7 @@
 
 2026-12-15 · [实施计划](../../../docs/实施计划.md) · [实施进度](../../../docs/实施进度.md) · [P23 macOS 准备与修复](P23-macos.md) · [主仓入口](../README.md)
 
-本文件记录 P24 主仓 macOS 发行接口 v1、应用包布局、正式签名/公证门禁、资源与 sidecar 核查、首装零插件与升级/卸载路径，以及本机实际执行过的静态与隔离负测。任务基线为 P23o 桌面源已合入当前工作树，P24m2 处理 P24r 第 6 项：最终产物成组提升与失败回滚、非预期目标拒绝、无关文件保留，以及由仓库既有 `packaging/linux/icons/runba-*.png` 只读派生应用图标。当前执行机是 Windows 11 x64，没有 macOS 实机、未安装 macOS Rust 目标、未执行 Cargo 编译或真实打包。**本轮没有生成真实 `.app`/DMG，没有执行真实签名、公证或实机启动；任何 macOS 发行仍须在真实 Darwin 环境重跑并留下证据。**
+本文件记录 P24 主仓 macOS 发行接口 v1、应用包布局、正式签名/公证门禁、资源与 sidecar 核查、首装零插件与升级/卸载路径，以及本机实际执行过的静态与隔离负测。任务基线为 P23o 桌面源已合入当前工作树，P24m2 处理 P24r 第 6 项：最终产物成组提升与失败回滚、非预期目标拒绝、无关文件保留，以及由仓库既有 `packaging/linux/icons/runba-*.png` 只读派生应用图标；P24m3 处理 P24r2 第 6 项：回滚改为扫描私有备份目录固定目标名，消除备份 `mv` 完成后尚未内存记账的信号时序窗口，cleanup 期间忽略后续可捕获信号，补充 TERM 注入负测，并同步 `cargo xtask package` 已实现的实际入口。当前执行机是 Windows 11 x64，没有 macOS 实机、未安装 macOS Rust 目标、未执行 Cargo 编译或真实打包。**本轮没有生成真实 `.app`/DMG，没有执行真实签名、公证或实机启动；任何 macOS 发行仍须在真实 Darwin 环境重跑并留下证据。**
 
 ## 一、发行接口 v1
 
@@ -75,9 +75,9 @@ bash packaging/macos/package.sh \
 1. 暂存目录中先生成并回读校验完整产物集；进入提升前再次预检 `OutDir`：只检查这三个固定目标名，若其中任一项是符号链接、目录或非普通文件，立即以“拒绝非预期目标”失败，不移动或删除任何既有文件。`OutDir` 中其他名称的文件与子目录一律视为无关文件，既不校验也不清理，保留原样。
 2. 为旧版本建立私有备份目录（`STAGE/previous`），把已存在的旧三件套普通文件先移入备份；随后确认三个目标位置全部空出。发布每个新文件前再次确认目标未被意外占用。
 3. 按固定顺序提升三件套；全部移入后执行组回读：三个目标均为普通文件（非符号链接）、DMG SHA-256 等于本次摘要、`.dmg.sha256` 用 `shasum -a 256 -c`（或 `sha256sum -c`）通过、manifest 中的 DMG 文件名与 SHA-256 一致。全部通过才标记发布完成并让暂存备份随暂存目录清理。
-4. 任一备份/提升/回读失败或 `die` 退出都会触发回滚：删除本次已提升的目标普通文件，再按逆序把备份中的旧文件恢复到原目标名（目标被意外占用时拒绝覆盖并保留备份）。回滚成功打印“已恢复旧版产物组”并保持原失败退出码；回滚不完整时保留整个暂存与备份目录并打印路径，绝不静默清理旧文件。INT/TERM/HUP 也由 cleanup trap 尝试回滚。
+4. 任一备份/提升/回读失败或 `die` 退出都会触发回滚：删除本次已提升的目标普通文件，再扫描私有备份目录中存在的固定目标名并按逆序（manifest → `.dmg.sha256` → DMG）恢复到原目标名。回滚不依赖“`mv` 返回后才写入的内存备份列表”，因此即使 TERM/INT/HUP 在旧文件 `mv` 已完成但脚本尚未来得及记账时到达，也能通过扫描备份目录恢复该文件；备份目录中的非预期残留或无法恢复的目标会使回滚失败并保留备份。cleanup 开始回滚时还会忽略后续 INT/TERM/HUP，避免二次信号打断恢复。回滚成功打印“已恢复旧版产物组”并保持原失败退出码；回滚不完整时保留整个暂存与备份目录并打印路径，绝不静默清理旧文件。
 
-边界说明：固定文件名下三个独立文件无法用单个 POSIX rename 变成内核级原子提交，因此采用同卷备份、逐项 rename、回读校验与回滚实现“整组成功或恢复旧版”；注入中途失败与无关文件保留已由隔离负测覆盖。SIGKILL/断电若恰好发生在 rename 窗口内无法执行进程内回滚，旧文件仍位于未清理的隐藏暂存目录，不能宣称该场景自动恢复。
+边界说明：固定文件名下三个独立文件无法用单个 POSIX rename 变成内核级原子提交，因此采用同卷备份、逐项 rename、回读校验与回滚实现“整组成功或恢复旧版”；注入中途命令失败、备份/提升窗口 TERM 与恢复期二次 TERM 已由隔离负测覆盖。SIGKILL/断电若恰好发生在 rename 窗口内无法执行进程内回滚，旧文件仍位于未清理的隐藏暂存目录，不能宣称该场景自动恢复。
 
 ## 二、应用包布局与资源/sidecar 核查
 
@@ -155,10 +155,10 @@ Runba.app/                         # 以下为签名前由脚本校验的最小�
 | 命令（均在主仓 `C:\kong\personal-projects\runba\code\runba` 下） | 实际结果 |
 |---|---|
 | `wsl.exe -e bash -lc 'cd /mnt/c/kong/personal-projects/runba/code/runba && bash -n packaging/macos/package.sh && bash -n packaging/macos/tests/negative_tests.sh && echo bash-syntax-ok'` | 输出 `bash-syntax-ok`，退出 0；`shellcheck` 未安装，未执行 shellcheck |
-| `wsl.exe -e bash /mnt/c/kong/personal-projects/runba/code/runba/packaging/macos/tests/negative_tests.sh` | **50 项通过，0 项失败**，退出 0；临时目录自动清理 |
+| `wsl.exe -e bash /mnt/c/kong/personal-projects/runba/code/runba/packaging/macos/tests/negative_tests.sh` | **57 项通过，0 项失败**，退出 0；临时目录自动清理 |
 | PowerShell `[xml](Get-Content -Raw packaging\macos\Info.plist.in)` 与 Python `plistlib.load` 读取模板 | XML 合法；模板可按 plist 解析，含 `CFBundleExecutable`、`CFBundleIconFile`、`CFBundleIdentifier`、`CFBundleShortVersionString`、`CFBundleVersion`、`LSMinimumSystemVersion`、`LSUIElement`、`NSHighResolutionCapable` 等键（占位符替换前） |
 | Python 解析 `packaging/linux/icons/runba-*.png` PNG IHDR | 16/32/48/64/128/256/512 七个源文件均为对应正方形尺寸、PNG 签名合法；本次只读未改源 |
-| 文件字节检查（Python 读取三个包内脚本/模板） | `package.sh` 1020 行、`Info.plist.in` 36 行、`tests/negative_tests.sh` 669 行；均为 LF、0 个 CRLF、无 UTF-8 BOM |
+| 文件字节检查（Python 读取三个包内脚本/模板） | `package.sh` 1027 行、`Info.plist.in` 36 行、`tests/negative_tests.sh` 738 行；均为 LF、0 个 CRLF、无 UTF-8 BOM |
 | `git status --short -- packaging/macos/package.sh packaging/macos/Info.plist.in packaging/macos/tests/negative_tests.sh docs/P24-macos.md` | 仅本任务四个允许路径被修改；未提交、未暂存 |
 
 隔离负测覆盖（`packaging/macos/tests/negative_tests.sh`）：
@@ -170,9 +170,9 @@ Runba.app/                         # 以下为签名前由脚本校验的最小�
 - Darwin 门禁：当前非 Darwin 宿主运行合法输入被拒绝且不创建 OutDir。
 - 临时 PATH 桩工具负测（**不代表真实 macOS 工具、签名、公证或 DMG 通过**）：arm64 任务中 sidecar 返回 `x86_64` 被拒、通用二进制被拒、Homebrew 动态依赖与 `@rpath` 依赖被拒、公证返回 `status=Invalid`（即使进程退出 0）被拒且不覆盖 OutDir 中既有同名旧文件、不留下校验/清单/隐藏暂存目录、公证命令非零退出被拒、Gatekeeper `spctl` 拒绝 app 时正式流程失败且暂存被清理不产出正式文件。
 - 图标与资源桩负测：图标源像素尺寸不符被拒、`AppIcon.icns` 文件头非 `icns` 被拒、Resources 出现额外文件导致最小布局校验失败；测试前后计算仓库 `packaging/linux/icons/runba-*.png` 摘要一致，证明源文件只读未改写。
-- 成组发布桩测试（输出为临时桩 DMG/文件，**不是真实 `.app`/DMG 或签名证据**）：本地模式成功替换旧三件套并保留无关文件/子目录；通过临时 `mv` shim 分别在校验文件、manifest 提升时注入中途失败，断言旧三件套与无关文件按内容快照完全恢复、回滚日志出现且无隐藏暂存残留；无旧产物时注入失败会清除已提升半成品并保留无关文件。
+- 成组发布与信号桩测试（输出为临时桩 DMG/文件，**不是真实 `.app`/DMG 或签名证据**）：本地模式成功替换旧三件套并保留无关文件/子目录；通过临时 `mv` shim 分别在校验文件、manifest 提升时注入中途失败，断言旧三件套与无关文件按内容快照完全恢复、回滚日志出现且无隐藏暂存残留；无旧产物时注入失败会清除已提升半成品并保留无关文件；在备份 `mv` 真实完成后、脚本内存记账前向临时脚本进程注入 TERM，断言备份目录扫描能恢复旧版且退出码为 143；在提升 `mv` 真实完成后注入 TERM，断言新文件被移除、旧三件套与无关文件恢复；恢复期间再注入第二次 TERM，断言不中断回滚且二次信号确实已送达。所有信号均通过临时 shim 向本测试自建的 package.sh 子进程发送，不操作其他进程。
 
-未执行：真实 macOS 上的 bash 3.2 运行、任何 `lipo`/`otool`/`plutil`/`sips`/`iconutil`/`dd`/`codesign`/`ditto`/`hdiutil`/`xcrun`/`spctl` 真实调用、真实 Mach-O 与 PNG 尺寸/icns 生成、真实 `.app`/DMG 组装与挂载、成组发布的真实文件系统 rename 故障/信号注入、Developer ID 签名与公证、Gatekeeper 验收、应用启动与升级/卸载。
+未执行：真实 macOS 上的 bash 3.2 运行、任何 `lipo`/`otool`/`plutil`/`sips`/`iconutil`/`dd`/`codesign`/`ditto`/`hdiutil`/`xcrun`/`spctl` 真实调用、真实 Mach-O 与 PNG 尺寸/icns 生成、真实 `.app`/DMG 组装与挂载、成组发布在真实 macOS 文件系统上的 rename 故障/INT/HUP 注入、Developer ID 签名与公证、Gatekeeper 验收、应用启动与升级/卸载。
 
 ## 五、真实 macOS 待验步骤与缺口
 
@@ -190,16 +190,21 @@ Runba.app/                         # 以下为签名前由脚本校验的最小�
 - 无 macOS 实机与 macOS 工具链，无法给出真实 `.app`/DMG、签名、公证、启动或 UI 结果；P24 macOS 只能记“打包脚本、门禁、图标派生与成组发布回滚已实现，静态/隔离负测通过，真实发行待验”。
 - 真实 `sips`/`iconutil` 生成 `AppIcon.icns`、1024px 由 512px 源放大后的清晰度、Finder/Dock 图标显示未实测；`LSMinimumSystemVersion=11.0` 与真实二进制 minos 的一致性未测。
 - 正式公证需要 Apple 开发者证书、钥匙串 profile 或 App Store Connect API 密钥与网络；本轮未访问这些凭据，也未配置 CI 签名。
-- 固定文件名下三件套不能单个系统调用原子提交；SIGKILL/断电在 rename 窗口无法执行进程内回滚（旧文件保留在未清理隐藏暂存目录，需人工恢复），INT/TERM/HUP 的 trap 回滚也未在真实 Mac 注入实测。
+- 固定文件名下三件套不能单个系统调用原子提交；SIGKILL/断电在 rename 窗口无法执行进程内回滚（旧文件保留在未清理隐藏暂存目录，需人工恢复）。WSL 桩测试已注入 TERM 覆盖备份完成未记账、提升完成与恢复期二次信号窗口；INT/HUP 与真实 macOS 文件系统上的信号时序仍未实机验证。
 - 真实 Mac 的 `runner` 是否使用 bash 3.2、`ditto`/`hdiutil`/`notarytool` 输出格式与 `spctl` 本地化差异未实测；脚本按失败即中止设计，首次实机运行需主控复核输出。
 - P23 macOS 实机缺口（菜单栏/热键/拼音/多屏/剪贴板/Keychain 等）仍是前置风险；本包只保证布局与门禁，不替代 P23/P25 交互验收。
 
 ## 六、CI 与 xtask 对接摘要
 
-本轮未修改 `.github/`、CI yml、`crates/xtask` 或共享文档，供负责方按以下接口接线：
+本轮未修改 `.github/`、CI yml、`crates/xtask` 或共享文档；以下同步 `crates/xtask/src/package.rs`（P24x）已实现的实际入口与 macOS 发行接口 v1 的衔接。
 
-- **调用**：仅在 `Darwin` runner 上从主仓根执行 `bash packaging/macos/package.sh "$PWD/target/release" "$PWD/dist/macos-${ARCH}" "${VERSION}" "${ARCH}"`；`ARCH` 为 `arm64` 或 `x64`。`BinDir`/`OutDir` 必须由调用方转成绝对路径；脚本不读 `Cargo.toml`，版本号由发布流水线校验后作为第三参传入（当前接口示例 `1.0.0`）。macOS runner 必须完整检出 `packaging/linux/icons/runba-*.png`（本项目既有原创图标只读复用，不复制到 macos 目录），否则脚本会以“缺少图标源”失败；需要 Xcode CLT/系统提供的 `sips` 与 `iconutil`。
-- **产物上传**：上传 `Runba-<VERSION>-macos-<ARCH>.dmg`、`.dmg.sha256`、`.manifest.json` 三个文件；校验可在任意 macOS/Linux 用 `shasum -a 256 -c`（或 `sha256sum -c`）复核，Windows 可用 `Get-FileHash` 对比 manifest/校验行。`OutDir` 中三个目标名以外的文件/目录原样保留；目标名若已有普通文件会被成组替换/失败时回滚，若是目录/符号链接等非预期对象则直接拒绝。
-- **模式门禁**：CI 普通冒烟/PR 打包不传正式变量，得到 manifest `formalRelease=false`、`mode=local-test`，不得当作可发布制品；正式发布 job 必须传 `RUNBA_MACOS_RELEASE=1`、`RUNBA_MACOS_SIGN_IDENTITY` 和一种公证凭据（`RUNBA_MACOS_NOTARY_PROFILE` 或三件套 `RUNBA_MACOS_NOTARY_KEY_PATH`/`KEY_ID`/`ISSUER_ID`）。缺少任一项脚本返回 2 或 1，不能降级成 local-test；CI 应只在 formal job 成功且 manifest `formalRelease=true` 时继续发布。
-- **密钥与权限**：证书/钥匙串 profile/API 密钥只通过 CI secret/临时钥匙串注入，脚本不打印值、不写密钥文件、不访问仓库外用户数据。Apple 公证需要网络；`notarytool` 若用 API 密钥，`RUNBA_MACOS_NOTARY_KEY_PATH` 必须在 job 内指向临时文件且步骤结束后清理。
-- **xtask**：`cargo xtask package` 当前仍是未实现入口（`crates/xtask/src/main.rs` 显式返回 2）；后续接入时可在 macOS 分支调用上述 bash 入口并透传退出码，非 macOS 分支按现有跨平台缺口风格明确报未执行/非零，不要伪造 DMG 或把 local-test 标成正式发行。共享接口版本为 P24 发行接口 v1（四个位置参数 + 本文件列出的环境变量与三个输出文件）。
+- **macOS 脚本直接调用（发行接口 v1）**：仅在 `Darwin` runner 上从主仓根执行 `bash packaging/macos/package.sh "$PWD/target/release" "$PWD/dist/macos-${ARCH}" "${VERSION}" "${ARCH}"`；`ARCH` 为 `arm64` 或 `x64`。`BinDir`/`OutDir` 必须由调用方转成绝对路径；脚本不读 `Cargo.toml`，版本号作为第三参传入（当前示例 `1.0.0`）。macOS runner 必须完整检出 `packaging/linux/icons/runba-*.png`（只读复用，不复制到 macos 目录），否则以“缺少图标源”失败；需要 `sips`、`iconutil` 等 macOS 工具。
+- **`cargo xtask package` 已实现入口**（`crates/xtask/src/main.rs` 解析并调用 `crates/xtask/src/package.rs`）：
+  - 默认 `cargo xtask package` 为本机原生平台/架构的本地/CI 测试路径：读取 `crates/desktop/Cargo.toml` 的纯数字 `X.Y.Z` 版本（拒绝前导零、预发布后缀、workspace 继承及超范围段），清理 `CARGO_BUILD_TARGET` 后执行 `cargo build --release --locked --target-dir <repo>/target -p runba-desktop -p runba-plugin-host -p runba-script-runtime --bins`，核对同目录三件格式/架构与 `runba --version` 版本，再以绝对 `BinDir`/`OutDir` 调用本平台 `packaging/<platform>/package.*`；macOS 调用即 `bash packaging/macos/package.sh <repo>/target/release <repo>/dist/macos-<x64|arm64> <version> <x64|arm64>`。不支持的 OS/CPU（非 windows/linux/macos × x86_64/aarch64）或缺失打包脚本以平台缺口退出 2，不做交叉编译。
+  - 可选参数：`--prebuilt <目录>` 跳过 Cargo 构建，校验目录内三件 Release 后直接交给 `package.sh`；`--verify-prebuilt <目录>` 只核对三件不构建不打包；`--build-only` 只构建并核对，供受控执行器先签名/再以 `--prebuilt` 打包；`--build-only` 与 `--prebuilt`/`--verify-prebuilt` 互斥，未知/重复/缺值参数退出 2。预构建与输出目录解析拒绝指向/包含 `target/soak` 或 `target/debug`。
+  - 打包后 xtask 独立回读 `dist/macos-<arch>`：确认三件固定文件（`Runba-<version>-macos-<arch>.dmg`、`.dmg.sha256`、`.manifest.json`）均为非空普通文件、无符号链接，重新计算并核对 `.dmg.sha256`，并检查输出目录无 `.runba`/`plugins` 载荷；失败返回非零。
+  - 模式门禁：默认模式检测到任何正式发行环境变量（包括 `RUNBA_MACOS_*`、`RUNBA_FORMAL_RELEASE_AUTHORIZATION`、市场/更新公钥变量）直接退出 2，避免把正式配置混入测试包。`--formal-release` 先校验独立授权、市场/更新公钥成组配置（拒绝公开测试公钥与保留/内网地址），macOS 还必须满足 `RUNBA_MACOS_RELEASE=1`、`RUNBA_MACOS_SIGN_IDENTITY` 含 `Developer ID Application`、`RUNBA_MACOS_NOTARY_PROFILE` 或成组 API 三件套（密钥路径需存在的绝对路径）及可选绝对 entitlements 路径；预检通过后把环境原样传给 `package.sh`，由本脚本实际执行 Developer ID 签名、公证、staple、Gatekeeper 检查与产物回读。xtask 自身不生成签名或公证，也不打印私钥。
+  - 环境隔离注意：本脚本的成功/失败发布回滚逻辑对所有模式生效；OutDir 中三个固定目标名若有普通旧文件会被成组替换并备份，失败/信号回滚旧版；目录/符号链接或特殊文件目标被拒绝；其他文件/目录保留。
+- **产物上传**：上传 `Runba-<VERSION>-macos-<ARCH>.dmg`、`.dmg.sha256`、`.manifest.json` 三个文件；校验可在任意 macOS/Linux 用 `shasum -a 256 -c`（或 `sha256sum -c`）复核，Windows 可用 `Get-FileHash` 对比 manifest/校验行。
+- **模式与密钥**：CI 普通冒烟/PR 打包不传正式变量，得到 manifest `formalRelease=false`、`mode=local-test`，不得当作可发布制品；正式发布 job 必须走 `cargo xtask package --formal-release`（或直接调用本脚本并配置对应环境）。缺少任一项脚本/xtask 返回 2 或 1，不能降级成 local-test；CI 应只在 formal job 成功且 manifest `formalRelease=true` 时继续发布。证书/钥匙串 profile/API 密钥只通过 CI secret/临时钥匙串注入；Apple 公证需要网络，API 密钥文件需在 job 内临时准备并在结束后清理。
+- **接口边界**：脚本仍接受四个位置参数并输出上一节列出的三个文件；`cargo xtask package` 固定输出到 `dist/macos-<arch>`，正式模式的完整构建/签名/公证在真实 Mac 与受保护 runner 上尚未执行，不能由本机桩测试代替。
