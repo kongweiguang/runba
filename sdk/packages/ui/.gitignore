@@ -1,0 +1,6 @@
+# @author kongweiguang
+node_modules/
+.nsh/
+.tmp/
+dist/
+*.tgz

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "__PLUGIN_ID__",
+  "name": "__PLUGIN_NAME__",
+  "version": "1.0.0",
+  "description": "__PLUGIN_DESCRIPTION__",
+  "author": "__PLUGIN_AUTHOR__",
+  "icon": "icon.png",
+  "license": "MIT",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": ["windows", "macos", "linux"],
+  "runtime": "nsh",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "panel",
+      "title": "打开面板",
+      "keywords": ["panel", "note", "面板"],
+      "accepts": ["empty", "text"],
+      "mode": "view",
+      "permissions": ["storage", "clipboard.write"]
+    }
+  ],
+  "permissions": ["storage", "clipboard.write"]
+}

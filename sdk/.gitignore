@@ -1,0 +1,31 @@
+# @author kongweiguang
+# SDK 依赖、构建产物、本地测试与临时产物；协议源码、锁文件、模板、示例与文档必须入库。
+node_modules/
+dist/
+*.tsbuildinfo
+
+packages/*/node_modules/
+packages/*/dist/
+packages/*/*.tgz
+packages/*/.tmp/
+packages/*/.runba-test/
+packages/*/.nsh/
+
+templates/**/node_modules/
+templates/**/dist/
+templates/**/.nsh/
+templates/**/.runba-dev/
+templates/**/.runba-test/
+templates/**/*.runba
+
+examples/**/node_modules/
+examples/**/dist/
+examples/**/.nsh/
+examples/**/.runba-dev/
+examples/**/.runba-test/
+examples/**/*.runba
+
+.runba-test/
+.runba-dev/
+*.runba
+*.tgz

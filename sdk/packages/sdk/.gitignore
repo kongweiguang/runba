@@ -1,0 +1,6 @@
+# @author kongweiguang
+node_modules/
+dist/
+*.tgz
+*.tsbuildinfo
+test/.tmp/

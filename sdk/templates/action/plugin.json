@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "__PLUGIN_ID__",
+  "name": "__PLUGIN_NAME__",
+  "version": "1.0.0",
+  "description": "__PLUGIN_DESCRIPTION__",
+  "author": "__PLUGIN_AUTHOR__",
+  "icon": "icon.png",
+  "license": "MIT",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": ["windows", "macos", "linux"],
+  "runtime": "action",
+  "commands": [
+    {
+      "id": "copy",
+      "title": "复制问候语",
+      "keywords": ["hello", "copy", "复制"],
+      "accepts": ["empty", "text"],
+      "mode": "action",
+      "actions": [
+        {
+          "kind": "copy-text",
+          "text": "Hello from __PLUGIN_NAME__"
+        }
+      ]
+    },
+    {
+      "id": "open",
+      "title": "打开 Runba 官网",
+      "keywords": ["runba", "open", "官网"],
+      "accepts": ["empty"],
+      "mode": "action",
+      "actions": [
+        {
+          "kind": "open-url",
+          "url": "https://runba.dev/"
+        }
+      ]
+    }
+  ],
+  "permissions": []
+}

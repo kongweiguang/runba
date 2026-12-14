@@ -1,0 +1,9 @@
+# @author kongweiguang
+# 依赖与本地构建/开发产物；plugin.json、源码与测试应纳入版本控制。
+node_modules/
+dist/
+.nsh/
+.runba-dev/
+*.runba
+*.tgz
+*.log

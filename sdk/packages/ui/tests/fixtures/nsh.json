@@ -1,0 +1,11 @@
+{
+  "name": "runba-ui-fixtures",
+  "id": "dev.runba.ui.fixtures",
+  "version": "1.0.0",
+  "build": 1,
+  "resolve": {
+    "alias": {
+      "@runba/ui": "../../src/index.tsx"
+    }
+  }
+}

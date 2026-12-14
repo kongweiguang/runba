@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "types": []
+  },
+  "files": [
+    "./.tmp/nsh-types/.nsh/types/nsh/globals.d.ts",
+    "./.tmp/nsh-types/.nsh/types/nsh/assets.d.ts",
+    "./.tmp/nsh-types/.nsh/types/nsh/tokens.d.ts",
+    "./.tmp/nsh-types/.nsh/types/nsh/translations.d.ts"
+  ],
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}

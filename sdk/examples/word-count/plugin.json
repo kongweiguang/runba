@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "example.runba.word-count",
+  "name": "文本统计示例",
+  "version": "1.0.0",
+  "description": "自包含脚本示例：统计字符并保存最近输入",
+  "author": "Runba",
+  "icon": "icon.png",
+  "license": "MIT",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": ["windows", "macos", "linux"],
+  "runtime": "script",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "summarize",
+      "title": "文本概览",
+      "keywords": ["summarize", "summary", "统计", "字数"],
+      "accepts": ["text"],
+      "mode": "instant",
+      "permissions": ["storage"]
+    }
+  ],
+  "permissions": ["storage", "clipboard.write"]
+}

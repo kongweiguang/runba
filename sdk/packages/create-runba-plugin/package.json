@@ -1,0 +1,37 @@
+{
+  "name": "create-runba-plugin",
+  "version": "1.0.0",
+  "description": "npm create runba-plugin：离线脚手架，生成 action、script 或 nsh 三类 Runba 插件项目",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "create-runba-plugin": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "node scripts/typecheck.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && node --test test/*.test.mjs",
+    "pack:check": "node scripts/pack-check.mjs",
+    "verify": "npm run typecheck && npm run build && node --test test/*.test.mjs && node scripts/pack-check.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^24.0.0"
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "name": "@runba/sdk",
+  "version": "1.0.0",
+  "description": "Runba 插件公开 TypeScript SDK：统一 script/NSH 宿主调用、权限、上下文、资源、取消、敏感值、生命周期与事件契约",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./nsh": {
+      "types": "./dist/nsh.d.ts",
+      "import": "./dist/nsh.js",
+      "default": "./dist/nsh.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "node scripts/typecheck.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && node --test test/sdk.test.mjs test/nsh.test.mjs test/quickjs.test.mjs test/worker.test.mjs",
+    "pack:check": "node scripts/pack-check.mjs",
+    "verify": "node scripts/typecheck.mjs && node scripts/build.mjs && node --test test/sdk.test.mjs test/nsh.test.mjs test/quickjs.test.mjs test/worker.test.mjs && node scripts/pack-check.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
+}

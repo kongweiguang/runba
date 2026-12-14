@@ -1,0 +1,37 @@
+{
+  "name": "@runba/ui",
+  "version": "1.0.0",
+  "description": "Runba 插件公开 UI 组件库（真实 NSH 0.9 TSX 组件，无 DOM 与占位实现）",
+  "type": "module",
+  "main": "./src/index.tsx",
+  "module": "./src/index.tsx",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./src/index.tsx"
+    },
+    "./theme.json": "./theme.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "dist/*.d.ts",
+    "theme.json",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "node scripts/typecheck.mjs",
+    "test": "node scripts/test.mjs",
+    "build": "node scripts/build.mjs",
+    "pack": "node scripts/pack-check.mjs",
+    "verify": "node scripts/typecheck.mjs && node scripts/test.mjs && node scripts/build.mjs && node scripts/pack-check.mjs",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['dist','.tmp','.nsh','tests/fixtures/.nsh'])fs.rmSync(p,{recursive:true,force:true})\""
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

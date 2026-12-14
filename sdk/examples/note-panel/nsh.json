@@ -1,0 +1,9 @@
+{
+  "name": "便签面板示例",
+  "id": "example.runba.note-panel",
+  "version": "1.0.0",
+  "build": 1,
+  "capabilities": {
+    "host": ["runba.host"]
+  }
+}

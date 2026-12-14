@@ -1,0 +1,41 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "ESNext.Disposable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "preserve",
+    "jsxImportSource": "nsh",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": [],
+    "paths": {
+      "nsh": ["./.tmp/nsh-types/.nsh/types/nsh/index.d.ts"],
+      "nsh/*": ["./.tmp/nsh-types/.nsh/types/nsh/*.d.ts"],
+      "@runba/ui": ["./src/index.tsx"],
+      "*": ["./.tmp/nsh-types/.nsh/types/*.d.ts"]
+    }
+  },
+  "files": [
+    "./.tmp/nsh-types/.nsh/types/nsh/globals.d.ts",
+    "./.tmp/nsh-types/.nsh/types/nsh/assets.d.ts",
+    "./.tmp/nsh-types/.nsh/types/nsh/tokens.d.ts",
+    "./.tmp/nsh-types/.nsh/types/nsh/translations.d.ts"
+  ],
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "examples/**/*.ts",
+    "examples/**/*.tsx",
+    "tests/fixtures/**/*.ts",
+    "tests/fixtures/**/*.tsx",
+    "tests/typecheck/**/*.ts",
+    "tests/typecheck/**/*.tsx"
+  ]
+}

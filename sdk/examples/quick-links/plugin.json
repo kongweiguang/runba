@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "example.runba.quick-links",
+  "name": "快捷链接示例",
+  "version": "1.0.0",
+  "description": "声明式动作示例：打开链接与复制文本",
+  "author": "Runba",
+  "icon": "icon.png",
+  "license": "MIT",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": ["windows", "macos", "linux"],
+  "runtime": "action",
+  "commands": [
+    {
+      "id": "copy",
+      "title": "复制问候语",
+      "keywords": ["hello", "copy", "复制"],
+      "accepts": ["empty", "text"],
+      "mode": "action",
+      "actions": [
+        {
+          "kind": "copy-text",
+          "text": "Hello from 快捷链接示例"
+        }
+      ]
+    },
+    {
+      "id": "open",
+      "title": "打开 Runba 官网",
+      "keywords": ["runba", "open", "官网"],
+      "accepts": ["empty"],
+      "mode": "action",
+      "actions": [
+        {
+          "kind": "open-url",
+          "url": "https://runba.dev/"
+        }
+      ]
+    }
+  ],
+  "permissions": []
+}

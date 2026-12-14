@@ -1,0 +1,15 @@
+{
+  "name": "__PROJECT_NAME__",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "__PLUGIN_DESCRIPTION__",
+  "scripts": {
+    "dev": "runba dev",
+    "check": "runba check",
+    "build": "runba build",
+    "test": "runba test",
+    "pack": "runba pack",
+    "inspect": "runba inspect ."
+  }
+}
