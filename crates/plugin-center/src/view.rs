@@ -74,6 +74,10 @@ pub const ACTION_BUTTON_HEIGHT: f32 = 34.0;
 pub const MODAL_WIDTH: f32 = 680.0;
 /// 确认弹层高度。
 pub const MODAL_HEIGHT: f32 = 560.0;
+/// 清除数据二次确认弹层宽度；验收点击坐标与渲染布局共用。
+pub const CLEAR_DATA_MODAL_WIDTH: f32 = 560.0;
+/// 清除数据二次确认弹层高度，固定后取消/确认按钮坐标可精确验收。
+pub const CLEAR_DATA_MODAL_HEIGHT: f32 = 300.0;
 /// 确认弹层底部按钮中心距窗口底部的公式常量：按钮高度的一半与内边距。
 pub const MODAL_FOOTER_PAD: f32 = 20.0;
 /// 右下角提示浮层宽度、高度与边距。
@@ -112,7 +116,7 @@ struct FieldMetrics {
 enum WorkerEvent {
     RefreshDone {
         job_id: u64,
-        result: Result<RefreshOutcome, CenterError>,
+        result: Result<Box<RefreshOutcome>, CenterError>,
     },
     JobProgress {
         job_id: u64,
@@ -124,24 +128,27 @@ enum WorkerEvent {
         plugin_id: Option<String>,
         version: Option<String>,
         local: bool,
-        result: Result<PreparedInstall, CenterError>,
+        // 预检报告/确认结果体积较大，装箱避免跨线程事件通道和枚举整体被放大。
+        result: Result<Box<PreparedInstall>, CenterError>,
     },
     ConfirmDone {
         job_id: u64,
         plugin_id: Option<String>,
         version: Option<String>,
         local_import: bool,
-        result: Result<ConfirmOutcome, CenterError>,
-        failure_snapshot: Option<(
-            Vec<runba_plugin_manager::PluginDetails>,
-            Vec<runba_plugin_manager::RetainedDataInfo>,
-        )>,
+        result: Result<Box<ConfirmOutcome>, CenterError>,
+        failure_snapshot: Option<
+            Box<(
+                Vec<runba_plugin_manager::PluginDetails>,
+                Vec<runba_plugin_manager::RetainedDataInfo>,
+            )>,
+        >,
     },
     ManagementDone {
         job_id: u64,
         plugin_id: String,
         action: ManagementAction,
-        result: Result<ManagementOutcome, CenterError>,
+        result: Result<Box<ManagementOutcome>, CenterError>,
     },
 }
 
@@ -186,7 +193,7 @@ impl PluginCenterView {
         window.focus(&self.focus_handle, cx);
         self._activation_subscription =
             Some(cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() && this.controller.state().confirmation.is_none() {
+                if window.is_window_active() && !this.has_active_modal() {
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
@@ -262,9 +269,15 @@ impl PluginCenterView {
         selected
     }
 
+    /// 当前是否存在阻塞背景交互的确认弹层（安装确认或清除数据二次确认）。
+    fn has_active_modal(&self) -> bool {
+        self.controller.state().confirmation.is_some()
+            || self.controller.state().clear_data_confirmation.is_some()
+    }
+
     /// 在后台刷新签名目录；当前已有任务时拒绝并提示先完成或取消。
     pub fn refresh_market(&mut self, cx: &mut Context<Self>) {
-        if self.controller.state().confirmation.is_some() {
+        if self.has_active_modal() {
             return;
         }
         if self.controller.state().job.is_some() {
@@ -297,7 +310,10 @@ impl PluginCenterView {
                     stage: stage.to_owned(),
                 });
             });
-            let _ = tx.send(WorkerEvent::RefreshDone { job_id, result });
+            let _ = tx.send(WorkerEvent::RefreshDone {
+                job_id,
+                result: result.map(Box::new),
+            });
         });
         self.poll_worker(rx, cx);
         cx.notify();
@@ -305,6 +321,9 @@ impl PluginCenterView {
 
     /// 在后台下载并预检市场版本；完成后只打开确认弹层，不自动安装。
     pub fn start_market_install(&mut self, plugin_id: &str, version: &str, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
         if self.controller.state().job.is_some() {
             self.controller.set_notice(Notice::new(
                 NoticeKind::Warning,
@@ -354,7 +373,7 @@ impl PluginCenterView {
                 plugin_id: Some(plugin_id_owned),
                 version: Some(version_owned),
                 local: false,
-                result,
+                result: result.map(Box::new),
             });
         });
         self.poll_worker(rx, cx);
@@ -363,6 +382,9 @@ impl PluginCenterView {
 
     /// 在后台预检本地 `.runba` 包；拖入、文件选择与测试共用同一入口。
     pub fn import_local_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
         if self.controller.state().job.is_some() {
             self.controller.set_notice(Notice::new(
                 NoticeKind::Warning,
@@ -403,7 +425,7 @@ impl PluginCenterView {
                 plugin_id: None,
                 version: None,
                 local: true,
-                result,
+                result: result.map(Box::new),
             });
         });
         self.poll_worker(rx, cx);
@@ -416,6 +438,9 @@ impl PluginCenterView {
         paths: &[P],
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.has_active_modal() {
+            return false;
+        }
         self.controller.set_drag_hover(false);
         let package = paths.iter().map(|path| path.as_ref()).find(|path| {
             path.extension()
@@ -443,6 +468,9 @@ impl PluginCenterView {
 
     /// 打开系统文件选择器选择本地包；选择结果在后台预检。
     pub fn pick_local_file(&mut self, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
         let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
             directories: false,
@@ -506,7 +534,7 @@ impl PluginCenterView {
             // 视图必须回读权威列表，否则用户看不到修复入口。
             let failure_snapshot = if result.is_err() {
                 let snapshot = backend.installed_snapshot();
-                Some((snapshot.installed, snapshot.retained))
+                Some(Box::new((snapshot.installed, snapshot.retained)))
             } else {
                 None
             };
@@ -515,7 +543,7 @@ impl PluginCenterView {
                 plugin_id: Some(plugin_id),
                 version: Some(version),
                 local_import,
-                result,
+                result: result.map(Box::new),
                 failure_snapshot,
             });
         });
@@ -549,12 +577,102 @@ impl PluginCenterView {
     }
 
     /// 执行后台管理动作：禁用、启用、修复、卸载或清除独立数据。
+    ///
+    /// 清除数据是破坏性不可撤销动作，必须先经 UI 二次确认；直接请求同样只打开确认弹层。
     pub fn management_action(
         &mut self,
         plugin_id: &str,
         action: ManagementAction,
         cx: &mut Context<Self>,
     ) {
+        if action == ManagementAction::ClearData {
+            self.request_clear_data_confirmation(plugin_id, cx);
+            return;
+        }
+        self.run_management_action(plugin_id, action, cx);
+    }
+
+    /// 打开清除插件数据二次确认弹层；不调用后台删除。
+    pub fn request_clear_data_confirmation(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
+        if self.controller.state().job.is_some() {
+            self.controller.set_notice(Notice::new(
+                NoticeKind::Warning,
+                "请等待当前任务结束",
+                "请先完成或取消当前任务再清理插件数据。",
+                None,
+                None,
+            ));
+            cx.notify();
+            return;
+        }
+        let name = self
+            .controller
+            .entries()
+            .into_iter()
+            .find(|entry| entry.id == plugin_id)
+            .map(|entry| entry.name)
+            .or_else(|| {
+                self.controller
+                    .state()
+                    .retained
+                    .iter()
+                    .find(|entry| entry.info.plugin_id == plugin_id)
+                    .map(|entry| entry.name.clone())
+            })
+            .unwrap_or_else(|| plugin_id.to_owned());
+        if !self
+            .controller
+            .request_clear_data_confirmation(plugin_id, name)
+        {
+            self.controller.set_notice(Notice::new(
+                NoticeKind::Warning,
+                "无法清除数据",
+                "该插件没有可清理的独立数据目录。",
+                None,
+                None,
+            ));
+        }
+        cx.notify();
+    }
+
+    /// 取消清除数据确认：只关闭弹层，不调用后台且不修改任何数据。
+    pub fn cancel_clear_data_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.controller.cancel_clear_data_confirmation().is_some() {
+            self.controller.set_notice(Notice::new(
+                NoticeKind::Info,
+                "已取消清除数据",
+                "未删除任何插件数据，插件与数据保持不变。",
+                None,
+                None,
+            ));
+            cx.notify();
+        }
+    }
+
+    /// 用户明确点击确认后才执行清除数据；确认状态一次性取出，取消或关闭均不会误删。
+    pub fn confirm_clear_data_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.controller.state().job.is_some() {
+            return;
+        }
+        let Some(confirmation) = self.controller.take_clear_data_confirmation() else {
+            return;
+        };
+        self.run_management_action(&confirmation.plugin_id, ManagementAction::ClearData, cx);
+    }
+
+    /// 已确认管理动作的后台执行主体；清除数据只从二次确认入口进入这里。
+    fn run_management_action(
+        &mut self,
+        plugin_id: &str,
+        action: ManagementAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() {
+            return;
+        }
         if self.controller.state().job.is_some() {
             self.controller.set_notice(Notice::new(
                 NoticeKind::Warning,
@@ -603,7 +721,7 @@ impl PluginCenterView {
                 job_id,
                 plugin_id: plugin_id_owned,
                 action,
-                result,
+                result: result.map(Box::new),
             });
         });
         self.poll_worker(rx, cx);
@@ -612,7 +730,7 @@ impl PluginCenterView {
 
     /// 触发当前选中插件的主操作：安装/更新、立即使用、启用或修复。
     pub fn trigger_primary_for_selected(&mut self, cx: &mut Context<Self>) {
-        if self.controller.state().confirmation.is_some() {
+        if self.has_active_modal() {
             return;
         }
         let Some(entry) = self.controller.selected_entry() else {
@@ -663,6 +781,9 @@ impl PluginCenterView {
 
     /// 执行提示条动作：重试市场刷新、重试安装、立即使用或关闭中断恢复提示。
     pub fn activate_notice_action(&mut self, action: NoticeAction, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
         match action {
             NoticeAction::RefreshMarket => {
                 self.controller.dismiss_notice();
@@ -775,7 +896,8 @@ impl PluginCenterView {
                     .as_ref()
                     .is_some_and(|job| job.id == job_id && job.kind == JobKind::Refresh);
                 if was_current {
-                    self.controller.apply_refresh(result, status, catalog);
+                    self.controller
+                        .apply_refresh(result.map(|outcome| *outcome), status, catalog);
                     cx.notify();
                 }
             }
@@ -788,7 +910,7 @@ impl PluginCenterView {
             } => {
                 match result {
                     Ok(prepared) => {
-                        self.controller.apply_prepare_success(job_id, prepared);
+                        self.controller.apply_prepare_success(job_id, *prepared);
                     }
                     Err(error) => {
                         self.controller
@@ -807,6 +929,7 @@ impl PluginCenterView {
             } => {
                 match result {
                     Ok(outcome) => {
+                        let outcome = *outcome;
                         let changed_id = outcome.receipt.plugin_id.clone();
                         if self
                             .controller
@@ -818,7 +941,8 @@ impl PluginCenterView {
                         }
                     }
                     Err(error) => {
-                        if let Some((installed, retained)) = failure_snapshot {
+                        if let Some(snapshot) = failure_snapshot {
+                            let (installed, retained) = *snapshot;
                             self.controller.set_installed(installed, retained);
                         }
                         self.controller.apply_confirm_error(
@@ -843,7 +967,7 @@ impl PluginCenterView {
                         let uninstalled = action == ManagementAction::Uninstall;
                         if self
                             .controller
-                            .apply_management_success(job_id, &plugin_id, action, outcome)
+                            .apply_management_success(job_id, &plugin_id, action, *outcome)
                         {
                             cx.emit(PluginCenterEvent::PluginsChanged {
                                 plugin_id: plugin_id.clone(),
@@ -875,12 +999,14 @@ impl PluginCenterView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        let has_modal = self.controller.state().confirmation.is_some();
+        let has_modal = self.has_active_modal();
         let mut handled = false;
         let mut query_changed = false;
         match key {
             "escape" => {
-                if has_modal {
+                if self.controller.state().clear_data_confirmation.is_some() {
+                    self.cancel_clear_data_confirmation(cx);
+                } else if self.controller.state().confirmation.is_some() {
                     if self.controller.state().job.is_none() {
                         self.cancel_confirmation(cx);
                     }
@@ -1014,6 +1140,8 @@ impl PluginCenterView {
         }
         if let Some(confirmation) = &state.confirmation {
             children.push(self.build_modal(confirmation, &state, palette, viewport, cx));
+        } else if let Some(clear_confirmation) = &state.clear_data_confirmation {
+            children.push(self.build_clear_data_modal(clear_confirmation, palette, cx));
         } else if let Some(notice) = &state.notice {
             children.push(self.build_toast(notice, palette, viewport, cx));
         }
@@ -1065,7 +1193,7 @@ impl PluginCenterView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseDownEvent, window, cx| {
-                    if this.controller.state().confirmation.is_none() {
+                    if !this.has_active_modal() {
                         window.focus(&this.focus_handle, cx);
                     }
                     cx.notify();
@@ -1094,6 +1222,11 @@ impl PluginCenterView {
             .is_some_and(|job| job.kind == JobKind::Refresh);
         let subtitle = if !state.market.configured {
             "正式市场未配置 · 仅本地导入".to_owned()
+        } else if state.market.is_isolated_snapshot() {
+            match state.market.sequence {
+                Some(sequence) => format!("隔离测试快照（非正式发布）· 序号 {sequence}"),
+                None => "隔离测试快照（非正式发布）".to_owned(),
+            }
         } else if let Some(error) = &state.market.refresh_error {
             if state.market.offline {
                 "离线缓存".to_owned()
@@ -2000,8 +2133,14 @@ impl PluginCenterView {
                                     .items_center()
                                     .font(ui_font(560.0))
                                     .text_size(px(8.5))
-                                    .text_color(palette.muted)
-                                    .child(if official {
+                                    .text_color(if entry.test_source {
+                                        palette.warning
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .child(if entry.test_source {
+                                        "测试快照"
+                                    } else if official {
                                         "官方"
                                     } else if entry.local_only() {
                                         "本地"
@@ -2123,7 +2262,7 @@ impl PluginCenterView {
                     .text_color(palette.muted)
                     .hover(move |style| style.bg(palette.card_strong))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                        this.management_action(&plugin_id, ManagementAction::ClearData, cx);
+                        this.request_clear_data_confirmation(&plugin_id, cx);
                     }))
                     .child("清除数据"),
             )
@@ -2300,14 +2439,16 @@ impl PluginCenterView {
         entry: &PluginEntryView,
         palette: runba_launcher_view::theme::ThemePalette,
     ) -> AnyElement {
-        let authority_label = if entry.official {
+        let authority_label = if entry.test_source {
+            "测试快照（非正式发布）"
+        } else if entry.official {
             "官方插件"
         } else if entry.local_only() {
             "本地导入插件"
         } else {
             "社区插件"
         };
-        let authority_color = if entry.official {
+        let authority_color = if entry.official && !entry.test_source {
             palette.accent
         } else {
             palette.warning
@@ -2594,7 +2735,7 @@ impl PluginCenterView {
                         .text_color(palette.muted)
                         .hover(move |style| style.bg(palette.hover).text_color(palette.text))
                         .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                            this.management_action(&clear_id, ManagementAction::ClearData, cx);
+                            this.request_clear_data_confirmation(&clear_id, cx);
                         }))
                         .child("清除数据"),
                 );
@@ -3032,6 +3173,11 @@ impl PluginCenterView {
             .source_url
             .clone()
             .unwrap_or_else(|| "未配置站点".to_owned());
+        let test_snapshot = state.market.is_isolated_snapshot()
+            || entry.test_source
+            || entry
+                .installed_source()
+                .is_some_and(|source| source.kind == SourceKind::MarketTest);
         if entry.catalog.is_some() {
             let sequence = state.market.sequence.unwrap_or(0);
             let key = state
@@ -3040,6 +3186,24 @@ impl PluginCenterView {
                 .as_deref()
                 .map(|key| format!(" · 密钥 {}", truncate_text(key, 12)))
                 .unwrap_or_default();
+            let catalog_source = if test_snapshot {
+                format!(
+                    "隔离测试快照（非正式发布） · {} · 序号 {} · Ed25519 已验证{}",
+                    host, sequence, key
+                )
+            } else {
+                format!("{} · 序号 {} · Ed25519 已验证{}", host, sequence, key)
+            };
+            let source_color = if test_snapshot {
+                palette.warning
+            } else {
+                palette.muted
+            };
+            let source_icon_color = if test_snapshot {
+                palette.warning
+            } else {
+                palette.success
+            };
             section = section.child(
                 div()
                     .flex()
@@ -3048,12 +3212,13 @@ impl PluginCenterView {
                     .font(ui_font(430.0))
                     .text_size(px(10.0))
                     .line_height(px(15.0))
-                    .text_color(palette.muted)
-                    .child(mono_icon("shield", 13.0, palette.success))
-                    .child(format!(
-                        "{} · 序号 {} · Ed25519 已验证{}",
-                        host, sequence, key
-                    )),
+                    .text_color(source_color)
+                    .child(mono_icon(
+                        if test_snapshot { "warning" } else { "shield" },
+                        13.0,
+                        source_icon_color,
+                    ))
+                    .child(catalog_source),
             );
         }
         if let Some(installed) = &entry.installed {
@@ -3062,6 +3227,30 @@ impl PluginCenterView {
                 SourceKind::Local => format!(
                     "已安装来自本地文件 {} · 未匹配可信市场目录，发布者身份未验证",
                     source.origin
+                ),
+                SourceKind::Market | SourceKind::MarketTest if test_snapshot => format!(
+                    "已安装来自隔离测试快照（非正式发布） {} · 发布者 {} · 目录序号 {}",
+                    source.origin,
+                    source.publisher_name.clone().unwrap_or_else(|| source
+                        .publisher_id
+                        .clone()
+                        .unwrap_or_else(|| "未知".to_owned())),
+                    source
+                        .catalog_sequence
+                        .map(|sequence| sequence.to_string())
+                        .unwrap_or_else(|| "?".to_owned()),
+                ),
+                SourceKind::MarketTest => format!(
+                    "已安装来自隔离测试快照（非正式发布） {} · 发布者 {} · 目录序号 {}",
+                    source.origin,
+                    source.publisher_name.clone().unwrap_or_else(|| source
+                        .publisher_id
+                        .clone()
+                        .unwrap_or_else(|| "未知".to_owned())),
+                    source
+                        .catalog_sequence
+                        .map(|sequence| sequence.to_string())
+                        .unwrap_or_else(|| "?".to_owned()),
                 ),
                 SourceKind::Market => format!(
                     "已安装来自市场 {} · 发布者 {} · 目录序号 {}{}",
@@ -3085,7 +3274,7 @@ impl PluginCenterView {
                     .font(ui_font(430.0))
                     .text_size(px(10.0))
                     .line_height(px(15.0))
-                    .text_color(if source.kind == SourceKind::Local {
+                    .text_color(if source.kind == SourceKind::Local || test_snapshot {
                         palette.warning
                     } else {
                         palette.muted
@@ -3093,11 +3282,13 @@ impl PluginCenterView {
                     .child(mono_icon(
                         if source.kind == SourceKind::Local {
                             "local"
+                        } else if test_snapshot {
+                            "warning"
                         } else {
                             "shield"
                         },
                         13.0,
-                        if source.kind == SourceKind::Local {
+                        if source.kind == SourceKind::Local || test_snapshot {
                             palette.warning
                         } else {
                             palette.success
@@ -3106,7 +3297,21 @@ impl PluginCenterView {
                     .child(text),
             );
         }
-        if !entry.official && entry.catalog.is_some() {
+        if test_snapshot {
+            section = section.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(palette.warning)
+                    .bg(palette.card)
+                    .font(ui_font(420.0))
+                    .text_size(px(9.5))
+                    .line_height(px(14.0))
+                    .text_color(palette.muted)
+                    .child("隔离测试快照不是已发布市场：保留原 ID 与签名校验，但来源固定标记为测试来源，不能作为正式发布结论。"),
+            );
+        } else if !entry.official && entry.catalog.is_some() {
             section = section.child(
                 div()
                     .font(ui_font(410.0))
@@ -3140,7 +3345,9 @@ impl PluginCenterView {
         state: &PluginCenterState,
         palette: runba_launcher_view::theme::ThemePalette,
     ) -> AnyElement {
-        let text = if state.market.configured {
+        let text = if state.market.is_isolated_snapshot() {
+            "隔离测试快照（非正式发布） · 安装时重新校验 SHA-256"
+        } else if state.market.configured {
             "目录签名已验证 · 安装时重新校验 SHA-256 · 网络与解包在后台线程"
         } else {
             "正式市场未配置 · 本地包同样经过 P11 预检、权限确认与失败回滚"
@@ -3197,8 +3404,20 @@ impl PluginCenterView {
                 report.manifest.version.as_str()
             )
         };
+        let test_snapshot = !confirmation.local
+            && (state.market.is_isolated_snapshot()
+                || report.source.kind == SourceKind::MarketTest
+                || report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("隔离测试快照来源")));
         let source_label = if confirmation.local {
             "本地来源 · 未匹配可信目录".to_owned()
+        } else if test_snapshot {
+            format!(
+                "隔离测试快照 · 非正式发布 · 目录序号 {}",
+                report.source.catalog_sequence.unwrap_or(0)
+            )
         } else if report.source.official {
             format!(
                 "官方市场 · 目录序号 {}",
@@ -3242,7 +3461,7 @@ impl PluginCenterView {
                         .h(px(20.0))
                         .px(px(7.0))
                         .rounded(px(5.0))
-                        .bg(if confirmation.local {
+                        .bg(if confirmation.local || test_snapshot {
                             rgba(0xFFC46B1A).into()
                         } else {
                             palette.accent_soft
@@ -3251,7 +3470,7 @@ impl PluginCenterView {
                         .items_center()
                         .font(ui_font(560.0))
                         .text_size(px(9.5))
-                        .text_color(if confirmation.local {
+                        .text_color(if confirmation.local || test_snapshot {
                             palette.warning
                         } else {
                             palette.accent
@@ -3283,6 +3502,20 @@ impl PluginCenterView {
                     .line_height(px(15.0))
                     .text_color(palette.text2)
                     .child("本地来源无法验证发布者身份；确认后将按 P11 真实来源记录为本地导入，不会伪装成市场包。"),
+            );
+        } else if test_snapshot {
+            body = body.child(
+                div()
+                    .p(px(9.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgba(0xFFC46B3D))
+                    .bg(rgba(0xFFC46B1A))
+                    .font(ui_font(430.0))
+                    .text_size(px(10.0))
+                    .line_height(px(15.0))
+                    .text_color(palette.text2)
+                    .child("当前安装来自隔离测试快照（测试公钥与本地包，非正式发布）；确认后来源将标记为测试来源，不会显示为已发布来源。"),
             );
         }
         let diff = &report.permission_diff;
@@ -3608,6 +3841,8 @@ impl PluginCenterView {
                                 report.manifest.runtime.as_str(),
                                 if confirmation.local {
                                     "本地来源"
+                                } else if test_snapshot {
+                                    "隔离测试快照"
                                 } else {
                                     "签名目录"
                                 }
@@ -3618,6 +3853,156 @@ impl PluginCenterView {
             .child(footer);
         let _ = viewport;
         div()
+            .id("plugin-center-modal-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .bg(rgba(0x07080B8C))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
+            .into_any_element()
+    }
+
+    /// 清除插件数据二次确认弹层：明确显示插件与不可恢复影响，取消不调用后台。
+    fn build_clear_data_modal(
+        &self,
+        confirmation: &crate::model::ClearDataConfirmation,
+        palette: runba_launcher_view::theme::ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let card = div()
+            .w(px(CLEAR_DATA_MODAL_WIDTH))
+            .h(px(CLEAR_DATA_MODAL_HEIGHT))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(palette.line_strong)
+            .bg(palette.popover)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(18.0), rgba(0x000000A6).into())
+                    .blur_radius(px(50.0))
+                    .spread_radius(px(-16.0)),
+            ])
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(60.0))
+                    .px(px(20.0))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(palette.line)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(mono_icon("warning", 17.0, palette.danger))
+                            .child(
+                                div()
+                                    .font(display_font(610.0))
+                                    .text_size(px(15.0))
+                                    .text_color(palette.text)
+                                    .child("确认清除插件数据"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .font(ui_font(450.0))
+                            .text_size(px(11.0))
+                            .line_height(px(18.0))
+                            .text_color(palette.text2)
+                            .child(format!(
+                                "将永久删除“{}”（{}）的独立数据目录，删除后无法恢复。插件本体、权限和其他数据不会被删除。",
+                                confirmation.plugin_name, confirmation.plugin_id
+                            )),
+                    )
+                    .child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(palette.danger_border)
+                            .bg(palette.danger_soft)
+                            .font(ui_font(420.0))
+                            .text_size(px(9.5))
+                            .line_height(px(14.0))
+                            .text_color(palette.danger)
+                            .child("此操作不可撤销；点击“取消”不会删除任何插件数据。"),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(64.0))
+                    .px(px(20.0))
+                    .border_t_1()
+                    .border_color(palette.line)
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("plugin-center-clear-data-cancel")
+                            .h(px(ACTION_BUTTON_HEIGHT))
+                            .w(px(88.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(palette.line)
+                            .bg(palette.card)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .font(ui_font(520.0))
+                            .text_size(px(11.5))
+                            .text_color(palette.text2)
+                            .hover(move |style| style.bg(palette.card_strong))
+                            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                this.cancel_clear_data_confirmation(cx);
+                            }))
+                            .child("取消"),
+                    )
+                    .child(
+                        div()
+                            .id("plugin-center-clear-data-confirm")
+                            .h(px(ACTION_BUTTON_HEIGHT))
+                            .min_w(px(132.0))
+                            .px(px(14.0))
+                            .rounded(px(8.0))
+                            .bg(palette.danger)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .font(ui_font(560.0))
+                            .text_size(px(11.5))
+                            .text_color(palette.white)
+                            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                this.confirm_clear_data_confirmation(cx);
+                            }))
+                            .child("确认清除数据"),
+                    ),
+            );
+        div()
+            .id("plugin-center-clear-data-backdrop")
+            .occlude()
             .absolute()
             .top(px(0.0))
             .left(px(0.0))
@@ -3824,6 +4209,15 @@ fn list_status_bar(state: &PluginCenterState) -> Option<(NoticeKind, String, Str
             false,
         ));
     }
+    if market.is_isolated_snapshot() {
+        return Some((
+            NoticeKind::Warning,
+            "隔离测试快照（非正式发布）".to_owned(),
+            "当前目录来自显式隔离测试源（测试公钥/本地包），不是已发布市场；界面按测试来源展示，不得作为正式发布结论。"
+                .to_owned(),
+            false,
+        ));
+    }
     if market.offline {
         return Some((
             NoticeKind::Warning,
@@ -3871,6 +4265,9 @@ fn sync_footer_text(state: &PluginCenterState) -> String {
     let market = &state.market;
     if !market.configured {
         return "未配置市场 · 仅本地导入可用".to_owned();
+    }
+    if market.is_isolated_snapshot() {
+        return "隔离测试快照 · 非正式发布".to_owned();
     }
     if state
         .job
@@ -3973,7 +4370,7 @@ impl EntityInputHandler for PluginCenterView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if self.controller.state().confirmation.is_some() {
+        if self.has_active_modal() {
             return None;
         }
         Some(UTF16Selection {
@@ -4017,7 +4414,7 @@ impl EntityInputHandler for PluginCenterView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.controller.state().confirmation.is_some() {
+        if self.has_active_modal() {
             return;
         }
         let outcome = self
@@ -4041,7 +4438,7 @@ impl EntityInputHandler for PluginCenterView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.controller.state().confirmation.is_some() {
+        if self.has_active_modal() {
             return;
         }
         let outcome = self.query_field.replace_and_mark_text_in_range(
@@ -4092,7 +4489,7 @@ impl EntityInputHandler for PluginCenterView {
 
     /// 只在搜索框持焦且没有确认弹层时接受文本输入，防止后台动作被输入误触。
     fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.focus_handle.is_focused(window) && self.controller.state().confirmation.is_none()
+        self.focus_handle.is_focused(window) && !self.has_active_modal()
     }
 
     /// 报告文档 UTF-16 长度，帮助平台正确维护输入法上下文。
@@ -4109,5 +4506,28 @@ impl Render for PluginCenterView {
     /// 渲染整窗：根背景固定填满可调整窗口，列表/详情各自滚动，弹层绝对覆盖全窗。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.build_root(window, cx)
+    }
+}
+
+/// 隔离测试快照状态必须持续显示测试来源提示，不能伪装为正式已发布市场。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market::MarketSourceKind;
+
+    /// 测试快照状态的提示条和底栏必须明确写出“测试快照/非正式发布”。
+    #[test]
+    fn isolated_snapshot_ui_marks_test_source_as_unpublished() {
+        let mut state = PluginCenterState::empty();
+        state.market.configured = true;
+        state.market.source_kind = MarketSourceKind::IsolatedSnapshot;
+        state.market.sequence = Some(1);
+        let (_, title, message, _) = list_status_bar(&state).expect("隔离测试快照必须有提示条");
+        assert!(title.contains("测试快照"), "{title}");
+        assert!(title.contains("非正式发布"), "{title}");
+        assert!(message.contains("不是已发布市场"), "{message}");
+        let footer = sync_footer_text(&state);
+        assert!(footer.contains("隔离测试快照"), "{footer}");
+        assert!(footer.contains("非正式发布"), "{footer}");
     }
 }

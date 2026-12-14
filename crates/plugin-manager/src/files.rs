@@ -197,6 +197,25 @@ pub(crate) fn read_json_optional<T: serde::de::DeserializeOwned>(
     })
 }
 
+/// 判断文件属性是否为符号链接或 Windows 重解析点（含目录联接/挂载点）。
+///
+/// 只检查 `file_type().is_symlink()` 会漏掉 Windows junction，删除或备份数据前必须同时
+/// 检查重解析属性，避免越出插件目录操作外部目标。
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// 删除目录树（若存在）；只接受调用方保证位于插件根内的路径。
 pub(crate) fn remove_dir_if_exists(
     path: &Path,
@@ -204,11 +223,11 @@ pub(crate) fn remove_dir_if_exists(
 ) -> Result<bool, ManagerError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            if is_link_or_reparse(&metadata) {
                 return Err(ManagerError::new(
                     ManagerErrorKind::StateCorrupt,
                     operation,
-                    "拒绝跟随符号链接清理目录",
+                    "拒绝跟随符号链接或重解析点清理目录",
                 ));
             }
             if metadata.is_dir() {
@@ -231,11 +250,11 @@ pub(crate) fn copy_dir_recursive(
 ) -> Result<(), ManagerError> {
     let metadata =
         fs::symlink_metadata(source).map_err(|error| io_error_path(operation, source, error))?;
-    if metadata.file_type().is_symlink() {
+    if is_link_or_reparse(&metadata) {
         return Err(ManagerError::new(
             ManagerErrorKind::StateCorrupt,
             operation,
-            "插件数据目录包含符号链接，拒绝备份",
+            "插件数据目录包含符号链接或重解析点，拒绝备份",
         ));
     }
     if metadata.is_dir() {
@@ -281,11 +300,11 @@ pub(crate) fn collect_files(
     ) -> Result<(), ManagerError> {
         let metadata = fs::symlink_metadata(current)
             .map_err(|error| io_error_path(operation, current, error))?;
-        if metadata.file_type().is_symlink() {
+        if is_link_or_reparse(&metadata) {
             return Err(ManagerError::new(
                 ManagerErrorKind::StateCorrupt,
                 operation,
-                "安装目录包含符号链接",
+                "安装目录包含符号链接或重解析点",
             ));
         }
         if metadata.is_dir() {

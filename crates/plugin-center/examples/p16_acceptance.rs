@@ -21,11 +21,11 @@ use gpui_kit::{
     size,
 };
 use runba_plugin_center::{
-    ACTION_BUTTON_HEIGHT, CenterTab, CenterTheme, DETAIL_ACTIONS_TOP, DETAIL_PAD, InstallStatus,
-    JobKind, LIST_HEAD_HEIGHT, LIST_ROW_HEIGHT, LIST_WIDTH, MODAL_HEIGHT, MODAL_WIDTH,
-    ManagementAction, NAV_WIDTH, PluginCenterBackend, PluginCenterEvent, PluginCenterState,
-    PluginCenterView, PluginCenterViewOptions, TOPBAR_HEIGHT, open_plugin_center_window,
-    plugin_center_window_options,
+    ACTION_BUTTON_HEIGHT, CLEAR_DATA_MODAL_HEIGHT, CLEAR_DATA_MODAL_WIDTH, CenterTab, CenterTheme,
+    DETAIL_ACTIONS_TOP, DETAIL_PAD, InstallStatus, JobKind, LIST_HEAD_HEIGHT, LIST_ROW_HEIGHT,
+    LIST_WIDTH, MODAL_HEIGHT, MODAL_WIDTH, NAV_WIDTH, PluginCenterBackend, PluginCenterEvent,
+    PluginCenterState, PluginCenterView, PluginCenterViewOptions, TOPBAR_HEIGHT,
+    open_plugin_center_window, plugin_center_window_options,
 };
 use runba_plugin_manager::{InstallApproval, PluginState};
 use serde::Serialize;
@@ -664,6 +664,19 @@ fn modal_button_point(w: f32, h: f32, confirm: bool) -> (f32, f32) {
     (x, button_y)
 }
 
+/// 清除数据二次确认弹层按钮中心：confirm=false 返回取消，true 返回确认。
+fn clear_data_modal_button_point(w: f32, h: f32, confirm: bool) -> (f32, f32) {
+    let left = (w - CLEAR_DATA_MODAL_WIDTH) / 2.0;
+    let top = (h - CLEAR_DATA_MODAL_HEIGHT) / 2.0;
+    let button_y = top + CLEAR_DATA_MODAL_HEIGHT - 32.0;
+    let x = if confirm {
+        left + CLEAR_DATA_MODAL_WIDTH - 20.0 - 66.0
+    } else {
+        left + CLEAR_DATA_MODAL_WIDTH - 20.0 - 132.0 - 8.0 - 44.0
+    };
+    (x, button_y)
+}
+
 /// 右下角提示浮层动作按钮中心（“立即使用”）。
 fn toast_action_point(w: f32, h: f32) -> (f32, f32) {
     (w - 63.0, h - 63.0)
@@ -1133,6 +1146,23 @@ async fn run_all(
         .await?,
     );
     pump(cx, 3).await;
+    let selected_before_modal_click = snapshot(cx, &main).selected_id.clone();
+    if let Some((json_row_x, json_row_y)) = row_point_for(cx, &main, "com.example.json", w) {
+        click_at(cx, &main, json_row_x, json_row_y).await?;
+    }
+    let after_modal_click = snapshot(cx, &main);
+    let update_modal_click_blocked = after_modal_click.confirmation.is_some()
+        && after_modal_click.selected_id == selected_before_modal_click;
+    record(
+        &mut checks,
+        "install_confirmation_blocks_underlying_click",
+        update_modal_click_blocked,
+        format!(
+            "modal={} selected={:?}",
+            after_modal_click.confirmation.is_some(),
+            after_modal_click.selected_id
+        ),
+    );
     let (cancel_x, cancel_y) = modal_button_point(w, h, false);
     click_at(cx, &main, cancel_x, cancel_y).await?;
     pump(cx, 4).await;
@@ -1508,10 +1538,70 @@ async fn run_all(
     );
     let (clear_x, clear_y) = clear_data_point(w);
     click_at(cx, &main, clear_x, clear_y).await?;
+    let clear_confirm_open = wait_state(cx, &main, 4000, |state| {
+        state.clear_data_confirmation.is_some()
+    })
+    .await;
+    pump(cx, 4).await;
+    let data_state_file = json_data_dir.join("state.json");
+    let data_before_cancel = fs::read(&data_state_file).ok();
+    let calc_marker_before = fs::read(data_dir.join("acceptance.txt")).ok();
+    // 控制器层约束：弹层打开期间程序化请求另一目标不得替换待确认对象。
+    with_view(cx, main.window, |view, _, cx| {
+        view.request_clear_data_confirmation("runba.calculator", cx);
+    })?;
+    // 界面层约束：点击遮罩下另一插件列表行不得穿透改变选中项或确认目标。
+    let selected_before_click_through = snapshot(cx, &main).selected_id.clone();
+    if let Some((calc_row_x, calc_row_y)) = row_point_for(cx, &main, "runba.calculator", w) {
+        click_at(cx, &main, calc_row_x, calc_row_y).await?;
+    }
+    let after_click_through = snapshot(cx, &main);
+    let click_through_blocked = after_click_through
+        .clear_data_confirmation
+        .as_ref()
+        .is_some_and(|confirmation| confirmation.plugin_id == "com.example.json")
+        && after_click_through.selected_id == selected_before_click_through;
+    let (cancel_x, cancel_y) = clear_data_modal_button_point(w, h, false);
+    click_at(cx, &main, cancel_x, cancel_y).await?;
+    let clear_cancel_closed = wait_state(cx, &main, 4000, |state| {
+        state.clear_data_confirmation.is_none() && state.job.is_none()
+    })
+    .await;
+    pump(cx, 4).await;
+    let data_after_cancel = fs::read(&data_state_file).ok();
+    let cancel_lossless = clear_cancel_closed
+        && json_data_dir.exists()
+        && data_before_cancel.is_some()
+        && data_after_cancel == data_before_cancel;
+    let (clear_x, clear_y) = clear_data_point(w);
+    click_at(cx, &main, clear_x, clear_y).await?;
+    let clear_reopened = wait_state(cx, &main, 4000, |state| {
+        state.clear_data_confirmation.is_some()
+    })
+    .await;
+    pump(cx, 4).await;
+    let (clear_confirm_x, clear_confirm_y) = clear_data_modal_button_point(w, h, true);
+    click_at(cx, &main, clear_confirm_x, clear_confirm_y).await?;
     let cleared = wait_state(cx, &main, 4000, |state| {
         state.job.is_none() && !json_data_dir.exists()
     })
     .await;
+    let calc_marker_after = fs::read(data_dir.join("acceptance.txt")).ok();
+    let target_only_cleared = cleared
+        && calc_marker_after == calc_marker_before
+        && calc_marker_after.as_deref() == Some(b"keep-old-version-data".as_slice());
+    record(
+        &mut checks,
+        "clear_data_confirmation_cancel_lossless_and_confirm_deletes",
+        clear_confirm_open
+            && click_through_blocked
+            && cancel_lossless
+            && clear_reopened
+            && target_only_cleared,
+        format!(
+            "confirm_open={clear_confirm_open} click_through_blocked={click_through_blocked} cancel_closed={clear_cancel_closed} cancel_lossless={cancel_lossless} reopened={clear_reopened} cleared={cleared} target_only={target_only_cleared}"
+        ),
+    );
     // 启用：主按钮（处于 Disabled 时主按钮是“启用”）。
     click_at(cx, &main, primary_x, primary_y).await?;
     let enabled = wait_state(cx, &main, 4000, |state| {
@@ -1544,7 +1634,8 @@ async fn run_all(
         .iter()
         .any(|retention| retention.info.plugin_id == "com.example.json");
     with_view(cx, main.window, |view, _, cx| {
-        view.management_action("com.example.json", ManagementAction::ClearData, cx);
+        view.request_clear_data_confirmation("com.example.json", cx);
+        view.confirm_clear_data_confirmation(cx);
     })?;
     let retained_cleared = wait_state(cx, &main, 4000, |state| {
         state.job.is_none()
@@ -1558,13 +1649,14 @@ async fn run_all(
         &mut checks,
         "disable_clear_enable_uninstall_and_retained_data_cleanup",
         disabled
+            && clear_confirm_open
             && cleared
             && enabled
             && uninstalled
             && retained_after_uninstall
             && retained_cleared,
         format!(
-            "disabled={disabled} cleared={cleared} enabled={enabled} uninstalled={uninstalled} retained={retained_after_uninstall} retained_cleared={retained_cleared}"
+            "disabled={disabled} confirm_open={clear_confirm_open} cleared={cleared} enabled={enabled} uninstalled={uninstalled} retained={retained_after_uninstall} retained_cleared={retained_cleared}"
         ),
     );
 

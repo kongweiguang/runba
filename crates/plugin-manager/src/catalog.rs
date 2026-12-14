@@ -13,7 +13,7 @@ use runba_contracts::{
 use runba_market_signature::{AcceptRequest, CatalogState, KeyRing, accept_catalog_snapshot};
 
 use crate::error::{ManagerError, ManagerErrorKind, sanitize_single_line};
-use crate::model::SourceRecord;
+use crate::model::{SourceKind, SourceRecord};
 
 /// 已通过签名与契约校验的市场目录快照；字段私有以保证只能由验签入口构造。
 #[derive(Debug, Clone)]
@@ -81,6 +81,7 @@ impl VerifiedCatalogSnapshot {
         package_sha256: &str,
         package_size: u64,
         official_publisher_id: &str,
+        source_kind: SourceKind,
     ) -> Result<SourceRecord, ManagerError> {
         let plugin = self
             .catalog
@@ -141,9 +142,11 @@ impl VerifiedCatalogSnapshot {
                 "包体 SHA-256 与可信目录下载摘要不一致",
             ));
         }
-        let official = plugin.publisher.id.as_str() == official_publisher_id;
+        // 隔离测试快照即使声明官方发布者 ID 也必须持久化为非官方测试来源，避免重启后冒充已发布来源。
+        let official = source_kind == SourceKind::Market
+            && plugin.publisher.id.as_str() == official_publisher_id;
         Ok(SourceRecord {
-            kind: crate::model::SourceKind::Market,
+            kind: source_kind,
             origin: format!("{}@{}", manifest.id.as_str(), manifest.version.as_str()),
             official,
             publisher_id: Some(plugin.publisher.id.as_str().to_owned()),

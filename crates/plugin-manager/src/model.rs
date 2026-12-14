@@ -132,6 +132,8 @@ pub fn current_platform() -> Platform {
 pub enum SourceKind {
     Local,
     Market,
+    /// 显式隔离测试快照来源：保留 P03 原 ID/签名，可安装原官方 ID，但永不标记为官方发布。
+    MarketTest,
 }
 
 impl SourceKind {
@@ -140,6 +142,7 @@ impl SourceKind {
         match self {
             Self::Local => "local",
             Self::Market => "market",
+            Self::MarketTest => "market-test",
         }
     }
 }
@@ -534,6 +537,11 @@ pub enum PackageSource {
         path: PathBuf,
         snapshot: VerifiedCatalogSnapshot,
     },
+    /// 隔离测试快照来源；与原市场来源共用完整摘要/清单校验，但持久化身份为非官方测试来源。
+    MarketTest {
+        path: PathBuf,
+        snapshot: VerifiedCatalogSnapshot,
+    },
 }
 
 impl PackageSource {
@@ -550,10 +558,20 @@ impl PackageSource {
         }
     }
 
+    /// 构造隔离测试快照来源；只供显式隔离测试模式使用，独立持久化身份避免重启后冒充正式官方来源。
+    pub fn market_test(path: impl Into<PathBuf>, snapshot: VerifiedCatalogSnapshot) -> Self {
+        Self::MarketTest {
+            path: path.into(),
+            snapshot,
+        }
+    }
+
     /// 返回实际包文件路径，预检与确认复核都从同一路径重新读取并计算摘要。
     pub fn path(&self) -> &PathBuf {
         match self {
-            Self::Local { path } | Self::Market { path, .. } => path,
+            Self::Local { path } | Self::Market { path, .. } | Self::MarketTest { path, .. } => {
+                path
+            }
         }
     }
 }

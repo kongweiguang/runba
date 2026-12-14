@@ -18,13 +18,14 @@ use runba_market_signature::{CatalogState, MAX_CATALOG_BYTES, MAX_SIGNATURE_FILE
 use runba_plugin_manager::{
     InstallApproval, InstallReceipt, ManagerConfig, ManagerError, PackageSource, PluginDetails,
     PluginLifecycle, PluginManager, PluginState, PreflightReport, RecoveryReport, RetainedDataInfo,
-    UninstallReport, VerifiedCatalogSnapshot, verify_catalog_snapshot,
+    SourceKind, UninstallReport, VerifiedCatalogSnapshot, verify_catalog_snapshot,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::market::{
-    FetchError, FetchErrorKind, FetchOptions, MarketConfig, now_unix_ms, relative_time_text,
+    FetchError, FetchErrorKind, FetchOptions, MarketConfig, MarketSourceKind, now_unix_ms,
+    relative_time_text,
 };
 use crate::model::CachedMarketState;
 
@@ -136,6 +137,8 @@ impl std::error::Error for CenterError {}
 #[derive(Clone, Debug, Default)]
 pub struct MarketStatusView {
     pub configured: bool,
+    /// 市场配置来源类型；隔离快照必须明确显示为测试来源，不能被当成正式发布。
+    pub source_kind: MarketSourceKind,
     pub source_url: Option<String>,
     pub sequence: Option<u64>,
     pub digest_hex: Option<String>,
@@ -161,6 +164,11 @@ impl MarketStatusView {
     /// 是否存在可用的已验证目录快照。
     pub fn has_catalog(&self) -> bool {
         self.sequence.is_some()
+    }
+
+    /// 是否为显式隔离测试快照；界面据此展示测试来源提示并避免正式发布措辞。
+    pub fn is_isolated_snapshot(&self) -> bool {
+        self.source_kind.is_isolated_snapshot()
     }
 }
 
@@ -239,6 +247,10 @@ struct MarketRuntime {
     state: Option<CatalogState>,
     bytes: Option<Vec<u8>>,
     signature: Option<String>,
+    /// 当前内存中已验证可用的缓存代数名；回退恢复后指向有效旧代，供下次提交保留。
+    generation: Option<String>,
+    /// 根状态损坏/缺失且无任何可验签缓存能建立防回滚下限时置真，刷新失败关闭。
+    cache_recovery_blocked: bool,
 }
 
 /// 插件中心后台服务句柄；克隆共享同一个 P11 管理器、市场状态与临时文件登记。
@@ -286,6 +298,7 @@ impl PluginCenterBackend {
         let mut runtime = MarketRuntime {
             status: MarketStatusView {
                 configured: market.is_configured(),
+                source_kind: market.source_kind(),
                 source_url: market.source_host(),
                 ..Default::default()
             },
@@ -293,6 +306,8 @@ impl PluginCenterBackend {
             state: None,
             bytes: None,
             signature: None,
+            generation: None,
+            cache_recovery_blocked: false,
         };
         load_cache(&market, &mut runtime);
         let inner = Arc::new(BackendInner {
@@ -348,18 +363,43 @@ impl PluginCenterBackend {
     }
 
     /// 返回已安装插件详情与保留数据目录；挂起事务时返回空列表，由界面提示需重新打开。
+    ///
+    /// 隔离测试快照模式在插件中心边界把已安装市场来源统一投影为非官方测试来源，
+    /// 防止原始 P11 按发布者字符串得出的 official 状态在重启或详情页中泄露为正式发布。
     pub fn installed_snapshot(&self) -> InstalledSnapshot {
-        let installed = self
+        let mut installed: Vec<PluginDetails> = self
             .inner
             .manager
             .list_plugins()
             .into_iter()
             .filter_map(|summary| self.inner.manager.get_plugin(&summary.id).ok())
             .collect();
+        if self.inner.market.is_isolated_snapshot() {
+            for details in &mut installed {
+                if matches!(
+                    details.summary.source.kind,
+                    SourceKind::Market | SourceKind::MarketTest
+                ) {
+                    details.summary.source.official = false;
+                }
+            }
+        }
         let retained = self.inner.manager.list_retained_data().unwrap_or_default();
         InstalledSnapshot {
             installed,
             retained,
+        }
+    }
+
+    /// 标记隔离测试快照预检报告：保留原 ID/签名/权限，但清除官方状态并加入测试来源警告。
+    fn mark_test_source_report(&self, report: &mut PreflightReport) {
+        if !self.inner.market.is_isolated_snapshot() {
+            return;
+        }
+        report.source.official = false;
+        const WARNING: &str = "隔离测试快照来源（非正式发布）：目录与包通过原 P03 签名校验，但不会被标记为官方或已发布来源";
+        if !report.warnings.iter().any(|warning| warning == WARNING) {
+            report.warnings.push(WARNING.to_owned());
         }
     }
 
@@ -380,6 +420,7 @@ impl PluginCenterBackend {
         if !self.inner.market.is_configured() {
             let mut runtime = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
             runtime.status.configured = false;
+            runtime.status.source_kind = self.inner.market.source_kind();
             runtime.status.source_url = self.inner.market.source_host();
             return Err(CenterError::new(
                 "market-unconfigured",
@@ -393,6 +434,16 @@ impl PluginCenterBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if cancel.is_cancelled() {
             return Err(CenterError::cancelled());
+        }
+        let recovery_blocked = {
+            let runtime = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
+            runtime.cache_recovery_blocked
+        };
+        if recovery_blocked {
+            return self.fail_refresh(CenterError::new(
+                "cache-invalid",
+                "本地目录状态缓存损坏或缺失且无法建立防回滚下限；已拒绝把当前目录当作首次安装，请修复或清理缓存后再刷新",
+            ));
         }
         let keyring = self
             .inner
@@ -490,7 +541,11 @@ impl PluginCenterBackend {
         let snapshot = accepted.snapshot.clone();
         let next_state = accepted.next_state;
         on_progress(82.0, "正在写入最后有效缓存");
-        if let Err(error) = persist_cache(
+        let previous_valid_generation = {
+            let runtime = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
+            runtime.generation.clone()
+        };
+        let new_generation = match persist_cache(
             &self.inner.market.cache_dir,
             &catalog_bytes,
             &signature_text,
@@ -501,10 +556,13 @@ impl PluginCenterBackend {
                 fetched_at_unix_ms: fetched_at,
                 source_host: self.inner.market.source_host(),
                 key_id_hex: Some(key_id_hex.clone()),
+                cache_generation: None,
             },
+            previous_valid_generation.as_deref(),
         ) {
-            return self.fail_refresh(error);
-        }
+            Ok(generation) => generation,
+            Err(error) => return self.fail_refresh(error),
+        };
         {
             let mut runtime = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
             runtime.status.configured = true;
@@ -520,6 +578,8 @@ impl PluginCenterBackend {
             runtime.state = Some(next_state);
             runtime.bytes = Some(catalog_bytes);
             runtime.signature = Some(signature_text);
+            runtime.generation = Some(new_generation);
+            runtime.cache_recovery_blocked = false;
         }
         on_progress(100.0, "目录已更新并验证签名");
         Ok(RefreshOutcome {
@@ -666,8 +726,12 @@ impl PluginCenterBackend {
             ));
         }
         on_progress(70.0, "下载摘要复核通过，正在预检插件包");
-        let source = PackageSource::market(&temp_path, snapshot);
-        let report = match self.inner.manager.preflight(source) {
+        let source = if self.inner.market.is_isolated_snapshot() {
+            PackageSource::market_test(&temp_path, snapshot)
+        } else {
+            PackageSource::market(&temp_path, snapshot)
+        };
+        let mut report = match self.inner.manager.preflight(source) {
             Ok(report) => report,
             Err(error) => {
                 let _ = fs::remove_file(&temp_path);
@@ -676,6 +740,7 @@ impl PluginCenterBackend {
                 return Err(mapped);
             }
         };
+        self.mark_test_source_report(&mut report);
         if cancel.is_cancelled() {
             let preflight_id = report.preflight_id.clone();
             let _ = fs::remove_file(&temp_path);
@@ -773,7 +838,15 @@ impl PluginCenterBackend {
             let _ = fs::remove_file(temp_path);
         }
         match result {
-            Ok(receipt) => {
+            Ok(mut receipt) => {
+                if self.inner.market.is_isolated_snapshot()
+                    && matches!(
+                        receipt.source.kind,
+                        SourceKind::Market | SourceKind::MarketTest
+                    )
+                {
+                    receipt.source.official = false;
+                }
                 on_progress(92.0, "版本已切换并通过健康检查");
                 let snapshot = self.installed_snapshot();
                 let mode = if receipt.previous_version.is_some() {
@@ -936,7 +1009,425 @@ fn sanitize_file_component(value: &str) -> String {
         .collect()
 }
 
-/// 加载磁盘上最后有效缓存；先验签与单调性检查，失败只记录 cache_error，原件保留。
+/// 缓存代数目录名；每代三件完整写入后再由根 `state.json` 原子提交指向。
+const CACHE_GENERATIONS_DIR: &str = "generations";
+
+/// 把 IO 故障转成稳定 cache-io 错误，保留单行原因避免诊断被系统换行撑开。
+fn cache_io_error(action: &str, error: &std::io::Error) -> CenterError {
+    CenterError::new(
+        "cache-io",
+        format!(
+            "{action}：{}",
+            crate::market::sanitize_line(&error.to_string())
+        ),
+    )
+}
+
+/// 判断缓存代数目录名是否为单个安全组件，防止损坏状态指针导致路径穿越。
+fn is_safe_generation_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && !name.contains("..")
+}
+
+/// 序列化缓存状态为 UTF-8 JSON 字节，供代内状态与原子提交指针共用。
+fn serialize_cache_state(state: &CachedMarketState) -> Result<Vec<u8>, CenterError> {
+    serde_json::to_vec_pretty(state).map_err(|error| {
+        CenterError::new(
+            "cache-io",
+            format!(
+                "无法序列化目录状态：{}",
+                crate::market::sanitize_line(&error.to_string())
+            ),
+        )
+    })
+}
+
+/// 在新代数目录内写入并同步单个完整文件；目录唯一且尚未被指针引用，无需覆盖旧文件。
+fn write_generation_file(path: &Path, bytes: &[u8]) -> Result<(), CenterError> {
+    let mut file =
+        fs::File::create(path).map_err(|error| cache_io_error("创建缓存代文件失败", &error))?;
+    file.write_all(bytes)
+        .map_err(|error| cache_io_error("写入缓存代文件失败", &error))?;
+    file.sync_all()
+        .map_err(|error| cache_io_error("同步缓存代文件失败", &error))?;
+    Ok(())
+}
+
+/// 生成唯一缓存代数名，包含序号、摘要前缀、进程与自增序号便于诊断且保证文件安全。
+fn next_generation_name(sequence: u64, digest_hex: &str) -> String {
+    let digest_prefix: String = digest_hex.chars().take(12).collect();
+    format!(
+        "seq-{sequence}-{digest_prefix}-{}-{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// 先把目录、签名与状态完整写入独立代数目录并同步，失败时清理半成品目录。
+fn write_cache_generation(
+    cache_dir: &Path,
+    catalog_bytes: &[u8],
+    signature_text: &str,
+    state: &CachedMarketState,
+) -> Result<(String, CachedMarketState, Vec<u8>), CenterError> {
+    let generations_dir = cache_dir.join(CACHE_GENERATIONS_DIR);
+    fs::create_dir_all(&generations_dir)
+        .map_err(|error| cache_io_error("创建缓存代目录失败", &error))?;
+    let generation = next_generation_name(state.last_sequence, &state.last_digest);
+    let generation_dir = generations_dir.join(&generation);
+    fs::create_dir(&generation_dir).map_err(|error| cache_io_error("创建缓存代失败", &error))?;
+    let mut generation_state = state.clone();
+    generation_state.cache_generation = Some(generation.clone());
+    let write_result = (|| -> Result<Vec<u8>, CenterError> {
+        let state_bytes = serialize_cache_state(&generation_state)?;
+        write_generation_file(&generation_dir.join("catalog.json"), catalog_bytes)?;
+        write_generation_file(
+            &generation_dir.join("catalog.json.minisig"),
+            signature_text.as_bytes(),
+        )?;
+        write_generation_file(&generation_dir.join("state.json"), &state_bytes)?;
+        Ok(state_bytes)
+    })();
+    match write_result {
+        Ok(state_bytes) => Ok((generation, generation_state, state_bytes)),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&generation_dir);
+            Err(error)
+        }
+    }
+}
+
+/// 从根状态文件读取当前已提交代数名；仅作为备份/清理提示，损坏时返回 None 不主动报错。
+fn read_committed_generation(cache_dir: &Path) -> Option<String> {
+    let bytes = read_bounded(&cache_dir.join("state.json"), MAX_STATE_BYTES as u64).ok()?;
+    let persisted: CachedMarketState = serde_json::from_slice(&bytes).ok()?;
+    persisted
+        .cache_generation
+        .filter(|name| is_safe_generation_name(name))
+}
+
+/// 根目录镜像旧三件的可恢复备份，用于任一镜像覆盖/指针写入失败时回滚根文件。
+struct MirrorBackup {
+    catalog: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
+}
+
+/// 在任何根镜像替换前读取旧目录与签名（优先上一代目录，回退旧根文件）。
+fn capture_mirror_backup(cache_dir: &Path, previous_generation: Option<&str>) -> MirrorBackup {
+    if let Some(generation) = previous_generation.filter(|name| is_safe_generation_name(name)) {
+        let generation_dir = cache_dir.join(CACHE_GENERATIONS_DIR).join(generation);
+        let catalog = read_bounded(
+            &generation_dir.join("catalog.json"),
+            MAX_CATALOG_BYTES as u64,
+        )
+        .ok();
+        let signature = read_bounded(
+            &generation_dir.join("catalog.json.minisig"),
+            MAX_SIGNATURE_FILE_BYTES as u64,
+        )
+        .ok();
+        if catalog.is_some() || signature.is_some() {
+            return MirrorBackup { catalog, signature };
+        }
+    }
+    MirrorBackup {
+        catalog: read_bounded(&cache_dir.join("catalog.json"), MAX_CATALOG_BYTES as u64).ok(),
+        signature: read_bounded(
+            &cache_dir.join("catalog.json.minisig"),
+            MAX_SIGNATURE_FILE_BYTES as u64,
+        )
+        .ok(),
+    }
+}
+
+/// 尽力恢复旧根镜像；恢复失败不覆盖原始持久化错误，旧代数与状态指针仍是权威回退依据。
+fn restore_mirror_backup(cache_dir: &Path, backup: &MirrorBackup) {
+    if let Some(catalog) = &backup.catalog {
+        let _ = write_atomic(&cache_dir.join("catalog.json"), catalog);
+    }
+    if let Some(signature) = &backup.signature {
+        let _ = write_atomic(&cache_dir.join("catalog.json.minisig"), signature);
+    }
+}
+
+/// 清理不再需要的历史代数，只保留刚提交代与上一代以便损坏时回退。
+fn prune_old_generations(cache_dir: &Path, current: &str, previous: Option<&str>) {
+    let generations_dir = cache_dir.join(CACHE_GENERATIONS_DIR);
+    let Ok(entries) = fs::read_dir(&generations_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_safe_generation_name(&name) || name == current || previous == Some(name.as_str()) {
+            continue;
+        }
+        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// 一代缓存加载结果：保留原始字节、签名与已验证快照，供运行时状态回填。
+struct LoadedCacheGeneration {
+    generation: Option<String>,
+    metadata: CachedMarketState,
+    saved_state: CatalogState,
+    accepted: runba_plugin_manager::CatalogAcceptance,
+    catalog_bytes: Vec<u8>,
+    signature_text: String,
+}
+
+/// 读取并验证单个版本化缓存代；要求目录、签名、状态与可选提交指针逐项一致。
+fn load_cache_generation(
+    keyring: &runba_market_signature::KeyRing,
+    generation_dir: &Path,
+    generation: Option<&str>,
+    expected: Option<(u64, &str)>,
+) -> Result<LoadedCacheGeneration, CenterError> {
+    let state_bytes = read_bounded(&generation_dir.join("state.json"), MAX_STATE_BYTES as u64)?;
+    let metadata: CachedMarketState = serde_json::from_slice(&state_bytes)
+        .map_err(|_| CenterError::new("cache-io", "缓存代状态不是合法 JSON"))?;
+    if metadata.schema_version != CACHE_SCHEMA_VERSION {
+        return Err(CenterError::new("cache-io", "缓存代状态版本不受支持"));
+    }
+    let saved_state = CatalogState::from_hex(metadata.last_sequence, &metadata.last_digest)
+        .map_err(|error| CenterError::new("cache-io", error.message()))?;
+    if let Some((expected_sequence, expected_digest)) = expected
+        && (metadata.last_sequence != expected_sequence || metadata.last_digest != expected_digest)
+    {
+        return Err(CenterError::new("cache-io", "缓存代状态与已提交指针不一致"));
+    }
+    let catalog_bytes = read_bounded(
+        &generation_dir.join("catalog.json"),
+        MAX_CATALOG_BYTES as u64,
+    )?;
+    let signature_bytes = read_bounded(
+        &generation_dir.join("catalog.json.minisig"),
+        MAX_SIGNATURE_FILE_BYTES as u64,
+    )?;
+    let signature_text = String::from_utf8(signature_bytes)
+        .map_err(|_| CenterError::new("cache-io", "缓存代签名不是合法 UTF-8"))?;
+    let accepted =
+        verify_catalog_snapshot(&catalog_bytes, &signature_text, keyring, Some(&saved_state))
+            .map_err(|error| CenterError::new("cache-io", error.message()))?;
+    if accepted.snapshot.sequence() != saved_state.last_sequence()
+        || accepted.snapshot.digest_hex() != saved_state.last_digest_hex()
+    {
+        return Err(CenterError::new(
+            "cache-io",
+            "缓存代目录序号或摘要与其状态不一致",
+        ));
+    }
+    Ok(LoadedCacheGeneration {
+        generation: generation.map(str::to_owned),
+        metadata,
+        saved_state,
+        accepted,
+        catalog_bytes,
+        signature_text,
+    })
+}
+
+/// 在提交指针所指代数不可用时，从历史代数中选择序号不超最后提交状态的最新有效一代。
+fn find_fallback_generation(
+    keyring: &runba_market_signature::KeyRing,
+    cache_dir: &Path,
+    skip_generation: &str,
+    committed_state: &CatalogState,
+) -> Option<LoadedCacheGeneration> {
+    let generations_dir = cache_dir.join(CACHE_GENERATIONS_DIR);
+    let entries = fs::read_dir(&generations_dir).ok()?;
+    let mut best: Option<LoadedCacheGeneration> = None;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_safe_generation_name(&name) || name == skip_generation {
+            continue;
+        }
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(candidate) = load_cache_generation(keyring, &entry.path(), Some(&name), None) else {
+            continue;
+        };
+        if candidate.saved_state.last_sequence() > committed_state.last_sequence() {
+            continue;
+        }
+        if candidate.saved_state.last_sequence() == committed_state.last_sequence()
+            && candidate.saved_state.last_digest_hex() != committed_state.last_digest_hex()
+        {
+            continue;
+        }
+        let replace = best.as_ref().is_none_or(|current| {
+            candidate.saved_state.last_sequence() > current.saved_state.last_sequence()
+                || (candidate.saved_state.last_sequence() == current.saved_state.last_sequence()
+                    && candidate.metadata.fetched_at_unix_ms > current.metadata.fetched_at_unix_ms)
+        });
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+/// 把已验证的缓存内容回填到运行时；warning 只在从旧代恢复时显示，不覆盖最后提交序号状态。
+fn apply_loaded_cache(
+    runtime: &mut MarketRuntime,
+    metadata: &CachedMarketState,
+    loaded: LoadedCacheGeneration,
+    committed_state: CatalogState,
+    warning: Option<String>,
+) {
+    runtime.status.configured = true;
+    runtime.status.sequence = Some(loaded.accepted.snapshot.sequence());
+    runtime.status.digest_hex = Some(loaded.accepted.snapshot.digest_hex().to_owned());
+    runtime.status.key_id_hex = Some(loaded.accepted.snapshot.key_id_hex().to_owned());
+    runtime.status.fetched_at_unix_ms = Some(metadata.fetched_at_unix_ms);
+    runtime.status.from_cache = true;
+    runtime.status.offline = false;
+    runtime.status.cache_error = warning;
+    runtime.generation = loaded.generation;
+    runtime.catalog = Some(loaded.accepted.snapshot);
+    runtime.state = Some(committed_state);
+    runtime.bytes = Some(loaded.catalog_bytes);
+    runtime.signature = Some(loaded.signature_text);
+    runtime.cache_recovery_blocked = false;
+    let _ = loaded.saved_state;
+}
+
+/// 根状态文件损坏或缺失时，从可验签缓存代与根镜像恢复最后有效目录和防回滚下限。
+///
+/// 只在签名与 P03 契约校验通过后采信候选；同序号出现不同目录摘要视为冲突并失败关闭，
+/// 找不到任何可验签数据时置 `cache_recovery_blocked`，绝不让后续刷新退化成首次安装。
+fn recover_cache_without_state(
+    keyring: &runba_market_signature::KeyRing,
+    cache_dir: &Path,
+    root_catalog: &Path,
+    root_signature: &Path,
+    runtime: &mut MarketRuntime,
+    reason: &str,
+) {
+    let mut best: Option<LoadedCacheGeneration> = None;
+    let mut conflict_sequence: Option<u64> = None;
+    let mut consider = |candidate: LoadedCacheGeneration| {
+        let sequence = candidate.saved_state.last_sequence();
+        let digest = candidate.saved_state.last_digest_hex();
+        match &best {
+            None => {
+                best = Some(candidate);
+                conflict_sequence = None;
+            }
+            Some(current) => {
+                let current_sequence = current.saved_state.last_sequence();
+                if sequence > current_sequence {
+                    best = Some(candidate);
+                    conflict_sequence = None;
+                } else if sequence == current_sequence {
+                    if digest != current.saved_state.last_digest_hex() {
+                        conflict_sequence = Some(sequence);
+                    } else if current.generation.is_none() && candidate.generation.is_some() {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
+    };
+
+    let generations_dir = cache_dir.join(CACHE_GENERATIONS_DIR);
+    if let Ok(entries) = fs::read_dir(&generations_dir) {
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_safe_generation_name(&name)
+                || !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+            {
+                continue;
+            }
+            if let Ok(candidate) = load_cache_generation(keyring, &entry.path(), Some(&name), None)
+            {
+                consider(candidate);
+            }
+        }
+    }
+    let root_candidate = (|| -> Option<LoadedCacheGeneration> {
+        let catalog_bytes = read_bounded(root_catalog, MAX_CATALOG_BYTES as u64).ok()?;
+        let signature_bytes = read_bounded(root_signature, MAX_SIGNATURE_FILE_BYTES as u64).ok()?;
+        let signature_text = String::from_utf8(signature_bytes).ok()?;
+        let accepted =
+            verify_catalog_snapshot(&catalog_bytes, &signature_text, keyring, None).ok()?;
+        let fetched_at_unix_ms = fs::metadata(root_catalog)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let metadata = CachedMarketState {
+            schema_version: CACHE_SCHEMA_VERSION,
+            last_sequence: accepted.snapshot.sequence(),
+            last_digest: accepted.snapshot.digest_hex().to_owned(),
+            fetched_at_unix_ms,
+            source_host: None,
+            key_id_hex: Some(accepted.snapshot.key_id_hex().to_owned()),
+            cache_generation: None,
+        };
+        Some(LoadedCacheGeneration {
+            generation: None,
+            metadata,
+            saved_state: accepted.next_state,
+            accepted,
+            catalog_bytes,
+            signature_text,
+        })
+    })();
+    if let Some(candidate) = root_candidate {
+        consider(candidate);
+    }
+
+    if let Some(sequence) = conflict_sequence {
+        runtime.cache_recovery_blocked = true;
+        runtime.status.cache_error = Some(format!(
+            "本地目录状态缓存{reason}，且序号 {sequence} 存在冲突的可验签缓存，无法建立唯一防回滚下限；已保留原件并拒绝刷新"
+        ));
+        return;
+    }
+    match best {
+        Some(candidate) => {
+            let committed_state = candidate.saved_state;
+            let metadata = candidate.metadata.clone();
+            let sequence = candidate.accepted.snapshot.sequence();
+            let warning = format!(
+                "本地目录状态缓存{reason}，已从可验签缓存恢复防回滚下限（序号 {sequence}）并保留最后有效目录"
+            );
+            apply_loaded_cache(
+                runtime,
+                &metadata,
+                candidate,
+                committed_state,
+                Some(warning),
+            );
+        }
+        None => {
+            runtime.cache_recovery_blocked = true;
+            runtime.status.cache_error = Some(format!(
+                "本地目录状态缓存{reason}，且未找到可验签缓存，无法建立防回滚下限；已保留原件并拒绝按首次安装刷新"
+            ));
+        }
+    }
+}
+
+/// 加载磁盘上最后有效缓存；优先读取原子指针所指完整缓存代，损坏时回退上一代并保留旧原件。
+///
+/// 旧版无 `cacheGeneration` 的根三件缓存仍按兼容路径读取。根 `state.json` 是唯一原子提交
+/// 指针：先完整写入新代目录再替换根镜像，最后原子替换状态文件；任一阶段失败都会保留
+/// 旧指针与旧代，重启时不会因多文件覆盖不一致丢弃最后有效目录。
 fn load_cache(market: &MarketConfig, runtime: &mut MarketRuntime) {
     if !market.is_configured() {
         return;
@@ -948,70 +1439,208 @@ fn load_cache(market: &MarketConfig, runtime: &mut MarketRuntime) {
     let catalog_path = market.cache_dir.join("catalog.json");
     let signature_path = market.cache_dir.join("catalog.json.minisig");
     let state_path = market.cache_dir.join("state.json");
-    if !catalog_path.exists() && !signature_path.exists() && !state_path.exists() {
+    let generations_dir = market.cache_dir.join(CACHE_GENERATIONS_DIR);
+    if !catalog_path.exists()
+        && !signature_path.exists()
+        && !state_path.exists()
+        && !generations_dir.exists()
+    {
         return;
     }
-    let read_catalog = read_bounded(&catalog_path, MAX_CATALOG_BYTES as u64);
-    let read_signature = read_bounded(&signature_path, MAX_SIGNATURE_FILE_BYTES as u64);
-    let read_state = read_bounded(&state_path, MAX_STATE_BYTES as u64);
-    let (catalog_bytes, signature_bytes, state_bytes) =
-        match (read_catalog, read_signature, read_state) {
-            (Ok(catalog), Ok(signature), Ok(state)) => (catalog, signature, state),
-            _ => {
-                runtime.status.cache_error =
-                    Some("本地目录缓存不完整，已忽略并保留原件".to_owned());
-                return;
-            }
-        };
-    let signature_text = match String::from_utf8(signature_bytes) {
-        Ok(text) => text,
+    let state_bytes = match read_bounded(&state_path, MAX_STATE_BYTES as u64) {
+        Ok(state) => state,
         Err(_) => {
-            runtime.status.cache_error = Some("本地目录签名缓存不是合法 UTF-8，已忽略".to_owned());
+            recover_cache_without_state(
+                keyring,
+                &market.cache_dir,
+                &catalog_path,
+                &signature_path,
+                runtime,
+                "缺失或无法读取",
+            );
             return;
         }
     };
     let persisted: CachedMarketState = match serde_json::from_slice(&state_bytes) {
         Ok(state) => state,
         Err(_) => {
-            runtime.status.cache_error = Some("本地目录状态缓存损坏，已忽略并保留原件".to_owned());
+            recover_cache_without_state(
+                keyring,
+                &market.cache_dir,
+                &catalog_path,
+                &signature_path,
+                runtime,
+                "损坏",
+            );
             return;
         }
     };
     if persisted.schema_version != CACHE_SCHEMA_VERSION {
-        runtime.status.cache_error = Some(format!(
-            "本地目录缓存版本 {} 不受支持，已保留原件",
-            persisted.schema_version
-        ));
+        recover_cache_without_state(
+            keyring,
+            &market.cache_dir,
+            &catalog_path,
+            &signature_path,
+            runtime,
+            "版本不受支持",
+        );
         return;
     }
     let saved_state = match CatalogState::from_hex(persisted.last_sequence, &persisted.last_digest)
     {
         Ok(state) => state,
         Err(_) => {
-            runtime.status.cache_error =
-                Some("本地目录缓存序号或摘要损坏，已忽略并保留原件".to_owned());
+            recover_cache_without_state(
+                keyring,
+                &market.cache_dir,
+                &catalog_path,
+                &signature_path,
+                runtime,
+                "序号或摘要损坏",
+            );
+            return;
+        }
+    };
+
+    if let Some(generation) = persisted.cache_generation.as_deref() {
+        if !is_safe_generation_name(generation) {
+            recover_cache_without_state(
+                keyring,
+                &market.cache_dir,
+                &catalog_path,
+                &signature_path,
+                runtime,
+                "版本指针非法",
+            );
+            return;
+        }
+        let generation_dir = generations_dir.join(generation);
+        match load_cache_generation(
+            keyring,
+            &generation_dir,
+            Some(generation),
+            Some((persisted.last_sequence, persisted.last_digest.as_str())),
+        ) {
+            Ok(loaded) => {
+                apply_loaded_cache(runtime, &persisted, loaded, saved_state, None);
+                return;
+            }
+            Err(primary_error) => {
+                if let Some(fallback) =
+                    find_fallback_generation(keyring, &market.cache_dir, generation, &saved_state)
+                {
+                    let warning = format!(
+                        "最新缓存代不可用，已恢复上一代有效缓存（序号 {}）：{}",
+                        fallback.accepted.snapshot.sequence(),
+                        primary_error.message
+                    );
+                    let metadata = fallback.metadata.clone();
+                    apply_loaded_cache(runtime, &metadata, fallback, saved_state, Some(warning));
+                    return;
+                }
+                // 代数目录缺失时，若根镜像恰好仍是已提交段完整且匹配的组合，也作为恢复候选。
+                if let Ok(catalog_bytes) = read_bounded(&catalog_path, MAX_CATALOG_BYTES as u64)
+                    && let Ok(signature_bytes) =
+                        read_bounded(&signature_path, MAX_SIGNATURE_FILE_BYTES as u64)
+                    && let Ok(signature_text) = String::from_utf8(signature_bytes)
+                    && let Ok(accepted) = verify_catalog_snapshot(
+                        &catalog_bytes,
+                        &signature_text,
+                        keyring,
+                        Some(&saved_state),
+                    )
+                    && accepted.snapshot.sequence() == saved_state.last_sequence()
+                    && accepted.snapshot.digest_hex() == saved_state.last_digest_hex()
+                {
+                    let warning = format!(
+                        "最新缓存代不可用，已从完整根缓存镜像恢复：{}",
+                        primary_error.message
+                    );
+                    apply_loaded_cache(
+                        runtime,
+                        &persisted,
+                        LoadedCacheGeneration {
+                            generation: None,
+                            metadata: persisted.clone(),
+                            saved_state,
+                            accepted,
+                            catalog_bytes,
+                            signature_text,
+                        },
+                        saved_state,
+                        Some(warning),
+                    );
+                    return;
+                }
+                runtime.state = Some(saved_state);
+                runtime.status.cache_error = Some(format!(
+                    "本地目录缓存未通过验签或序号检查：{}；已保留最后已知序号 {} 作为防回滚下限",
+                    primary_error.message,
+                    saved_state.last_sequence()
+                ));
+                return;
+            }
+        }
+    }
+
+    // 旧版缓存没有版本指针：保持原有根三件兼容读取与失败提示。
+    let read_catalog = read_bounded(&catalog_path, MAX_CATALOG_BYTES as u64);
+    let read_signature = read_bounded(&signature_path, MAX_SIGNATURE_FILE_BYTES as u64);
+    let (catalog_bytes, signature_bytes) = match (read_catalog, read_signature) {
+        (Ok(catalog), Ok(signature)) => (catalog, signature),
+        _ => {
+            runtime.state = Some(saved_state);
+            runtime.status.cache_error = Some(format!(
+                "本地目录缓存不完整，已忽略并保留原件；已保留最后已知序号 {} 作为防回滚下限",
+                saved_state.last_sequence()
+            ));
+            return;
+        }
+    };
+    let signature_text = match String::from_utf8(signature_bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            runtime.state = Some(saved_state);
+            runtime.status.cache_error = Some(format!(
+                "本地目录签名缓存不是合法 UTF-8，已忽略；已保留最后已知序号 {} 作为防回滚下限",
+                saved_state.last_sequence()
+            ));
             return;
         }
     };
     match verify_catalog_snapshot(&catalog_bytes, &signature_text, keyring, Some(&saved_state)) {
-        Ok(accepted) => {
-            runtime.status.configured = true;
-            runtime.status.sequence = Some(accepted.snapshot.sequence());
-            runtime.status.digest_hex = Some(accepted.snapshot.digest_hex().to_owned());
-            runtime.status.key_id_hex = Some(accepted.snapshot.key_id_hex().to_owned());
-            runtime.status.fetched_at_unix_ms = Some(persisted.fetched_at_unix_ms);
-            runtime.status.from_cache = true;
-            runtime.status.offline = false;
-            runtime.status.cache_error = None;
-            runtime.catalog = Some(accepted.snapshot);
-            runtime.state = Some(accepted.next_state);
-            runtime.bytes = Some(catalog_bytes);
-            runtime.signature = Some(signature_text);
+        Ok(accepted)
+            if accepted.snapshot.sequence() == saved_state.last_sequence()
+                && accepted.snapshot.digest_hex() == saved_state.last_digest_hex() =>
+        {
+            apply_loaded_cache(
+                runtime,
+                &persisted,
+                LoadedCacheGeneration {
+                    generation: None,
+                    metadata: persisted.clone(),
+                    saved_state,
+                    accepted,
+                    catalog_bytes,
+                    signature_text,
+                },
+                saved_state,
+                None,
+            );
+        }
+        Ok(_) => {
+            runtime.state = Some(saved_state);
+            runtime.status.cache_error = Some(format!(
+                "本地目录缓存未通过验签或序号检查：缓存目录序号或摘要与其状态不一致；已保留最后已知序号 {} 作为防回滚下限",
+                saved_state.last_sequence()
+            ));
         }
         Err(error) => {
+            runtime.state = Some(saved_state);
             runtime.status.cache_error = Some(format!(
-                "本地目录缓存未通过验签或序号检查：{}",
-                error.message()
+                "本地目录缓存未通过验签或序号检查：{}；已保留最后已知序号 {} 作为防回滚下限",
+                error.message(),
+                saved_state.last_sequence()
             ));
         }
     }
@@ -1042,38 +1671,92 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, CenterError> {
     })
 }
 
-/// 原子持久化目录字节、签名与最后有效状态；状态最后写入，保证回退依据优先。
+/// 把旧版无代数指针的根三件缓存先迁移成完整缓存代并原子提交指针。
+///
+/// 迁移必须发生在覆盖任何根镜像之前：进程即使在新快照写入根目录途中被强杀，旧
+/// `state.json`（此时已带旧代指针）仍能定位完整旧代，不会因新目录配旧状态丢失离线目录。
+fn bootstrap_legacy_cache_generation(cache_dir: &Path) -> Result<Option<String>, CenterError> {
+    let state_path = cache_dir.join("state.json");
+    let Ok(state_bytes) = read_bounded(&state_path, MAX_STATE_BYTES as u64) else {
+        return Ok(None);
+    };
+    let Ok(persisted) = serde_json::from_slice::<CachedMarketState>(&state_bytes) else {
+        return Ok(None);
+    };
+    if persisted.schema_version != CACHE_SCHEMA_VERSION || persisted.cache_generation.is_some() {
+        return Ok(None);
+    }
+    if CatalogState::from_hex(persisted.last_sequence, &persisted.last_digest).is_err() {
+        return Ok(None);
+    }
+    let Ok(catalog) = read_bounded(&cache_dir.join("catalog.json"), MAX_CATALOG_BYTES as u64)
+    else {
+        return Ok(None);
+    };
+    let Ok(signature_bytes) = read_bounded(
+        &cache_dir.join("catalog.json.minisig"),
+        MAX_SIGNATURE_FILE_BYTES as u64,
+    ) else {
+        return Ok(None);
+    };
+    let Ok(signature_text) = String::from_utf8(signature_bytes) else {
+        return Ok(None);
+    };
+    let (generation, _, pointer_bytes) =
+        write_cache_generation(cache_dir, &catalog, &signature_text, &persisted)?;
+    if let Err(error) = write_atomic(&state_path, &pointer_bytes) {
+        let _ = fs::remove_dir_all(cache_dir.join(CACHE_GENERATIONS_DIR).join(&generation));
+        return Err(error);
+    }
+    Ok(Some(generation))
+}
+
+/// 提交一代缓存：先写完整版本化目录，再替换根镜像，最后原子替换根状态指针。
+///
+/// 任一镜像或指针写入失败都会尽力恢复根旧镜像并删除未提交新代，旧指针与旧代保持不变；
+/// 进程在任一 `rename` 间中断时，重启按旧指针加载旧代，仍保留最后有效目录。
+/// 回退后修复时使用调用方记录的有效旧代做备份与修剪依据，避免把损坏的目标代当作上一代保留。
 fn persist_cache(
     cache_dir: &Path,
     catalog_bytes: &[u8],
     signature_text: &str,
     state: &CachedMarketState,
-) -> Result<(), CenterError> {
-    fs::create_dir_all(cache_dir).map_err(|error| {
-        CenterError::new(
-            "cache-io",
-            format!(
-                "无法创建缓存目录：{}",
-                crate::market::sanitize_line(&error.to_string())
-            ),
-        )
-    })?;
-    write_atomic(&cache_dir.join("catalog.json"), catalog_bytes)?;
-    write_atomic(
-        &cache_dir.join("catalog.json.minisig"),
-        signature_text.as_bytes(),
-    )?;
-    let state_bytes = serde_json::to_vec_pretty(state).map_err(|error| {
-        CenterError::new(
-            "cache-io",
-            format!(
-                "无法序列化目录状态：{}",
-                crate::market::sanitize_line(&error.to_string())
-            ),
-        )
-    })?;
-    write_atomic(&cache_dir.join("state.json"), &state_bytes)?;
-    Ok(())
+    previous_valid_generation: Option<&str>,
+) -> Result<String, CenterError> {
+    fs::create_dir_all(cache_dir).map_err(|error| cache_io_error("创建缓存目录失败", &error))?;
+    let mut previous_generation = previous_valid_generation
+        .filter(|name| {
+            is_safe_generation_name(name)
+                && cache_dir.join(CACHE_GENERATIONS_DIR).join(name).is_dir()
+        })
+        .map(str::to_owned);
+    if previous_generation.is_none() {
+        let pointer = read_committed_generation(cache_dir)
+            .filter(|name| cache_dir.join(CACHE_GENERATIONS_DIR).join(name).is_dir());
+        previous_generation = match pointer {
+            Some(name) => Some(name),
+            None => bootstrap_legacy_cache_generation(cache_dir)?,
+        };
+    }
+    let backup = capture_mirror_backup(cache_dir, previous_generation.as_deref());
+    let (generation, _, state_bytes) =
+        write_cache_generation(cache_dir, catalog_bytes, signature_text, state)?;
+    let mirror_result = (|| -> Result<(), CenterError> {
+        write_atomic(&cache_dir.join("catalog.json"), catalog_bytes)?;
+        write_atomic(
+            &cache_dir.join("catalog.json.minisig"),
+            signature_text.as_bytes(),
+        )?;
+        write_atomic(&cache_dir.join("state.json"), &state_bytes)?;
+        Ok(())
+    })();
+    if let Err(error) = mirror_result {
+        restore_mirror_backup(cache_dir, &backup);
+        let _ = fs::remove_dir_all(cache_dir.join(CACHE_GENERATIONS_DIR).join(&generation));
+        return Err(error);
+    }
+    prune_old_generations(cache_dir, &generation, previous_generation.as_deref());
+    Ok(generation)
 }
 
 /// 同目录临时文件 + sync + 改名，避免中途崩溃留下半个目录或半份签名。

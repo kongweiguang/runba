@@ -23,8 +23,8 @@ use runba_infrastructure::StoragePaths;
 
 use crate::error::{FailureInfo, ManagerError, ManagerErrorKind, sanitize_single_line};
 use crate::files::{
-    compute_tree_digest, copy_dir_recursive, io_error_path, join_package_path, new_token,
-    now_unix_ms, read_file_bounded, remove_dir_if_exists, sha256_hex,
+    compute_tree_digest, copy_dir_recursive, io_error_path, is_link_or_reparse, join_package_path,
+    new_token, now_unix_ms, read_file_bounded, remove_dir_if_exists, sha256_hex,
 };
 use crate::model::{
     AuthorizationSnapshot, DataClearReport, ExistingPluginSummary, InstallApproval, InstallReceipt,
@@ -152,11 +152,11 @@ impl PluginManager {
         fs::create_dir_all(&root).map_err(|error| io_error_path("open", &root, error))?;
         let metadata =
             fs::symlink_metadata(&root).map_err(|error| io_error_path("open", &root, error))?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        if !metadata.is_dir() || is_link_or_reparse(&metadata) {
             return Err(ManagerError::new(
                 ManagerErrorKind::StateCorrupt,
                 "open",
-                "插件数据根目录被非目录或符号链接占用，拒绝使用",
+                "插件数据根目录被非目录、符号链接或重解析点占用，拒绝使用",
             ));
         }
         let recovery = recover_pending(&root)?;
@@ -483,12 +483,18 @@ impl PluginManager {
                 )?;
                 (record, warnings)
             }
-            PackageSource::Market { snapshot, .. } => {
+            PackageSource::Market { snapshot, .. } | PackageSource::MarketTest { snapshot, .. } => {
+                let source_kind = if matches!(&source, PackageSource::MarketTest { .. }) {
+                    SourceKind::MarketTest
+                } else {
+                    SourceKind::Market
+                };
                 let record = snapshot.bind_market_source(
                     &manifest,
                     &package_sha256,
                     package_size,
                     &self.inner.config.official_publisher_id,
+                    source_kind,
                 )?;
                 let warnings = check_source_authority(
                     &manifest,
@@ -664,12 +670,18 @@ impl PluginManager {
                 )?;
                 record
             }
-            PackageSource::Market { snapshot, .. } => {
+            PackageSource::Market { snapshot, .. } | PackageSource::MarketTest { snapshot, .. } => {
+                let source_kind = if matches!(&pending.source, PackageSource::MarketTest { .. }) {
+                    SourceKind::MarketTest
+                } else {
+                    SourceKind::Market
+                };
                 let record = match snapshot.bind_market_source(
                     &inspection.manifest,
                     &package_sha256,
                     package_size,
                     &self.inner.config.official_publisher_id,
+                    source_kind,
                 ) {
                     Ok(record) => record,
                     Err(error) => {
@@ -886,7 +898,28 @@ impl PluginManager {
             )
             .with_plugin(plugin_id));
         }
+        let plugin_dir = self.inner.root.join(plugin_id);
+        if let Ok(metadata) = fs::symlink_metadata(&plugin_dir)
+            && (!metadata.is_dir() || is_link_or_reparse(&metadata))
+        {
+            return Err(ManagerError::new(
+                ManagerErrorKind::StateCorrupt,
+                "clear-plugin-data",
+                "插件目录被非目录、符号链接或重解析点占用，拒绝清理数据",
+            )
+            .with_plugin(plugin_id));
+        }
         let path = data_dir(&self.inner.root, plugin_id);
+        if let Ok(metadata) = fs::symlink_metadata(&path)
+            && (!metadata.is_dir() || is_link_or_reparse(&metadata))
+        {
+            return Err(ManagerError::new(
+                ManagerErrorKind::StateCorrupt,
+                "clear-plugin-data",
+                "插件数据目录被非目录、符号链接或重解析点占用，拒绝清理数据",
+            )
+            .with_plugin(plugin_id));
+        }
         let removed = remove_dir_if_exists(&path, "clear-plugin-data")?;
         gc_unreferenced(&self.inner.root, &registry);
         Ok(DataClearReport {
@@ -1196,12 +1229,12 @@ impl PluginManager {
         let staging_pkg = staging_abs.join("package");
         let data_path = data_dir(&root, &id);
         let data_existed_before = match fs::symlink_metadata(&data_path) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
+            Ok(metadata) if metadata.is_dir() && !is_link_or_reparse(&metadata) => true,
             Ok(_) => {
                 return Err(ManagerError::new(
                     ManagerErrorKind::StateCorrupt,
                     "confirm-install",
-                    "插件独立数据路径被非目录或符号链接占用",
+                    "插件独立数据路径被非目录、符号链接或重解析点占用",
                 )
                 .with_plugin(id));
             }
@@ -1713,7 +1746,7 @@ impl PluginManager {
             )
             .with_plugin(record.id.clone())
         })?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        if !metadata.is_dir() || is_link_or_reparse(&metadata) {
             return Err(activation_error(&record.id, "已安装版本目录不是普通目录"));
         }
         let plugin_json = root_dir.join("plugin.json");
@@ -2091,6 +2124,17 @@ fn check_source_authority(
                     ManagerErrorKind::OfficialIdTakeover,
                     "check-source-authority",
                     "官方保留 ID 只能由可信目录中的官方发布者提供",
+                )
+                .with_plugin(id));
+            }
+        }
+        SourceKind::MarketTest => {
+            // 隔离测试快照允许验证原官方 ID 与签名，但绝不能降级替换已安装的正式官方来源。
+            if existing.is_some_and(|record| record.source.official) {
+                return Err(ManagerError::new(
+                    ManagerErrorKind::OfficialIdTakeover,
+                    "check-source-authority",
+                    "正式官方来源插件不能被隔离测试快照替代",
                 )
                 .with_plugin(id));
             }

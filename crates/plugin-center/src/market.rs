@@ -2,33 +2,92 @@
 
 //! 市场网络配置与 HTTP 传输：所有网络 IO 只在此模块和后台线程发生。
 //!
-//! 正式站点与公钥尚未由 P24 配置时返回 None，调用方必须继续允许本地导入并明确提示；
-//! 公钥环只能由宿主构造时注入，目录响应、缓存文件或界面输入都不能提供公钥。
+//! 正式站点、公钥与独立指纹固定值只在编译期由 `RUNBA_MARKET_URL` /
+//! `RUNBA_MARKET_PUBLIC_KEY` / `RUNBA_MARKET_PUBLIC_KEY_SHA256` 成组内置，未配置时返回
+//! None，调用方必须继续允许本地导入并明确提示；运行时环境变量、目录响应、缓存文件、
+//! 随包公钥或界面输入都不能提供、补充或自证正式公钥信任。
 
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
 use runba_application::CancelToken;
-use runba_market_signature::KeyRing;
+use runba_market_signature::{KeyEntry, KeyRing};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::backend::CenterError;
 
-/// 正式市场基础地址；P24 接入正式发布环境前保持未配置，避免客户端误连测试站点。
-pub const PRODUCTION_MARKET_BASE_URL: Option<&str> = None;
+include!(concat!(env!("OUT_DIR"), "/production_market.rs"));
 
-/// 正式市场预信任公钥环；当前仓库没有正式公钥，返回 None 而不是内置测试向量。
+/// 返回编译期 `RUNBA_MARKET_URL` 内置的正式站点地址；未配置时为 `None`。
+///
+/// 只读取构建期生成常量，不在运行时读取同名环境变量；三项成组性与独立指纹固定值由
+/// `build.rs` 在编译前强制校验，部分、测试源或非法配置不会产生可运行产物。
 pub fn production_market_base_url() -> Option<String> {
     PRODUCTION_MARKET_BASE_URL.map(str::to_owned)
 }
 
-/// 返回宿主版本内置的正式预信任密钥环；未配置时明确返回 None。
+/// 返回编译期 `RUNBA_MARKET_PUBLIC_KEY` 组成的正式预信任密钥环；未配置时为 `None`。
 ///
-/// 测试或演示必须显式注入隔离密钥环，不能把测试公钥写进生产默认值，
-/// 否则任何测试签名都能在正式宿主中被信任。
+/// 公钥已在构建期通过 Minisign 格式、key id、非测试密钥与独立指纹固定校验；测试或演示
+/// 必须显式走隔离配置，不能把测试公钥写进生产默认值，否则任何测试签名都能在正式宿主中
+/// 被信任。
 pub fn production_keyring() -> Option<KeyRing> {
-    None
+    let public_key = PRODUCTION_MARKET_PUBLIC_KEY?;
+    let entry = KeyEntry::active(public_key).expect("构建期校验过的正式公钥必须合法");
+    Some(KeyRing::new(vec![entry]).expect("构建期校验过的正式密钥环必须有效"))
+}
+
+/// 计算 Minisign 公钥块的正式指纹：SHA-256(原始 32 字节 Ed25519 公钥)，小写十六进制。
+///
+/// 指纹口径避开不受保护的 untrusted comment，也不截断为 8 字节 key id；发行门禁可用它
+/// 与独立受保护渠道固定的 `RUNBA_MARKET_PUBLIC_KEY_SHA256` 逐字核对。
+pub fn production_market_key_fingerprint() -> Option<String> {
+    let keyring = production_keyring()?;
+    let entry = keyring.entries().first()?;
+    let digest: [u8; 32] = Sha256::digest(entry.public_key().bytes()).into();
+    let computed: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let pinned = PRODUCTION_MARKET_PUBLIC_KEY_SHA256?;
+    if computed != pinned {
+        return None;
+    }
+    Some(computed)
+}
+
+/// 返回编译期正式公钥的展示序 key id；未配置时为 `None`。
+pub fn production_market_key_id_hex() -> Option<String> {
+    let keyring = production_keyring()?;
+    keyring.entries().first().map(|entry| entry.key_id_hex())
+}
+
+/// 正式市场内置信任摘要：供发行门禁回读站点主机、公钥指纹与 key id，核验没有混入测试源。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductionMarketTrust {
+    pub base_url: String,
+    pub source_host: String,
+    pub key_id_hex: String,
+    pub key_fingerprint_sha256: String,
+}
+
+/// 返回当前构建内置的正式市场信任摘要；未配置时返回 `None`。
+///
+/// 摘要只从编译期常量与同一密钥环派生，不读取运行时环境或网络；未配置和配置状态都可
+/// 被发行验收程序直接判断，配置状态还必须通过构建期测试源/测试密钥与指纹固定校验。
+pub fn production_market_trust() -> Option<ProductionMarketTrust> {
+    let base_url = production_market_base_url()?;
+    let parsed = url::Url::parse(&base_url).ok()?;
+    let host = parsed.host_str()?;
+    let source_host = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    Some(ProductionMarketTrust {
+        base_url,
+        source_host,
+        key_id_hex: production_market_key_id_hex()?,
+        key_fingerprint_sha256: production_market_key_fingerprint()?,
+    })
 }
 
 /// 生产默认配置摘要，供宿主在未配置时生成清晰提示。
@@ -50,6 +109,31 @@ impl ProductionMarket {
     /// 站点与密钥环都配置后才能访问签名市场。
     pub fn configured(self) -> bool {
         self.base_url_configured && self.keyring_configured
+    }
+
+    /// 返回当前构建的正式信任摘要；未配置时为 `None`。
+    pub fn trust(self) -> Option<ProductionMarketTrust> {
+        production_market_trust()
+    }
+}
+
+/// 市场配置来源类型：正式构建、显式注入或隔离测试快照。
+///
+/// 插件中心据此把隔离快照明确标注为测试来源并禁止产生“官方/已发布”状态，同时保留
+/// P03 v1 原 ID、原签名与原安装路径；显式注入入口保持既有 P16 回归语义不变。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MarketSourceKind {
+    #[default]
+    Production,
+    Configured,
+    IsolatedSnapshot,
+}
+
+impl MarketSourceKind {
+    /// 是否为显式隔离测试快照来源；界面和报告据此使用测试来源标记而非正式发布措辞。
+    pub fn is_isolated_snapshot(self) -> bool {
+        self == Self::IsolatedSnapshot
     }
 }
 
@@ -237,12 +321,13 @@ fn map_ureq_error(error: ureq::Error) -> FetchError {
 /// 用户正式目录，也不从网络或包内补充公钥环。
 #[derive(Clone)]
 pub struct MarketConfig {
-    // 字段只在本 crate 组合层读取，外部只能经 production/configured 构造，
+    // 字段只在本 crate 组合层读取，外部只能经 production/configured/isolated_snapshot 构造，
     // 防止界面或第三方直接把网络/文件中的公钥塞进信任配置。
     pub(crate) base_url: Option<String>,
     pub(crate) keyring: Option<KeyRing>,
     pub(crate) transport: Arc<dyn MarketTransport>,
     pub(crate) cache_dir: std::path::PathBuf,
+    pub(crate) source_kind: MarketSourceKind,
 }
 
 impl MarketConfig {
@@ -253,6 +338,7 @@ impl MarketConfig {
             keyring: production_keyring(),
             transport: Arc::new(HttpTransport::new()),
             cache_dir: cache_dir.into(),
+            source_kind: MarketSourceKind::Production,
         }
     }
 
@@ -268,7 +354,18 @@ impl MarketConfig {
             keyring: Some(keyring),
             transport,
             cache_dir: cache_dir.into(),
+            source_kind: MarketSourceKind::Configured,
         }
+    }
+
+    /// 返回当前配置来源类型；正式默认、显式注入与隔离测试快照必须可区分。
+    pub fn source_kind(&self) -> MarketSourceKind {
+        self.source_kind
+    }
+
+    /// 是否为显式隔离测试快照配置；产品默认不会进入该模式。
+    pub fn is_isolated_snapshot(&self) -> bool {
+        self.source_kind.is_isolated_snapshot()
     }
 
     /// 站点与密钥环同时存在才视为配置完成；缺一项时仍显示未配置提示。
@@ -309,6 +406,7 @@ impl std::fmt::Debug for MarketConfig {
             .debug_struct("MarketConfig")
             .field("configured", &self.is_configured())
             .field("source_host", &self.source_host())
+            .field("source_kind", &self.source_kind)
             .field("cache_dir", &self.cache_dir)
             .finish()
     }
@@ -355,4 +453,51 @@ pub fn relative_time_text(fetched_at_unix_ms: Option<u64>, now_unix_ms: u64) -> 
 pub struct FetchProgressSnapshot {
     pub received: u64,
     pub total: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 正式配置只能处于“全未配置”或“站点与密钥环都配置”两种状态。
+    ///
+    /// 构建脚本已经在编译期拒绝部分或非法输入；本测试再核对生成常量与运行时访问器一致，
+    /// 避免有人改成运行时读取环境变量后出现只配置一半的信任状态。
+    #[test]
+    fn production_market_configuration_is_all_or_nothing() {
+        let status = ProductionMarket::current();
+        assert_eq!(status.base_url_configured, status.keyring_configured);
+        assert_eq!(status.configured(), status.base_url_configured);
+        let base_url = production_market_base_url();
+        let keyring = production_keyring();
+        assert_eq!(base_url.is_some(), keyring.is_some());
+        assert_eq!(
+            PRODUCTION_MARKET_PUBLIC_KEY_SHA256.is_some(),
+            base_url.is_some()
+        );
+        if let Some(base_url) = base_url {
+            assert!(base_url.starts_with("https://"));
+            assert!(keyring.is_some());
+            let trust = status.trust().expect("已配置构建必须提供可核验摘要");
+            assert_eq!(trust.base_url, base_url);
+            assert_eq!(trust.key_fingerprint_sha256.len(), 64);
+            assert_eq!(
+                Some(trust.key_fingerprint_sha256.clone()),
+                production_market_key_fingerprint()
+            );
+            assert_eq!(
+                Some(trust.key_id_hex.clone()),
+                production_market_key_id_hex()
+            );
+            assert!(
+                !trust.source_host.ends_with(".test")
+                    && !trust.source_host.ends_with(".invalid")
+                    && trust.source_host != "localhost"
+            );
+        } else {
+            assert!(production_market_key_fingerprint().is_none());
+            assert!(production_market_key_id_hex().is_none());
+            assert!(status.trust().is_none());
+        }
+    }
 }

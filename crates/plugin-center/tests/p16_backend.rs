@@ -275,8 +275,18 @@ fn corrupt_cache_is_ignored_with_visible_error_and_refresh_recovers() {
         lifecycle,
     );
     let initial = backend2.initial_data();
-    assert!(initial.catalog.is_none());
-    assert!(initial.market.cache_error.is_some());
+    assert_eq!(
+        initial.catalog.as_ref().map(|catalog| catalog.sequence()),
+        Some(20),
+        "根状态损坏后仍应保留最后可验签目录"
+    );
+    assert!(
+        initial
+            .market
+            .cache_error
+            .as_deref()
+            .is_some_and(|error| error.contains("防回滚下限"))
+    );
     assert!(initial.market.configured);
     let outcome = backend2
         .refresh_catalog(&cancel, &mut |_, _| {})

@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{FailureInfo, ManagerError, ManagerErrorKind};
 use crate::files::{
-    io_error_path, join_package_path, now_unix_ms, read_json_optional, remove_dir_if_exists,
-    write_json_atomic,
+    io_error_path, is_link_or_reparse, join_package_path, now_unix_ms, read_json_optional,
+    remove_dir_if_exists, write_json_atomic,
 };
 use crate::model::{
     AuthorizationSnapshot, PluginState, PluginSummary, RuntimeDescriptor, SourceRecord,
@@ -948,7 +948,7 @@ pub(crate) fn gc_unreferenced(root: &Path, registry: &Registry) {
         }
         let plugin_dir = entry.path();
         let metadata = match fs::symlink_metadata(&plugin_dir) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => metadata,
+            Ok(metadata) if metadata.is_dir() && !is_link_or_reparse(&metadata) => metadata,
             _ => continue,
         };
         let _ = metadata;

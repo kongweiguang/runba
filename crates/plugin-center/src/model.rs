@@ -87,6 +87,8 @@ pub struct PluginEntryView {
     pub publisher_name: Option<String>,
     pub publisher_id: Option<String>,
     pub official: bool,
+    /// 是否来自显式隔离测试快照；为真时界面必须显示测试来源且禁止官方/已发布措辞。
+    pub test_source: bool,
     pub categories: Vec<String>,
     pub icon_key: String,
     pub catalog: Option<CatalogPlugin>,
@@ -99,9 +101,9 @@ pub struct PluginEntryView {
 }
 
 impl PluginEntryView {
-    /// 是否来自本地文件导入（已安装但没有任何可信目录条目）。
+    /// 是否来自本地文件导入（已安装、无目录条目且来源确为本地）。
     pub fn local_only(&self) -> bool {
-        self.catalog.is_none() && self.installed.is_some()
+        self.catalog.is_none() && self.installed_is_local()
     }
 
     /// 已安装版本的来源信息；未安装返回目录来源或 None。
@@ -216,6 +218,13 @@ pub struct InstallConfirmation {
     pub report: PreflightReport,
     pub mode: InstallMode,
     pub local: bool,
+}
+
+/// 清除插件数据二次确认弹层数据；只有用户再次点击确认才会调用后台删除。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClearDataConfirmation {
+    pub plugin_id: String,
+    pub plugin_name: String,
 }
 
 /// 提示条/浮层动作；界面点击后回到控制器或事件层执行。
@@ -337,6 +346,8 @@ pub struct PluginCenterState {
     pub market: crate::backend::MarketStatusView,
     pub job: Option<JobView>,
     pub confirmation: Option<InstallConfirmation>,
+    /// 清除插件数据二次确认；取消必须保持数据原样不动。
+    pub clear_data_confirmation: Option<ClearDataConfirmation>,
     pub notice: Option<Notice>,
     pub recovery: Option<RecoveryReport>,
     pub drag_hover: bool,
@@ -355,6 +366,7 @@ impl PluginCenterState {
             market: crate::backend::MarketStatusView::default(),
             job: None,
             confirmation: None,
+            clear_data_confirmation: None,
             notice: None,
             recovery: None,
             drag_hover: false,
@@ -374,4 +386,7 @@ pub struct CachedMarketState {
     pub source_host: Option<String>,
     #[serde(default)]
     pub key_id_hex: Option<String>,
+    /// 原子提交指针指向的版本化缓存代；旧版缓存无此字段时按根三件兼容读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_generation: Option<String>,
 }

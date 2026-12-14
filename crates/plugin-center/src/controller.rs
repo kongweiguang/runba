@@ -20,8 +20,8 @@ use crate::backend::{
     PreparedInstall, RefreshOutcome, failure_notice_text,
 };
 use crate::model::{
-    CenterTab, InstallConfirmation, InstallStatus, JobKind, JobView, Notice, NoticeAction,
-    NoticeKind, PluginCenterState, PluginEntryView, RetentionEntry,
+    CenterTab, ClearDataConfirmation, InstallConfirmation, InstallStatus, JobKind, JobView, Notice,
+    NoticeAction, NoticeKind, PluginCenterState, PluginEntryView, RetentionEntry,
 };
 
 /// 管理动作类别，用于完成后选择提示文案与是否需要额外提示保留数据。
@@ -162,11 +162,12 @@ impl PluginCenterController {
             .collect();
         let mut entries = Vec::new();
         let mut seen = BTreeSet::new();
+        let test_source = self.state.market.source_kind.is_isolated_snapshot();
         if let Some(snapshot) = &self.state.catalog {
             for plugin in &snapshot.catalog().plugins {
                 let id = plugin.id.as_str();
                 let installed = installed_by_id.get(id).copied();
-                let entry = build_catalog_entry(plugin, installed);
+                let entry = build_catalog_entry(plugin, installed, test_source);
                 seen.insert(entry.id.clone());
                 entries.push(entry);
             }
@@ -372,7 +373,13 @@ impl PluginCenterController {
     }
 
     /// 预检成功：关闭任务并打开安装确认弹层；本地导入也走同一确认流程。
+    ///
+    /// 已有任何确认弹层时拒绝替换待确认目标，避免后台迟到结果或穿透交互替换用户正在确认的操作。
     pub fn apply_prepare_success(&mut self, job_id: u64, prepared: PreparedInstall) -> bool {
+        if self.state.confirmation.is_some() || self.state.clear_data_confirmation.is_some() {
+            let _ = self.finish_job(job_id);
+            return false;
+        }
         if !self.finish_job(job_id) {
             return false;
         }
@@ -429,6 +436,50 @@ impl PluginCenterController {
     /// 用户放弃确认弹层：只清 UI 状态，临时包清理由视图调用后台完成。
     pub fn dismiss_confirmation(&mut self) -> Option<InstallConfirmation> {
         self.state.confirmation.take()
+    }
+
+    /// 请求清除插件数据的二次确认；只打开确认状态，不调用后台删除。
+    ///
+    /// 已有安装确认或清除数据确认时拒绝覆盖，保证待确认目标不可被底层点击/迟到请求替换。
+    pub fn request_clear_data_confirmation(
+        &mut self,
+        plugin_id: &str,
+        plugin_name: impl Into<String>,
+    ) -> bool {
+        if self.state.job.is_some()
+            || self.state.confirmation.is_some()
+            || self.state.clear_data_confirmation.is_some()
+        {
+            return false;
+        }
+        let exists_installed = self
+            .state
+            .installed
+            .iter()
+            .any(|details| details.summary.id == plugin_id);
+        let exists_retained = self
+            .state
+            .retained
+            .iter()
+            .any(|entry| entry.info.plugin_id == plugin_id);
+        if !exists_installed && !exists_retained {
+            return false;
+        }
+        self.state.clear_data_confirmation = Some(ClearDataConfirmation {
+            plugin_id: plugin_id.to_owned(),
+            plugin_name: plugin_name.into(),
+        });
+        true
+    }
+
+    /// 取消清除数据确认：丢弃确认状态且绝不触碰插件数据。
+    pub fn cancel_clear_data_confirmation(&mut self) -> Option<ClearDataConfirmation> {
+        self.state.clear_data_confirmation.take()
+    }
+
+    /// 取出已确认的清除数据请求；确认后由视图调用后台执行实际删除。
+    pub fn take_clear_data_confirmation(&mut self) -> Option<ClearDataConfirmation> {
+        self.state.clear_data_confirmation.take()
     }
 
     /// 确认安装成功：更新权威已安装列表、关闭确认弹层并给出“立即使用”动作。
@@ -700,7 +751,10 @@ fn build_retention_entries(
 fn build_catalog_entry(
     plugin: &CatalogPlugin,
     installed: Option<&PluginDetails>,
+    market_test_source: bool,
 ) -> PluginEntryView {
+    let test_source = market_test_source
+        || installed.is_some_and(|details| details.summary.source.kind == SourceKind::MarketTest);
     let installed_version = installed.map(|details| details.summary.version.clone());
     let target = latest_available_version(plugin);
     let update_version = match (&target, &installed_version) {
@@ -729,8 +783,8 @@ fn build_catalog_entry(
             }
         }
     };
-    let official =
-        plugin.publisher.id.as_str() == runba_plugin_manager::DEFAULT_OFFICIAL_PUBLISHER_ID;
+    let official = !test_source
+        && plugin.publisher.id.as_str() == runba_plugin_manager::DEFAULT_OFFICIAL_PUBLISHER_ID;
     let categories: Vec<String> = plugin
         .categories
         .iter()
@@ -747,6 +801,7 @@ fn build_catalog_entry(
         publisher_name: Some(plugin.publisher.name.clone()),
         publisher_id: Some(plugin.publisher.id.as_str().to_owned()),
         official,
+        test_source,
         icon_key: icon_key_for(plugin.id.as_str(), categories.first().map(String::as_str)),
         categories,
         catalog: Some(plugin.clone()),
@@ -777,6 +832,7 @@ fn build_local_entry(details: &PluginDetails) -> PluginEntryView {
         publisher_name: Some(details.manifest.author.clone()),
         publisher_id: None,
         official: false,
+        test_source: summary.source.kind == SourceKind::MarketTest,
         categories: vec!["local".to_owned()],
         icon_key: icon_key_for(&summary.id, None),
         catalog: None,
@@ -965,6 +1021,56 @@ mod tests {
         assert_eq!(entries[0].id, "com.example.demo");
         assert!(entries[0].local_only());
         assert_eq!(controller.selected_id(), Some("com.example.demo"));
+    }
+
+    /// 清除数据必须先进入二次确认；已有确认不可被其他目标替换，取消无损且确认只取出一次。
+    #[test]
+    fn clear_data_confirmation_cancel_is_lossless_and_confirm_takes_once() {
+        let details = sample_details("com.example.demo", "Demo", "1.0.0", PluginState::Disabled);
+        let other = sample_details("com.example.other", "Other", "1.0.0", PluginState::Disabled);
+        let initial = InitialData {
+            market: MarketStatusView::default(),
+            catalog: None,
+            installed: vec![details, other],
+            retained: Vec::new(),
+            recovery: None,
+        };
+        let mut controller = PluginCenterController::new(initial);
+        assert!(controller.request_clear_data_confirmation("com.example.demo", "Demo"));
+        let pending = controller
+            .state()
+            .clear_data_confirmation
+            .as_ref()
+            .expect("应进入二次确认");
+        assert_eq!(pending.plugin_id, "com.example.demo");
+        assert_eq!(pending.plugin_name, "Demo");
+        assert_eq!(controller.state().installed.len(), 2);
+        assert!(
+            !controller.request_clear_data_confirmation("com.example.other", "Other"),
+            "已有确认弹层不得替换待确认目标"
+        );
+        assert_eq!(
+            controller
+                .state()
+                .clear_data_confirmation
+                .as_ref()
+                .expect("原目标保持")
+                .plugin_id,
+            "com.example.demo"
+        );
+        assert!(controller.cancel_clear_data_confirmation().is_some());
+        assert!(controller.state().clear_data_confirmation.is_none());
+        assert_eq!(controller.state().installed.len(), 2);
+        assert!(controller.request_clear_data_confirmation("com.example.other", "Other"));
+        assert_eq!(
+            controller
+                .take_clear_data_confirmation()
+                .expect("确认应取出一次")
+                .plugin_id,
+            "com.example.other"
+        );
+        assert!(controller.take_clear_data_confirmation().is_none());
+        assert!(!controller.request_clear_data_confirmation("missing.plugin", "Missing"));
     }
 
     /// 空列表与未配置市场时选中项为空，搜索与分类不会崩溃。

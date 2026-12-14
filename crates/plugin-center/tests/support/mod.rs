@@ -157,6 +157,11 @@ impl TestEnv {
         self.cache_dir.clone()
     }
 
+    /// 隔离工作区根目录，供测试在其中组装临时市场快照，不接触真实目录。
+    pub fn root_dir(&self) -> PathBuf {
+        self.root.clone()
+    }
+
     /// 存储路径组，供 P11 管理器打开隔离插件根目录。
     pub fn paths(&self) -> StoragePaths {
         self.paths.clone()
@@ -224,6 +229,7 @@ impl Drop for TestEnv {
 /// 测试用签名市场：固定测试种子生成 Ed25519 密钥环与四行签名。
 pub struct TestMarket {
     seed: [u8; 32],
+    public_key_text: String,
     pub key_ring: KeyRing,
 }
 
@@ -244,7 +250,16 @@ impl TestMarket {
         );
         let key_ring = KeyRing::new(vec![KeyEntry::active(&public_text).expect("测试公钥合法")])
             .expect("测试密钥环非空");
-        Self { seed, key_ring }
+        Self {
+            seed,
+            public_key_text: public_text,
+            key_ring,
+        }
+    }
+
+    /// 返回测试公钥文本；隔离快照测试用它填写临时根的 `public-key.txt`。
+    pub fn public_key_text(&self) -> &str {
+        &self.public_key_text
     }
 
     /// 对原始目录字节生成四行 minisign 兼容签名，序号写入受全局签名保护的注释。
