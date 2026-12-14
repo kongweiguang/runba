@@ -662,11 +662,30 @@ function transformModule(
   return chunks.join("");
 }
 
-/** 剥离 TypeScript 类型标注；只支持可被 Node 24 stripTypeScriptTypes 转换的语法。 */
-function stripTypes(source: string, filePath: string): string {
+/**
+ * 为类型剥离生成稳定的相对 sourceURL：只使用项目内相对模块 ID 或包 ID，绝不写入
+ * 盘符与绝对目录。这样 dev 调试的堆栈仍能指向源文件，同时避免打包产物泄露用户
+ * 目录、临时根路径，并保证同一源码在不同绝对路径下构建出相同字节。
+ */
+function sourceUrlForModule(root: string, filePath: string, moduleId: string): string {
+  if (moduleId.startsWith("pkg:")) return moduleId;
+  if (!moduleId.startsWith("/") && !/^[A-Za-z]:\//u.test(moduleId)) return moduleId;
+  const rel = toPosixPath(relative(root, filePath));
+  if (rel !== "" && !isAbsolute(rel) && !/^[A-Za-z]:\//u.test(rel) && !rel.startsWith("../")) {
+    return rel;
+  }
+  const basename = toPosixPath(filePath).split("/").pop() ?? "module.ts";
+  return `external/${basename}`;
+}
+
+/**
+ * 剥离 TypeScript 类型标注；只支持可被 Node 24 stripTypeScriptTypes 转换的语法。
+ * sourceUrl 使用稳定模块 ID 而非绝对路径，保持调试可定位又不泄露主机路径。
+ */
+function stripTypes(source: string, filePath: string, sourceUrl: string): string {
   if (!filePath.endsWith(".ts") && !filePath.endsWith(".mts")) return source;
   try {
-    return stripTypeScriptTypes(source, { mode: "transform", sourceUrl: filePath });
+    return stripTypeScriptTypes(source, { mode: "transform", sourceUrl });
   } catch (error) {
     throw new CliError(
       "invalid-typescript",
@@ -735,8 +754,8 @@ export function bundleScript(options: ScriptBundleOptions): ScriptBundleResult {
       continue;
     }
     assertSupportedSyntax(raw, filePath);
-    const js = stripTypes(raw, filePath);
     const id = resolver.moduleId(filePath);
+    const js = stripTypes(raw, filePath, sourceUrlForModule(options.root, filePath, id));
     const code = transformModule(js, filePath, (specifier) => {
       const resolved = resolver.resolve(specifier, filePath);
       const resolvedId = register(resolved);
