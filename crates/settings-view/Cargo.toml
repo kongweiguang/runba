@@ -14,8 +14,8 @@ name = "runba_settings_view"
 path = "src/lib.rs"
 
 [[example]]
-name = "p21_acceptance"
-path = "examples/p21_acceptance.rs"
+name = "p21_settings_view_acceptance"
+path = "examples/p21_settings_view_acceptance.rs"
 
 [dependencies]
 gpui-kit.workspace = true

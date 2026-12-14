@@ -98,7 +98,7 @@ let stack = engine.host_service_stack();
 实际执行证据：
 
 - `cargo test --locked -p runba-plugin-host -- --nocapture`（设置 `CARGO_TARGET_DIR` 为仓库 `target` 以便测试定位真实 worker）通过：**21 项全部通过、0 failed、0 skipped**，其中库内 1 项、`tests/bridge_protocol.rs` 2 项、`tests/host_engine.rs` 6 项、`tests/host_services.rs` 12 项；新增测试真实执行 P12 QuickJS 工作进程命令与 P13 NSH 会话 `route_command_with_services` + `dispatch_host_call`，未以 mock 替换运行时。
-- `cargo clippy --locked -p runba-plugin-host --lib --tests -- -D warnings` 通过；本 crate 的库与测试 0 警告。示例 `examples/p17_acceptance.rs` 属于并行 P17e 写入范围，本任务未修改也未纳入该 clippy 范围。
+- `cargo clippy --locked -p runba-plugin-host --lib --tests -- -D warnings` 通过；本 crate 的库与测试 0 警告。示例 `examples/p17_plugin_host_acceptance.rs` 属于并行 P17e 写入范围，本任务未修改也未纳入该 clippy 范围。
 - `rustup run 1.100.0 rustfmt --edition 2024 --check` 对本次新增/修改的全部 `src/*.rs`、`tests/host_services.rs` 通过。
 - `docs/P17-services.md` 已与桌面接线同步：Pi A 的 `crates/desktop` 已调用 `open_with_storage_paths_and_bindings(..., HostServiceBindings::default())`、`route_command_with_services` 与 `execute_declared_actions`；默认绑定下系统剪贴板/选择器/对话框/通知/窗口动作返回 `unsupported`，待桌面组合根显式注入平台后端。
 

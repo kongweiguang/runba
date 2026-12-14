@@ -4,7 +4,7 @@
 //! 通过真实宿主引擎安装，启动真实 QuickJS 进程与 NSH 会话验证命令、更新保留数据、
 //! 失败回退、禁用/卸载/重装，并在运行前后以 SHA-256 证明宿主未被重编。
 //!
-//! 本文件既可由 `crates/plugin-host/examples/p17_acceptance.rs` 作为示例编译，
+//! 本文件既可由 `crates/plugin-host/examples/p17_plugin_host_acceptance.rs` 作为示例编译，
 //! 也可由 `tests/p17` 独立工程以 `p17-market` 特性包含并执行签名市场链路。
 //! 仅使用系统临时目录、隔离密钥与 P16 本地测试证书，不触碰正式数据或外网。
 
@@ -374,7 +374,7 @@ where
         };
         match arg.as_str() {
             "--help" | "-h" => {
-                return Err("用法: p17_acceptance [--repo <dir>] [--report <json>] [--host-bin <exe>] [--worker-bin <exe>] [--nsh-bin <exe>] [--keep] [--expect-host-sha256 <hex>] [--expect-worker-sha256 <hex>]".to_owned());
+                return Err("用法: p17_plugin_host_acceptance [--repo <dir>] [--report <json>] [--host-bin <exe>] [--worker-bin <exe>] [--nsh-bin <exe>] [--keep] [--expect-host-sha256 <hex>] [--expect-worker-sha256 <hex>]".to_owned());
             }
             "--repo" => parsed.repo = Some(PathBuf::from(take_value("--repo")?)),
             "--report" => parsed.report = PathBuf::from(take_value("--report")?),
@@ -3344,7 +3344,7 @@ fn run_all(ctx: &Ctx, state: &mut RunState) -> Result<(), String> {
 }
 
 #[allow(dead_code)]
-/// 作为 `crates/plugin-host/examples/p17_acceptance.rs` 直接编译时提供标准示例入口。
+/// 作为 `crates/plugin-host/examples/p17_plugin_host_acceptance.rs` 直接编译时提供标准示例入口。
 fn main() {
     std::process::exit(run_acceptance_cli());
 }

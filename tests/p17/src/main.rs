@@ -5,7 +5,7 @@
 
 #![allow(unexpected_cfgs)]
 
-#[path = "../../../crates/plugin-host/examples/p17_acceptance.rs"]
+#[path = "../../../crates/plugin-host/examples/p17_plugin_host_acceptance.rs"]
 mod acceptance;
 
 /// 独立验收工程直接委托共享实现运行并返回其进程退出码。

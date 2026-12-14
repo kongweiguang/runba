@@ -4,7 +4,7 @@
 //! 管理器、内存宿主端口与真实键鼠事件/截图。
 //!
 //! 运行方式（工作区已接入且锁文件已由维护方更新）：
-//! `cargo run -p runba-settings-view --example p21_acceptance --locked -- --report target/p21-acceptance.json --screenshots ../../design/native-settings`
+//! `cargo run -p runba-settings-view --example p21_settings_view_acceptance --locked -- --report target/p21-acceptance.json --screenshots ../../design/native-settings`
 //!
 //! 示例只在 Windows 私有桌面运行，不激活桌面、不使用系统跟踪/提权/正式数据；
 //! 插件权限使用真实临时 `.runba` 包与 P11 事务，开机启动仅写入内存端口，绝不修改
@@ -281,7 +281,9 @@ fn parse_args() -> Result<Args, String> {
                 ));
             }
             "--help" | "-h" => {
-                println!("用法: p21_acceptance [--report <json>] [--screenshots <dir>]");
+                println!(
+                    "用法: p21_settings_view_acceptance [--report <json>] [--screenshots <dir>]"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("未知参数：{other}")),
