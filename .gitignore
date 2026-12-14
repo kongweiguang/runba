@@ -1,0 +1,25 @@
+# Rust 构建产物（workspace 各成员共享 target/，亦可能是子目录内独立 target/）
+**/target/
+*.rs.bk
+*.pdb
+
+# 本地开发/测试数据与临时目录；具体目录契约随 P06 冻结，不入库
+/.dev-data/
+/tmp/
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地环境文件与日志
+.env
+.env.*
+!.env.example
+*.log
+
+# 打包与基准临时产物
+/dist/
+/bench-out/
