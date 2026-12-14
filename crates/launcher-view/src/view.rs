@@ -7,7 +7,7 @@
 //! 画布只使用 GPUI Fast 与 GPUI Kit base 层自带的元素，不启用组件库、不联网、不访问
 //! 系统剪贴板；窗口高度按内容计算，顶部输入区高度固定，超出 640 时只滚动内容区。
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -23,7 +23,7 @@ use gpui_kit::{
 
 use crate::controller::{
     EmptyKind, GroupKind, GroupRender, KeyChord, LauncherController, LauncherLayout,
-    LauncherOptions, MenuEntryView, RectF, RenderedItem,
+    LauncherOptions, MenuEntryView, RectF, RenderedItem, utf16_from_byte,
 };
 use crate::icons::{
     BRAND_LOGO_SVG, cached_empty_art, cached_icon_image, custom_png_image, mono_svg,
@@ -43,19 +43,25 @@ fn clear_color() -> Hsla {
     rgba(0x00000000).into()
 }
 
-/// 查询输入框在画布中上次绘制出的光标相对位置；供 IME 候选窗定位与点击诊断使用。
-#[derive(Clone, Copy, Debug, Default)]
+/// 查询输入框在画布中上次绘制出的几何；供 IME 候选窗定位与按坐标点击定位光标使用。
+///
+/// `boundaries` 保存每个 UTF-8 字符边界在文本行内的逻辑 x（未扣横向滚动），
+/// 点击时用窗口坐标减画布原点并加回滚动偏移即可找到最近字符边界，不依赖再次排版。
+#[derive(Clone, Debug, Default)]
 struct FieldMetrics {
     caret_x: f32,
     y: f32,
     height: f32,
+    origin_x: f32,
+    scroll_x: f32,
+    boundaries: Vec<(usize, f32)>,
 }
 
 /// 启动器视图实体；宿主通过公开方法喂入真实数据，并订阅 `LauncherEvent` 执行动作。
 pub struct LauncherView {
     controller: LauncherController,
     focus_handle: FocusHandle,
-    field_metrics: Rc<Cell<FieldMetrics>>,
+    field_metrics: Rc<RefCell<FieldMetrics>>,
     drag_generation: u64,
     _activation_subscription: Option<gpui_kit::Subscription>,
 }
@@ -68,7 +74,7 @@ impl LauncherView {
         Self {
             controller: LauncherController::new(data, options),
             focus_handle: cx.focus_handle(),
-            field_metrics: Rc::new(Cell::new(FieldMetrics::default())),
+            field_metrics: Rc::new(RefCell::new(FieldMetrics::default())),
             drag_generation: 0,
             _activation_subscription: None,
         }
@@ -167,6 +173,20 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) {
         self.controller.show_launch_error(item_id, reason);
+        self.finish(cx);
+    }
+
+    /// 宿主级错误卡：由宿主提供主题标题（如“本地数据”“全局快捷键”），
+    /// 避免内部错误 ID 直接出现在用户可读标题中。
+    pub fn show_launch_error_with_title(
+        &mut self,
+        item_id: impl Into<String>,
+        title: impl Into<String>,
+        reason: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller
+            .show_launch_error_with_title(item_id, title, reason);
         self.finish(cx);
     }
 
@@ -466,7 +486,7 @@ impl EntityInputHandler for LauncherView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let metrics = self.field_metrics.get();
+        let metrics = self.field_metrics.borrow();
         if metrics.height <= 0.0 {
             return Some(Bounds::new(element_bounds.origin, size(px(1.0), px(24.0))));
         }
@@ -479,14 +499,15 @@ impl EntityInputHandler for LauncherView {
         ))
     }
 
-    /// 本视图不支持按坐标反查字符，点击输入框只负责聚焦输入。
+    /// 按窗口坐标反查 UTF-16 字符索引，供系统输入法/宿主点击定位光标复用同一几何。
     fn character_index_for_point(
         &mut self,
-        _point: gpui_kit::Point<Pixels>,
+        point: gpui_kit::Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        let byte = self.byte_for_window_x(point.x.as_f32())?;
+        Some(utf16_from_byte(self.controller.query(), byte))
     }
 
     /// 只有输入框真正持有焦点且没有弹出菜单时才接受文本输入，避免菜单期间的 WM_CHAR 改写查询。
@@ -710,8 +731,15 @@ impl LauncherView {
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus_handle, cx);
+                            let extend = event.modifiers.shift;
+                            if let Some(byte) = this.byte_for_window_x(event.position.x.as_f32())
+                                && this.controller.set_text_caret(byte, extend)
+                            {
+                                window.invalidate_character_coordinates();
+                                this.finish(cx);
+                            }
                         }),
                     )
                     .child(self.build_query_canvas(theme, cx))
@@ -719,6 +747,29 @@ impl LauncherView {
             )
             .child(self.build_brand_button(theme, cx))
             .into_any_element()
+    }
+
+    /// 把窗口横向坐标映射到最近的原文字节边界；没有有效绘制几何时返回 None。
+    ///
+    /// 画布绘制时已按当前文本与横向滚动记录每个字符边界的 x，命中时只做最近点
+    /// 选择，避免点击处理重复排版或在中文/表情边界上落到半字符位置。
+    fn byte_for_window_x(&self, window_x: f32) -> Option<usize> {
+        let metrics = self.field_metrics.borrow();
+        if metrics.height <= 0.0 {
+            return None;
+        }
+        let raw_x = window_x - metrics.origin_x + metrics.scroll_x;
+        let Some((mut best_byte, mut best_x)) = metrics.boundaries.first().copied() else {
+            return Some(0);
+        };
+        for &(byte, boundary_x) in &metrics.boundaries[1..] {
+            if (raw_x - boundary_x).abs() < (raw_x - best_x).abs() {
+                best_byte = byte;
+                best_x = boundary_x;
+            }
+        }
+        let _ = best_x;
+        Some(best_byte)
     }
 
     /// 构建输入画布：预编辑、选区、光标与占位文本都用 GPUI 文本系统直接绘制，
@@ -762,11 +813,14 @@ impl LauncherView {
                     let origin = point(bounds.origin.x, bounds.origin.y + px(text_top));
                     line.paint(origin, line_height, TextAlign::Left, None, window, cx)
                         .ok();
-                    metrics.set(FieldMetrics {
+                    *metrics.borrow_mut() = FieldMetrics {
                         caret_x: 0.0,
                         y: text_top + 3.0,
                         height: 24.0,
-                    });
+                        origin_x: bounds.origin.x.as_f32(),
+                        scroll_x: 0.0,
+                        boundaries: vec![(0, 0.0)],
+                    };
                     return;
                 }
                 let safe_len = text.len();
@@ -852,11 +906,20 @@ impl LauncherView {
                     );
                     window.paint_quad(fill(caret_bounds, theme.accent).corner_radii(px(1.0)));
                 }
-                metrics.set(FieldMetrics {
+                let mut boundaries = Vec::with_capacity(text.chars().count() + 1);
+                boundaries.push((0, line.x_for_index(0).as_f32()));
+                for (byte, ch) in text.char_indices() {
+                    let end = byte + ch.len_utf8();
+                    boundaries.push((end, line.x_for_index(end).as_f32()));
+                }
+                *metrics.borrow_mut() = FieldMetrics {
                     caret_x: caret_raw - scroll_x,
                     y: text_top + 3.0,
                     height: 24.0,
-                });
+                    origin_x: bounds.origin.x.as_f32(),
+                    scroll_x,
+                    boundaries,
+                };
             },
         )
         .w_full()

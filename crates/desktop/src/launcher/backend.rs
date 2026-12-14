@@ -1,0 +1,2288 @@
+// @author kongweiguang
+
+//! 真实启动器宿主后端：把 P06 持久化、P07 索引、P08 搜索与 P09 视图事件接到
+//! 共享 Tokio 执行器上，不依赖 GPUI 类型，便于用假窗口外壳做单元/集成回归。
+//!
+//! 线程模型：所有 `LauncherBackend` 方法都在桌面主线程调用；磁盘、SQLite、索引
+//! 扫描/刷新、图标派生、应用启动与搜索计算都通过组合根传入的 `Handle` 派发到
+//! 共享执行器，完成后把 `UiMessage` 放进线程安全队列，由主线程 tick 排空并更新
+//! 视图。启动器成功隐藏、失败保留错误卡与重扫恢复都在这里有明确状态转换。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use futures::channel::oneshot;
+use runba_app_index::{
+    AppIndex, IconMediaType, IndexConfig, IndexError, IndexErrorKind, LaunchOutcome, OpenReport,
+    RefreshReport,
+};
+use runba_contracts::{AppId, ItemId};
+use runba_infrastructure::{
+    DiagnosticField, DiagnosticLevel, LogConfig, SqliteConfig, StorageError, StoragePaths,
+    StorageService,
+};
+use runba_launcher_view::{IconSpec, LauncherData, LauncherEvent, LauncherItem, SearchOutcome};
+use runba_platform::{HotkeyState, SessionStatus};
+use runba_search::{QuerySession, SearchEngine, SearchError};
+use tokio::runtime::Handle;
+
+use super::integration::PluginIntegration;
+use super::state::{
+    LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, LauncherPersistedState, build_catalog,
+    build_launcher_data, convert_search_outcome, patch_search_icons,
+};
+
+/// 内部错误卡条目的稳定标识；视图用标题字段显示真实主题，重试事件按此路由。
+pub(super) const STARTUP_ERROR_ID: &str = "host:startup";
+pub(super) const INDEX_ERROR_ID: &str = "host:index";
+pub(super) const HOTKEY_ERROR_ID: &str = "host:hotkey";
+pub(super) const HOST_WINDOW_ERROR_ID: &str = "host:window";
+pub(super) const PERSIST_ERROR_ID: &str = "host:persist";
+
+/// 视图更新指令；由后端在事件处理后排队，GPUI 会话统一应用到 `LauncherView`。
+pub(super) enum ViewUpdate {
+    Data(LauncherData),
+    Search(SearchOutcome),
+    Error {
+        item_id: String,
+        title: Option<String>,
+        reason: String,
+    },
+    ClearError,
+    ContextMatches(Vec<LauncherItem>),
+}
+
+/// 初始化成功后的服务与首份状态；后台任务不能直接触碰 GPUI，只能经消息回传。
+pub(super) struct InitReadyPayload {
+    storage: StorageService,
+    index: Arc<Mutex<AppIndex>>,
+    engine: SearchEngine,
+    state: LauncherPersistedState,
+    report: OpenReport,
+    parse_warning: bool,
+}
+
+/// 刷新触发来源：用户点击错误卡重扫时需把错误反馈到界面，周期监听失败只记诊断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RefreshSource {
+    User { failed_item_id: Option<String> },
+    Watch,
+}
+
+/// 后台任务回传主线程的消息；所有字段均为可发送的纯数据或共享服务句柄。
+pub(super) enum UiMessage {
+    InitReady(Box<InitReadyPayload>),
+    InitFailed {
+        component: &'static str,
+        reason: String,
+    },
+    SearchFinished {
+        outcome: Result<runba_search::SearchOutcome, SearchError>,
+    },
+    IconLoaded {
+        item_id: String,
+        icon: Option<IconSpec>,
+    },
+    LaunchFinished {
+        item_id: String,
+        query: String,
+        result: Result<LaunchOutcome, IndexError>,
+    },
+    RevealFinished {
+        item_id: String,
+        result: Result<LaunchOutcome, IndexError>,
+    },
+    RefreshFinished {
+        sequence: u64,
+        source: RefreshSource,
+        result: Result<RefreshReport, IndexError>,
+    },
+    PersistFinished {
+        result: Result<(), String>,
+    },
+}
+
+/// 持久化写队列命令；带 ack 的命令用于退出前 flush，写入任务按到达顺序串行落盘。
+struct PersistCommand {
+    state: LauncherPersistedState,
+    ack: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+/// 桌面平台会话的最小外壳接口；抽出来让后端可在没有 GPUI/Win32 的测试里驱动。
+pub(super) trait HostShell {
+    fn show(&mut self) -> Result<(), String>;
+    fn hide(&mut self) -> Result<(), String>;
+    fn hide_for_launch(&mut self) -> Result<(), String>;
+    fn request_quit(&mut self);
+    fn status(&self) -> SessionStatus;
+    fn rebind(&mut self, shortcut: &str) -> Result<SessionStatus, String>;
+}
+
+#[cfg(windows)]
+impl HostShell for runba_platform::windows::PlatformRuntime {
+    /// 平台层负责屏幕放置与焦点捕获，后端只表达“显示窗口”的意图。
+    fn show(&mut self) -> Result<(), String> {
+        runba_platform::windows::PlatformRuntime::show(self).map(|_| ())
+    }
+
+    /// 普通隐藏会恢复先前前台窗口；错误卡/快捷键路径沿用平台语义。
+    fn hide(&mut self) -> Result<(), String> {
+        runba_platform::windows::PlatformRuntime::hide(self).map(|_| ())
+    }
+
+    /// 应用启动成功必须保留目标应用焦点，不能恢复旧的启动器前窗口。
+    fn hide_for_launch(&mut self) -> Result<(), String> {
+        runba_platform::windows::PlatformRuntime::hide_for_launch(self).map(|_| ())
+    }
+
+    /// 把视图退出请求转交给平台会话，由主循环统一执行 shutdown。
+    fn request_quit(&mut self) {
+        runba_platform::windows::PlatformRuntime::request_quit(self);
+    }
+
+    /// 读取真实平台状态用于热键冲突/托盘提示；不依赖界面回调里的临时字段。
+    fn status(&self) -> SessionStatus {
+        runba_platform::windows::PlatformRuntime::status(self)
+    }
+
+    /// 冲突改键复用平台事务式 rebind，失败时旧快捷键保持不变。
+    fn rebind(&mut self, shortcut: &str) -> Result<SessionStatus, String> {
+        runba_platform::windows::PlatformRuntime::rebind_shortcut(self, shortcut)
+    }
+}
+
+/// 主线程排空的后台队列；用短临界区避免回调线程阻塞，tick 固定周期取出全部消息。
+type MessageQueue = Arc<Mutex<VecDeque<UiMessage>>>;
+
+/// 向后台消息队列追加一条完成通知；锁中毒时仍保留消息，避免静默丢结果。
+fn send_message(queue: &MessageQueue, message: UiMessage) {
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back(message);
+}
+
+/// 取出队列中的全部后台消息；主线程处理期间不持有队列锁，防止后台任务被卡住。
+fn drain_messages(queue: &MessageQueue) -> Vec<UiMessage> {
+    let mut guard = queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.drain(..).collect()
+}
+
+/// 存储错误投影成单行可恢复文本；包含稳定类别与恢复说明，不包含设置值或用户输入。
+fn storage_error_text(error: &StorageError) -> String {
+    format!(
+        "{}（{}）；{}",
+        error.message(),
+        error.kind().as_str(),
+        error.recovery().instruction()
+    )
+}
+
+/// 在共享 Tokio 执行器上打开 P06 存储、读取持久化状态并打开 P07 真实索引。
+///
+/// 全部阻塞 I/O 使用 `spawn_blocking`；失败时返回可分类的组件名和可重试原因，
+/// 不删除损坏原件或自行重建空库，恢复动作由上层错误卡引导。
+async fn initialize_services(
+    handle: Handle,
+    paths: StoragePaths,
+    index_config: IndexConfig,
+) -> Result<InitReadyPayload, (&'static str, String)> {
+    let storage = StorageService::open(
+        handle.clone(),
+        paths.clone(),
+        SqliteConfig::default(),
+        LogConfig::default(),
+    )
+    .await
+    .map_err(|error| ("storage", storage_error_text(&error)))?;
+    let mut parse_warning = false;
+    let state = match storage
+        .settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY)
+        .await
+    {
+        Ok(Some(value)) => match serde_json::from_value::<LauncherPersistedState>(value) {
+            Ok(state) => state.sanitized(),
+            Err(_) => {
+                parse_warning = true;
+                let _ = storage
+                    .log(
+                        DiagnosticLevel::Warn,
+                        "launcher",
+                        "state-parse-failed",
+                        vec![DiagnosticField::redacted("launcher_state")],
+                    )
+                    .await;
+                LauncherPersistedState::default()
+            }
+        },
+        Ok(None) => LauncherPersistedState::default(),
+        Err(error) => return Err(("storage", storage_error_text(&error))),
+    };
+    let index_paths = paths.clone();
+    let open_config = index_config.clone();
+    let index_result = handle
+        .spawn_blocking(move || AppIndex::open(index_paths, open_config))
+        .await
+        .map_err(|error| ("index", format!("应用索引后台任务异常终止：{error}")))?;
+    let (index, report) = index_result.map_err(|error| {
+        (
+            "index",
+            format!("{}（{}）", error.message(), error.kind().as_str()),
+        )
+    })?;
+    let mut engine = SearchEngine::new();
+    engine.sync_app_index(&index);
+    state.apply_to_engine(&mut engine);
+    Ok(InitReadyPayload {
+        storage,
+        index: Arc::new(Mutex::new(index)),
+        engine,
+        state,
+        report,
+        parse_warning,
+    })
+}
+
+/// 启动器宿主后端；持有权威持久状态、查询会话、懒图标状态与后台任务句柄。
+pub(super) struct LauncherBackend {
+    handle: Handle,
+    storage_paths: StoragePaths,
+    index_config: IndexConfig,
+    refresh_interval: Duration,
+    show_when_ready: bool,
+    integration: Arc<dyn PluginIntegration>,
+    queue: MessageQueue,
+    state: LauncherPersistedState,
+    storage: Option<StorageService>,
+    index: Option<Arc<Mutex<AppIndex>>>,
+    engine: Option<Arc<RwLock<SearchEngine>>>,
+    catalog: HashMap<String, LauncherItem>,
+    loaded_icons: HashMap<String, IconSpec>,
+    icon_requested: HashSet<String>,
+    context_matches: Vec<LauncherItem>,
+    query_session: QuerySession,
+    current_query: String,
+    current_search: Option<SearchOutcome>,
+    view_updates: VecDeque<ViewUpdate>,
+    ready: bool,
+    initializing: bool,
+    startup_error_shown: bool,
+    index_report: Option<OpenReport>,
+    refresh_task: Option<tokio::task::JoinHandle<()>>,
+    stop_refresh: Arc<AtomicBool>,
+    refresh_gate: Arc<tokio::sync::Mutex<()>>,
+    refresh_sequence: Arc<std::sync::atomic::AtomicU64>,
+    applied_refresh_sequence: u64,
+    persist_tx: Option<tokio::sync::mpsc::UnboundedSender<PersistCommand>>,
+    last_persist_error: Option<String>,
+    launch_inflight: bool,
+    quit_requested: bool,
+    hotkey_error_active: bool,
+    last_hotkey_key: Option<String>,
+    current_error_item: Option<String>,
+}
+
+impl LauncherBackend {
+    /// 创建后端并立即在共享执行器上启动异步初始化；窗口可先隐藏等待就绪。
+    pub(super) fn new(
+        handle: Handle,
+        storage_paths: StoragePaths,
+        index_config: IndexConfig,
+        refresh_interval: Duration,
+        show_when_ready: bool,
+        integration: Arc<dyn PluginIntegration>,
+    ) -> Self {
+        let queue: MessageQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let mut backend = Self {
+            handle,
+            storage_paths,
+            index_config,
+            refresh_interval,
+            show_when_ready,
+            integration,
+            queue,
+            state: LauncherPersistedState::default(),
+            storage: None,
+            index: None,
+            engine: None,
+            catalog: HashMap::new(),
+            loaded_icons: HashMap::new(),
+            icon_requested: HashSet::new(),
+            context_matches: Vec::new(),
+            query_session: QuerySession::new(),
+            current_query: String::new(),
+            current_search: None,
+            view_updates: VecDeque::new(),
+            ready: false,
+            initializing: false,
+            startup_error_shown: false,
+            index_report: None,
+            refresh_task: None,
+            stop_refresh: Arc::new(AtomicBool::new(false)),
+            refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
+            refresh_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            applied_refresh_sequence: 0,
+            persist_tx: None,
+            last_persist_error: None,
+            launch_inflight: false,
+            quit_requested: false,
+            hotkey_error_active: false,
+            last_hotkey_key: None,
+            current_error_item: None,
+        };
+        backend.spawn_initialize();
+        backend
+    }
+
+    /// 在共享执行器上打开存储与索引；同一时刻只允许一次初始化，避免重试竞态。
+    fn spawn_initialize(&mut self) {
+        if self.initializing || self.ready {
+            return;
+        }
+        self.initializing = true;
+        let handle = self.handle.clone();
+        let task_handle = handle.clone();
+        let paths = self.storage_paths.clone();
+        let config = self.index_config.clone();
+        let queue = self.queue.clone();
+        handle.spawn(async move {
+            let result = initialize_services(task_handle, paths, config).await;
+            match result {
+                Ok(payload) => send_message(&queue, UiMessage::InitReady(Box::new(payload))),
+                Err((component, reason)) => {
+                    send_message(&queue, UiMessage::InitFailed { component, reason })
+                }
+            }
+        });
+    }
+
+    /// 取出后台完成消息；仅在桌面主线程调用。
+    pub(super) fn take_messages(&mut self) -> Vec<UiMessage> {
+        drain_messages(&self.queue)
+    }
+
+    /// 取出待应用的视图更新；GPUI 会话据此调用 `set_data` / `set_search_outcome` 等 API。
+    pub(super) fn take_view_updates(&mut self) -> Vec<ViewUpdate> {
+        self.view_updates.drain(..).collect()
+    }
+
+    /// 当前是否已完成存储/索引初始化。
+    pub(super) fn ready(&self) -> bool {
+        self.ready
+    }
+
+    /// 读取当前权威持久状态，供验收与后续设置界面核对。
+    pub(super) fn state(&self) -> &LauncherPersistedState {
+        &self.state
+    }
+
+    /// 当前已被会话接受并展示的搜索结果。
+    pub(super) fn current_search(&self) -> Option<&SearchOutcome> {
+        self.current_search.as_ref()
+    }
+
+    /// 应用条目目录（真实索引 + 宿主字段覆盖），供验收确认目标/图标来源。
+    pub(super) fn catalog(&self) -> &HashMap<String, LauncherItem> {
+        &self.catalog
+    }
+
+    /// 最近一次持久化失败原因；成功写入不清空旧记录，便于诊断。
+    pub(super) fn last_persist_error(&self) -> Option<&str> {
+        self.last_persist_error.as_deref()
+    }
+
+    /// 索引首次打开报告，供诊断确认冷启动恢复或重建。
+    pub(super) fn index_report(&self) -> Option<&OpenReport> {
+        self.index_report.as_ref()
+    }
+
+    /// 主线程已按序应用的最近一次刷新序号；测试据此等待真实界面状态落地，
+    /// 而不是观察后台已修改但尚未回传的共享索引中间态。
+    #[cfg(test)]
+    pub(super) fn applied_refresh_sequence(&self) -> u64 {
+        self.applied_refresh_sequence
+    }
+
+    /// 后端是否收到退出意图。
+    pub(super) fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    /// 当前错误卡对应的条目/宿主主题 ID；清除错误卡时同步清空，供真实窗口验收等待。
+    pub(super) fn current_error_item(&self) -> Option<&str> {
+        self.current_error_item.as_deref()
+    }
+
+    /// 队列中追加一条视图更新；清除错误卡时同步维护当前错误标识。
+    fn push_update(&mut self, update: ViewUpdate) {
+        if matches!(update, ViewUpdate::ClearError) {
+            self.current_error_item = None;
+        }
+        self.view_updates.push_back(update);
+    }
+
+    /// 推送可恢复错误卡；标题为空时由视图按条目 ID 回退。
+    fn emit_error(&mut self, item_id: &str, title: Option<&str>, reason: String) {
+        self.current_error_item = Some(item_id.to_owned());
+        self.push_update(ViewUpdate::Error {
+            item_id: item_id.to_owned(),
+            title: title.map(str::to_owned),
+            reason,
+        });
+    }
+
+    /// 在共享执行器上写一条脱敏诊断事件；失败只忽略日志，不影响主流程。
+    fn spawn_diagnostic(
+        &self,
+        level: DiagnosticLevel,
+        event: &'static str,
+        fields: Vec<DiagnosticField>,
+    ) {
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        self.handle.spawn(async move {
+            let _ = storage.log(level, "launcher", event, fields).await;
+        });
+    }
+
+    /// 把当前权威状态投递给串行持久化任务；未初始化完成前不落盘。
+    fn persist_state(&mut self) {
+        let Some(sender) = &self.persist_tx else {
+            return;
+        };
+        let _ = sender.send(PersistCommand {
+            state: self.state.clone(),
+            ack: None,
+        });
+    }
+
+    /// 在共享执行器上启动串行写任务，合并连续变更并支持退出前带 ack 的 flush。
+    fn spawn_persist_writer(&mut self) {
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<PersistCommand>();
+        let queue = self.queue.clone();
+        self.handle.spawn(async move {
+            while let Some(mut command) = receiver.recv().await {
+                let mut acks: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
+                if let Some(ack) = command.ack.take() {
+                    acks.push(ack);
+                }
+                while let Ok(mut next) = receiver.try_recv() {
+                    command.state = next.state;
+                    if let Some(ack) = next.ack.take() {
+                        acks.push(ack);
+                    }
+                }
+                let result = match serde_json::to_value(&command.state) {
+                    Ok(value) => storage
+                        .settings_set(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, value)
+                        .await
+                        .map_err(|error| {
+                            format!("{}（{}）", error.message(), error.kind().as_str())
+                        }),
+                    Err(error) => Err(format!("状态序列化失败：{error}")),
+                };
+                if result.is_err() {
+                    send_message(
+                        &queue,
+                        UiMessage::PersistFinished {
+                            result: result.clone(),
+                        },
+                    );
+                }
+                for ack in acks {
+                    let _ = ack.send(result.clone());
+                }
+            }
+        });
+        self.persist_tx = Some(sender);
+    }
+
+    /// 退出前把最新状态写入 P06 并等待真实完成；只允许在 GPUI 主线程（非 Tokio worker）调用。
+    pub(super) fn flush_persistence(&mut self) {
+        let Some(sender) = self.persist_tx.take() else {
+            return;
+        };
+        let (ack_sender, ack_receiver) = oneshot::channel();
+        let state = self.state.clone();
+        if sender
+            .send(PersistCommand {
+                state,
+                ack: Some(ack_sender),
+            })
+            .is_ok()
+        {
+            let handle = self.handle.clone();
+            match handle.block_on(ack_receiver) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.last_persist_error = Some(error),
+                Err(_) => {
+                    self.last_persist_error = Some("持久化任务在确认前退出".to_owned());
+                }
+            }
+        }
+        // sender 已随局部变量释放，写任务在写完最后状态后自然结束。
+    }
+
+    /// 取消进行中的查询与索引周期刷新，业务停止前不再派发新的后台工作。
+    pub(super) fn cancel_work(&mut self) {
+        self.query_session.cancel_current();
+        self.stop_refresh.store(true, Ordering::SeqCst);
+        if let Some(task) = self.refresh_task.take() {
+            task.abort();
+        }
+        self.launch_inflight = false;
+    }
+
+    /// 由当前 P07 索引重建应用目录，同时保留未来插件命令的非 app 条目。
+    fn rebuild_catalog(&mut self) {
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        let mut preserved: Vec<(String, LauncherItem)> = self
+            .catalog
+            .iter()
+            .filter(|(id, _)| !id.starts_with("app:"))
+            .map(|(id, item)| (id.clone(), item.clone()))
+            .collect();
+        preserved.sort_by(|a, b| a.0.cmp(&b.0));
+        let guard = index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.catalog = build_catalog(&guard, &self.loaded_icons);
+        drop(guard);
+        for (id, item) in preserved {
+            self.catalog.entry(id).or_insert(item);
+        }
+    }
+
+    /// 生成并推送首页数据；同时按当前可见条目触发懒图标加载。
+    fn rebuild_and_push_data(&mut self) {
+        let data = build_launcher_data(&self.state, &self.catalog, &self.context_matches);
+        self.schedule_icons_from_data(&data);
+        self.push_update(ViewUpdate::Data(data));
+    }
+
+    /// 收集首页各分组中的 app 条目并发起尚未请求的图标加载。
+    fn schedule_icons_from_data(&mut self, data: &LauncherData) {
+        let ids = data
+            .recent
+            .iter()
+            .chain(data.pinned.iter())
+            .chain(data.suggested.iter())
+            .chain(data.discovered_tools.iter())
+            .chain(data.context_matches.iter())
+            .map(|item| item.id.clone())
+            .collect();
+        self.request_icons(ids);
+    }
+
+    /// 收集当前搜索结果中的 app 条目并触发懒图标加载。
+    fn schedule_icons_from_search(&mut self, outcome: &SearchOutcome) {
+        let ids = outcome
+            .results
+            .iter()
+            .map(|hit| hit.item.id.clone())
+            .chain(outcome.matches.iter().map(|item| item.id.clone()))
+            .collect();
+        self.request_icons(ids);
+    }
+
+    /// 通过 P07 `load_icon` 在共享阻塞池按需读取图标；只缓存 PNG 字节，其余回退占位。
+    fn request_icons(&mut self, ids: Vec<String>) {
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        let mut newly_requested = Vec::new();
+        for id in ids {
+            let Some(app_id) = id.strip_prefix("app:").map(str::to_owned) else {
+                continue;
+            };
+            if app_id.is_empty()
+                || self.icon_requested.contains(&id)
+                || self.loaded_icons.contains_key(&id)
+            {
+                continue;
+            }
+            self.icon_requested.insert(id.clone());
+            newly_requested.push((id, AppId(app_id)));
+        }
+        for (item_id, app_id) in newly_requested {
+            let index = Arc::clone(&index);
+            let queue = self.queue.clone();
+            self.handle.spawn_blocking(move || {
+                let result = {
+                    let guard = index
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.load_icon(&app_id)
+                };
+                let icon = match result {
+                    Ok(Some(icon)) if icon.media_type() == IconMediaType::Png => {
+                        icon.bytes().ok().map(|bytes| IconSpec::Png(bytes.into()))
+                    }
+                    _ => None,
+                };
+                send_message(&queue, UiMessage::IconLoaded { item_id, icon });
+            });
+        }
+    }
+
+    /// 提交一次 P08 查询并把结果带回主线程；新查询会取消旧令牌并推进代次。
+    fn start_search(&mut self, query: &str) {
+        let trimmed = query.trim();
+        self.current_query = trimmed.to_owned();
+        if trimmed.is_empty() {
+            self.query_session.cancel_current();
+            self.current_search = None;
+            return;
+        }
+        if !self.ready {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let request = self.query_session.submit(trimmed.to_owned());
+        let queue = self.queue.clone();
+        self.handle.spawn_blocking(move || {
+            let outcome = {
+                let guard = engine
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.search_request(&request)
+            };
+            send_message(&queue, UiMessage::SearchFinished { outcome });
+        });
+    }
+
+    /// 处理视图转发来的用户事件；所有外部动作都通过共享执行器和平台外壳完成。
+    pub(super) fn handle_event(&mut self, event: LauncherEvent, shell: &mut dyn HostShell) {
+        match event {
+            LauncherEvent::QueryChanged { query } => {
+                let trimmed = query.trim().to_owned();
+                self.current_query = trimmed.clone();
+                if trimmed.is_empty() {
+                    self.query_session.cancel_current();
+                    self.current_search = None;
+                } else {
+                    self.start_search(&trimmed);
+                }
+            }
+            LauncherEvent::ContextChanged { context } => match context {
+                Some(context) => {
+                    let matches = self.integration.context_matches(&context);
+                    self.context_matches = matches.clone();
+                    self.schedule_icons_from_data(&LauncherData {
+                        context_matches: matches.clone(),
+                        ..LauncherData::default()
+                    });
+                    self.push_update(ViewUpdate::ContextMatches(matches));
+                }
+                None => {
+                    self.context_matches.clear();
+                    self.push_update(ViewUpdate::ContextMatches(Vec::new()));
+                }
+            },
+            LauncherEvent::Execute { item } => self.execute_item(&item, shell),
+            LauncherEvent::ExecuteInstant {
+                expression,
+                result,
+                open,
+            } => {
+                if self.launch_inflight {
+                    return;
+                }
+                match self
+                    .integration
+                    .execute_instant(&expression, &result, &open)
+                {
+                    Ok(()) => {
+                        let query = self.current_query.clone();
+                        self.record_successful_launch(&open.id, query, shell);
+                    }
+                    Err(reason) => {
+                        self.emit_error(&open.id, Some(&open.title), reason);
+                    }
+                }
+            }
+            LauncherEvent::CopyText { text, label } => {
+                self.integration.copy_text(&text, &label);
+            }
+            LauncherEvent::PinChanged { item, pinned } => {
+                self.catalog
+                    .entry(item.id.clone())
+                    .or_insert_with(|| item.clone());
+                let changed = self.state.set_pinned(&item.id, pinned);
+                if changed {
+                    self.persist_state();
+                }
+                self.rebuild_and_push_data();
+            }
+            LauncherEvent::RemoveRecent { item_id } => {
+                if self.state.remove_recent(&item_id) {
+                    self.persist_state();
+                }
+                self.rebuild_and_push_data();
+            }
+            LauncherEvent::Reveal { item_id } => self.reveal_item(&item_id),
+            LauncherEvent::ShortcutRequested { item_id } => {
+                self.integration.request_shortcut(&item_id);
+            }
+            LauncherEvent::RetryLaunch { item_id } => self.retry_launch(&item_id, shell),
+            LauncherEvent::RescanRequested { failed_item_id } => {
+                self.rescan_requested(failed_item_id, shell);
+            }
+            LauncherEvent::Diagnose { item_id } => {
+                self.integration.diagnose(item_id.as_deref());
+                self.spawn_diagnostic(
+                    DiagnosticLevel::Info,
+                    "diagnose-requested",
+                    vec![DiagnosticField::redacted("item_id")],
+                );
+            }
+            LauncherEvent::OpenPluginCenter { query } => {
+                self.integration.open_plugin_center(query.as_deref());
+            }
+            LauncherEvent::OpenSettings => self.integration.open_settings(),
+            LauncherEvent::CheckUpdates => self.integration.check_updates(),
+            LauncherEvent::PasteRequested => {
+                // P10 明确不读系统剪贴板；后续 P20 通过受控服务回填上下文。
+                self.integration.paste_requested();
+            }
+            LauncherEvent::HideRequested => {
+                if let Err(error) = shell.hide() {
+                    self.emit_error(
+                        HOST_WINDOW_ERROR_ID,
+                        Some("启动器窗口"),
+                        format!("隐藏启动器失败：{error}"),
+                    );
+                }
+            }
+            LauncherEvent::QuitRequested => {
+                self.quit_requested = true;
+                shell.request_quit();
+            }
+        }
+    }
+
+    /// 执行应用或插件条目；应用启动在共享阻塞池调用 P07，成功后记录历史并隐藏。
+    fn execute_item(&mut self, item: &LauncherItem, shell: &mut dyn HostShell) {
+        if self.launch_inflight {
+            return;
+        }
+        if let Some(app_id) = item.id.strip_prefix("app:") {
+            let Some(index) = self.index.clone() else {
+                self.emit_error(
+                    &item.id,
+                    Some(&item.title),
+                    "应用索引尚未就绪，请稍后重试或重新扫描".to_owned(),
+                );
+                return;
+            };
+            if !self.ready || app_id.is_empty() {
+                self.emit_error(
+                    &item.id,
+                    Some(&item.title),
+                    "应用索引尚未就绪，请稍后重试或重新扫描".to_owned(),
+                );
+                return;
+            }
+            self.launch_inflight = true;
+            let queue = self.queue.clone();
+            let item_id = item.id.clone();
+            let app_id_owned = app_id.to_owned();
+            let query = self.current_query.clone();
+            self.handle.spawn_blocking(move || {
+                let result = {
+                    let guard = index
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.launch(&AppId(app_id_owned))
+                };
+                send_message(
+                    &queue,
+                    UiMessage::LaunchFinished {
+                        item_id,
+                        query,
+                        result,
+                    },
+                );
+            });
+            return;
+        }
+        match self.integration.execute(item) {
+            Ok(()) => {
+                let query = self.current_query.clone();
+                self.record_successful_launch(&item.id, query, shell);
+            }
+            Err(reason) => self.emit_error(&item.id, Some(&item.title), reason),
+        }
+    }
+
+    /// 成功启动后的统一收尾：记录学习、重排当前查询、持久化并让启动器无焦点恢复地隐藏。
+    fn record_successful_launch(
+        &mut self,
+        item_id: &str,
+        query: String,
+        shell: &mut dyn HostShell,
+    ) {
+        let query_trimmed = query.trim();
+        let query_option = (!query_trimmed.is_empty()).then_some(query_trimmed);
+        self.state.record_launch(item_id, query_option);
+        if let Some(engine) = &self.engine {
+            let mut guard = engine
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let id = ItemId(item_id.to_owned());
+            match query_option {
+                Some(query) => guard.record_selection(&id, query),
+                None => guard.record_use(&id),
+            }
+        }
+        self.persist_state();
+        self.push_update(ViewUpdate::ClearError);
+        self.rebuild_and_push_data();
+        if !self.current_query.trim().is_empty() {
+            let query = self.current_query.clone();
+            self.start_search(&query);
+        }
+        if let Err(error) = shell.hide_for_launch() {
+            self.emit_error(
+                HOST_WINDOW_ERROR_ID,
+                Some("启动器窗口"),
+                format!("启动成功但隐藏窗口失败：{error}"),
+            );
+        }
+    }
+
+    /// 请求 P07 在后台定位应用；成功隐藏启动器，失败保留可恢复错误卡。
+    fn reveal_item(&mut self, item_id: &str) {
+        let Some(app_id) = item_id.strip_prefix("app:") else {
+            self.emit_error(item_id, None, "该条目没有可定位的本地路径".to_owned());
+            return;
+        };
+        let Some(index) = self.index.clone() else {
+            self.emit_error(item_id, None, "应用索引尚未就绪".to_owned());
+            return;
+        };
+        let queue = self.queue.clone();
+        let item_id_owned = item_id.to_owned();
+        let app_id_owned = app_id.to_owned();
+        self.handle.spawn_blocking(move || {
+            let result = {
+                let guard = index
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.reveal(&AppId(app_id_owned))
+            };
+            send_message(
+                &queue,
+                UiMessage::RevealFinished {
+                    item_id: item_id_owned,
+                    result,
+                },
+            );
+        });
+    }
+
+    /// 处理错误卡重试：启动失败条目重新执行，宿主错误重跑初始化或冲突改键。
+    fn retry_launch(&mut self, item_id: &str, shell: &mut dyn HostShell) {
+        match item_id {
+            STARTUP_ERROR_ID | INDEX_ERROR_ID => {
+                if !self.ready && !self.initializing {
+                    self.push_update(ViewUpdate::ClearError);
+                    self.startup_error_shown = false;
+                    self.spawn_initialize();
+                }
+            }
+            HOTKEY_ERROR_ID => self.rebind_hotkey_suggestion(shell),
+            HOST_WINDOW_ERROR_ID => {
+                if let Err(error) = shell.show() {
+                    self.emit_error(
+                        HOST_WINDOW_ERROR_ID,
+                        Some("启动器窗口"),
+                        format!("重新显示窗口失败：{error}"),
+                    );
+                } else {
+                    self.push_update(ViewUpdate::ClearError);
+                }
+            }
+            PERSIST_ERROR_ID => {
+                self.persist_state();
+                self.push_update(ViewUpdate::ClearError);
+            }
+            _ => {
+                if let Some(item) = self.catalog.get(item_id).cloned() {
+                    self.execute_item(&item, shell);
+                } else {
+                    self.emit_error(item_id, None, "条目已不存在，请重新扫描应用索引".to_owned());
+                }
+            }
+        }
+    }
+
+    /// 错误卡重新扫描：移除失效入口、立即刷新本地展示并触发 P07 增量刷新。
+    fn rescan_requested(&mut self, failed_item_id: Option<String>, shell: &mut dyn HostShell) {
+        if matches!(
+            failed_item_id.as_deref(),
+            Some(STARTUP_ERROR_ID | INDEX_ERROR_ID)
+        ) {
+            self.retry_launch(STARTUP_ERROR_ID, shell);
+            return;
+        }
+        if failed_item_id.as_deref() == Some(HOTKEY_ERROR_ID) {
+            self.rebind_hotkey_suggestion(shell);
+            return;
+        }
+        self.push_update(ViewUpdate::ClearError);
+        if let Some(item_id) = failed_item_id.as_deref() {
+            self.remove_stale_item(item_id);
+        }
+        self.spawn_refresh(RefreshSource::User { failed_item_id });
+    }
+
+    /// 立即从最近/固定/当前结果移除失效条目；后台索引刷新随后同步快照与搜索。
+    fn remove_stale_item(&mut self, item_id: &str) {
+        if !item_id.starts_with("app:") {
+            return;
+        }
+        let changed = self.state.remove_items([item_id]);
+        if changed {
+            self.persist_state();
+        }
+        self.catalog.remove(item_id);
+        self.loaded_icons.remove(item_id);
+        self.icon_requested.remove(item_id);
+        if let Some(search) = self.current_search.as_mut() {
+            search.results.retain(|hit| hit.item.id != item_id);
+            search.matches.retain(|item| item.id != item_id);
+            let updated = search.clone();
+            self.push_update(ViewUpdate::Search(updated));
+        }
+        self.rebuild_and_push_data();
+    }
+
+    /// 在共享执行器上请求 P07 显式刷新或周期刷新；用异步门串行化执行与消息投递，
+    /// 保证删除/新增报告不会因并发完成而乱序覆盖主线程状态。
+    fn spawn_refresh(&mut self, source: RefreshSource) {
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        let queue = self.queue.clone();
+        let gate = Arc::clone(&self.refresh_gate);
+        let refresh_sequence = Arc::clone(&self.refresh_sequence);
+        let watch = matches!(source, RefreshSource::Watch);
+        let source_clone = source.clone();
+        self.handle.spawn(async move {
+            // 持门到消息入队之后，确保下一项刷新不能先发送较晚的报告。
+            let _guard = gate.lock().await;
+            let refresh_result = tokio::task::spawn_blocking(move || {
+                let mut guard = index
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if watch {
+                    guard.refresh_if_changed()
+                } else {
+                    guard.refresh().map(Some)
+                }
+            })
+            .await;
+            let result = match refresh_result {
+                Ok(Ok(Some(report))) => Ok(report),
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(IndexError::new(
+                    IndexErrorKind::Io,
+                    "refresh-index",
+                    "应用索引后台刷新任务异常终止",
+                )),
+            };
+            let sequence = refresh_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+            send_message(
+                &queue,
+                UiMessage::RefreshFinished {
+                    sequence,
+                    source: source_clone,
+                    result,
+                },
+            );
+        });
+    }
+
+    /// 启动共享执行器上的周期索引刷新任务；默认 15 秒，隔离测试使用短周期。
+    fn spawn_refresh_loop(&mut self) {
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        if let Some(previous) = self.refresh_task.take() {
+            previous.abort();
+        }
+        self.stop_refresh.store(false, Ordering::SeqCst);
+        let stop = Arc::clone(&self.stop_refresh);
+        let gate = Arc::clone(&self.refresh_gate);
+        let refresh_sequence = Arc::clone(&self.refresh_sequence);
+        let queue = self.queue.clone();
+        let interval = self.refresh_interval;
+        let handle = self.handle.clone();
+        let task = handle.spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _guard = gate.lock().await;
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let index_for_task = Arc::clone(&index);
+                let refresh_result = tokio::task::spawn_blocking(move || {
+                    let mut guard = index_for_task
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.refresh_if_changed()
+                })
+                .await;
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let result = match refresh_result {
+                    Ok(Ok(Some(report))) => Some(Ok(report)),
+                    Ok(Ok(None)) => None,
+                    Ok(Err(error)) => Some(Err(error)),
+                    Err(_) => Some(Err(IndexError::new(
+                        IndexErrorKind::Io,
+                        "watch-index",
+                        "应用索引后台刷新任务异常终止",
+                    ))),
+                };
+                if let Some(result) = result {
+                    let sequence = refresh_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+                    send_message(
+                        &queue,
+                        UiMessage::RefreshFinished {
+                            sequence,
+                            source: RefreshSource::Watch,
+                            result,
+                        },
+                    );
+                }
+            }
+        });
+        self.refresh_task = Some(task);
+    }
+
+    /// 显式触发一次用户可见的索引刷新（P21 设置页/验收也可复用）。
+    pub(super) fn request_manual_refresh(&mut self) {
+        self.spawn_refresh(RefreshSource::User {
+            failed_item_id: None,
+        });
+    }
+
+    /// 尝试把快捷键冲突错误卡重试路由到平台提供的第一候选，失败保留错误卡。
+    fn rebind_hotkey_suggestion(&mut self, shell: &mut dyn HostShell) {
+        let status = shell.status();
+        let Some(suggestion) = status.shortcut.suggestions.first().cloned() else {
+            self.emit_error(
+                HOTKEY_ERROR_ID,
+                Some("全局快捷键"),
+                format!(
+                    "快捷键 {} 当前不可用，且没有可用候选；备用入口：{}",
+                    status.shortcut.requested,
+                    status.fallback_entries.join("、")
+                ),
+            );
+            return;
+        };
+        match shell.rebind(&suggestion) {
+            Ok(_) => {
+                self.hotkey_error_active = false;
+                self.last_hotkey_key = None;
+                if self.current_error_item.as_deref() == Some(HOTKEY_ERROR_ID) {
+                    self.push_update(ViewUpdate::ClearError);
+                }
+            }
+            Err(error) => self.emit_error(
+                HOTKEY_ERROR_ID,
+                Some("全局快捷键"),
+                format!("改用快捷键 {suggestion} 失败：{error}"),
+            ),
+        }
+    }
+
+    /// 处理后台初始化、搜索、图标、启动、刷新与持久化完成消息。
+    pub(super) fn handle_message(&mut self, message: UiMessage, shell: &mut dyn HostShell) {
+        match message {
+            UiMessage::InitReady(payload) => self.handle_init_ready(*payload, shell),
+            UiMessage::InitFailed { component, reason } => {
+                self.initializing = false;
+                self.startup_error_shown = true;
+                let title = if component == "storage" {
+                    "本地数据"
+                } else {
+                    "应用索引"
+                };
+                let label = if component == "storage" {
+                    "本地存储"
+                } else {
+                    "应用索引"
+                };
+                self.emit_error(
+                    STARTUP_ERROR_ID,
+                    Some(title),
+                    format!("无法打开{label}：{reason}"),
+                );
+                if (self.show_when_ready || shell.status().visible)
+                    && let Err(error) = shell.show()
+                {
+                    self.emit_error(
+                        HOST_WINDOW_ERROR_ID,
+                        Some("启动器窗口"),
+                        format!("启动失败后显示恢复窗口失败：{error}"),
+                    );
+                }
+            }
+            UiMessage::SearchFinished { outcome } => {
+                if let Ok(outcome) = outcome
+                    && let Ok(accepted) = self.query_session.accept(outcome)
+                {
+                    let converted = convert_search_outcome(&accepted, &self.catalog);
+                    self.current_search = Some(converted.clone());
+                    self.schedule_icons_from_search(&converted);
+                    self.push_update(ViewUpdate::Search(converted));
+                }
+            }
+            UiMessage::IconLoaded { item_id, icon } => {
+                if let Some(icon) = icon {
+                    self.loaded_icons.insert(item_id.clone(), icon.clone());
+                    if let Some(item) = self.catalog.get_mut(&item_id) {
+                        item.icon = icon;
+                    }
+                    if let Some(search) = self.current_search.as_mut() {
+                        patch_search_icons(search, &self.catalog);
+                        let updated = search.clone();
+                        self.push_update(ViewUpdate::Search(updated));
+                    }
+                }
+                self.rebuild_and_push_data();
+            }
+            UiMessage::LaunchFinished {
+                item_id,
+                query,
+                result,
+            } => {
+                self.launch_inflight = false;
+                match result {
+                    Ok(_) => self.record_successful_launch(&item_id, query, shell),
+                    Err(error) => {
+                        self.spawn_diagnostic(
+                            DiagnosticLevel::Warn,
+                            "launch-failed",
+                            vec![DiagnosticField::redacted("item_id")],
+                        );
+                        let title = self.catalog.get(&item_id).map(|item| item.title.clone());
+                        self.emit_error(&item_id, title.as_deref(), error.to_string());
+                    }
+                }
+            }
+            UiMessage::RevealFinished { item_id, result } => match result {
+                Ok(_) => {
+                    if let Err(error) = shell.hide_for_launch() {
+                        self.emit_error(
+                            HOST_WINDOW_ERROR_ID,
+                            Some("启动器窗口"),
+                            format!("定位成功但隐藏窗口失败：{error}"),
+                        );
+                    }
+                }
+                Err(error) => {
+                    let title = self.catalog.get(&item_id).map(|item| item.title.clone());
+                    self.emit_error(&item_id, title.as_deref(), format!("无法定位目标：{error}"));
+                }
+            },
+            UiMessage::RefreshFinished {
+                sequence,
+                source,
+                result,
+            } => {
+                if sequence <= self.applied_refresh_sequence {
+                    return;
+                }
+                self.applied_refresh_sequence = sequence;
+                self.handle_refresh_finished(source, result);
+            }
+            UiMessage::PersistFinished { result } => {
+                if let Err(error) = result {
+                    self.last_persist_error = Some(error.clone());
+                    self.emit_error(
+                        PERSIST_ERROR_ID,
+                        Some("本地保存"),
+                        format!("保存启动器状态失败：{error}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// 初始化完成：装配持久化写任务、周期刷新、真实数据与首次显示/恢复错误清理。
+    fn handle_init_ready(&mut self, payload: InitReadyPayload, shell: &mut dyn HostShell) {
+        let InitReadyPayload {
+            storage,
+            index,
+            mut engine,
+            state,
+            report,
+            parse_warning,
+        } = payload;
+        let commands = self.integration.commands();
+        if !commands.is_empty() {
+            let _ = engine.replace_commands(commands);
+        }
+        let index_count = report.entry_count;
+        self.storage = Some(storage);
+        self.index = Some(index);
+        self.engine = Some(Arc::new(RwLock::new(engine)));
+        self.state = state;
+        self.index_report = Some(report);
+        self.ready = true;
+        self.initializing = false;
+        if self.startup_error_shown {
+            self.startup_error_shown = false;
+            self.push_update(ViewUpdate::ClearError);
+        }
+        self.spawn_persist_writer();
+        self.spawn_refresh_loop();
+        self.rebuild_catalog();
+        self.rebuild_and_push_data();
+        if !self.current_query.trim().is_empty() {
+            let query = self.current_query.clone();
+            self.start_search(&query);
+        }
+        if self.show_when_ready
+            && !shell.status().visible
+            && let Err(error) = shell.show()
+        {
+            self.emit_error(
+                HOST_WINDOW_ERROR_ID,
+                Some("启动器窗口"),
+                format!("显示启动器窗口失败：{error}"),
+            );
+        }
+        self.spawn_diagnostic(
+            DiagnosticLevel::Info,
+            if parse_warning {
+                "session-ready-default-state"
+            } else {
+                "session-ready"
+            },
+            vec![DiagnosticField::count("result_count", index_count)],
+        );
+    }
+
+    /// 后台刷新完成：更新目录、图标缓存、搜索索引并保持当前查询与选中稳定 ID。
+    fn handle_refresh_finished(
+        &mut self,
+        source: RefreshSource,
+        result: Result<RefreshReport, IndexError>,
+    ) {
+        match result {
+            Ok(report) => {
+                // 以当前索引快照为准对账，报告中的删除/更新仅在条目仍不存在/仍存在时
+                // 才清理状态或图标缓存，避免迟到报告或并发重新加入被旧增量覆盖。
+                let entries_snapshot = if let Some(index) = self.index.clone() {
+                    let guard = index
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.entries().cloned().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let present_ids: HashSet<String> = entries_snapshot
+                    .iter()
+                    .map(|entry| format!("app:{}", entry.id().as_str()))
+                    .collect();
+                let removed_ids: Vec<String> = report
+                    .removed
+                    .iter()
+                    .map(|id| format!("app:{}", id.as_str()))
+                    .filter(|id| !present_ids.contains(id))
+                    .collect();
+                let updated_ids: Vec<String> = report
+                    .updated
+                    .iter()
+                    .map(|id| format!("app:{}", id.as_str()))
+                    .filter(|id| present_ids.contains(id))
+                    .collect();
+                let mut state_changed = false;
+                if !removed_ids.is_empty() {
+                    let refs: Vec<&str> = removed_ids.iter().map(String::as_str).collect();
+                    state_changed |= self.state.remove_items(refs);
+                    for id in &removed_ids {
+                        self.catalog.remove(id);
+                        self.loaded_icons.remove(id);
+                        self.icon_requested.remove(id);
+                    }
+                }
+                for id in &updated_ids {
+                    self.loaded_icons.remove(id);
+                    self.icon_requested.remove(id);
+                }
+                if state_changed {
+                    self.persist_state();
+                }
+                if let Some(engine) = &self.engine {
+                    let mut guard = engine
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.replace_apps(entries_snapshot.iter());
+                }
+                self.rebuild_catalog();
+                if let Some(search) = self.current_search.as_mut() {
+                    let removed_refs: Vec<&str> = removed_ids.iter().map(String::as_str).collect();
+                    if !removed_refs.is_empty() {
+                        search
+                            .results
+                            .retain(|hit| !removed_refs.contains(&hit.item.id.as_str()));
+                        search
+                            .matches
+                            .retain(|item| !removed_refs.contains(&item.id.as_str()));
+                    }
+                    patch_search_icons(search, &self.catalog);
+                }
+                self.rebuild_and_push_data();
+                if self.current_query.trim().is_empty() {
+                    if let Some(search) = self.current_search.take() {
+                        self.push_update(ViewUpdate::Search(search));
+                    }
+                } else {
+                    let query = self.current_query.clone();
+                    self.start_search(&query);
+                }
+                if matches!(source, RefreshSource::User { .. }) {
+                    self.push_update(ViewUpdate::ClearError);
+                }
+                self.spawn_diagnostic(
+                    DiagnosticLevel::Info,
+                    "index-refreshed",
+                    vec![DiagnosticField::count("result_count", self.catalog.len())],
+                );
+            }
+            Err(error) => {
+                self.spawn_diagnostic(
+                    DiagnosticLevel::Warn,
+                    "index-refresh-failed",
+                    vec![DiagnosticField::redacted("error")],
+                );
+                if let RefreshSource::User { failed_item_id } = source {
+                    let (item_id, title) = match failed_item_id {
+                        Some(item_id) => {
+                            let title = self
+                                .catalog
+                                .get(item_id.as_str())
+                                .map(|item| item.title.clone())
+                                .unwrap_or_else(|| "应用索引".to_owned());
+                            (item_id, title)
+                        }
+                        None => (INDEX_ERROR_ID.to_owned(), "应用索引".to_owned()),
+                    };
+                    self.emit_error(
+                        &item_id,
+                        Some(&title),
+                        format!("重新扫描应用索引失败：{error}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// 设置或清除别名：先由 P08 校验，再更新持久化状态并重排当前查询。
+    pub(super) fn set_alias(&mut self, item_id: &str, alias: Option<&str>) -> Result<(), String> {
+        if !self.ready {
+            return Err("应用索引尚未就绪".to_owned());
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Err("应用索引尚未就绪".to_owned());
+        };
+        let id = ItemId(item_id.to_owned());
+        {
+            let mut guard = engine
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match alias.map(str::trim).filter(|alias| !alias.is_empty()) {
+                Some(alias) => guard
+                    .set_alias(&id, alias)
+                    .map_err(|error| error.to_string())?,
+                None => {
+                    guard.clear_alias(&id);
+                }
+            }
+        }
+        if self.state.set_alias(item_id, alias) {
+            self.persist_state();
+        }
+        if !self.current_query.trim().is_empty() {
+            let query = self.current_query.clone();
+            self.start_search(&query);
+        }
+        Ok(())
+    }
+
+    /// 每次主线程 tick 同步平台热键状态；冲突/不可用只提示一次，恢复后清除对应错误卡。
+    pub(super) fn sync_session_state(&mut self, shell: &mut dyn HostShell) {
+        let status = shell.status();
+        let shortcut = status.shortcut;
+        match shortcut.state {
+            HotkeyState::Conflict | HotkeyState::Unavailable => {
+                let reason = shortcut
+                    .reason
+                    .unwrap_or_else(|| "系统未说明原因".to_owned());
+                let key = format!("{:?}:{}:{reason}", shortcut.state, shortcut.requested);
+                if self.last_hotkey_key.as_deref() != Some(key.as_str()) {
+                    self.last_hotkey_key = Some(key);
+                    self.hotkey_error_active = true;
+                    let suggestions = if shortcut.suggestions.is_empty() {
+                        "无".to_owned()
+                    } else {
+                        shortcut.suggestions.join("、")
+                    };
+                    self.emit_error(
+                        HOTKEY_ERROR_ID,
+                        Some("全局快捷键"),
+                        format!(
+                            "{} 无法注册：{reason}；可改用：{}；备用入口：{}",
+                            shortcut.requested,
+                            suggestions,
+                            status.fallback_entries.join("、")
+                        ),
+                    );
+                }
+            }
+            HotkeyState::Active => {
+                if self.hotkey_error_active {
+                    self.hotkey_error_active = false;
+                    if self.current_error_item.as_deref() == Some(HOTKEY_ERROR_ID) {
+                        self.push_update(ViewUpdate::ClearError);
+                    }
+                }
+                self.last_hotkey_key = None;
+            }
+            HotkeyState::Inactive => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use runba_infrastructure::{IsolatedWorkspace, StorageEnvironment};
+    use runba_platform::{HotkeyState, HotkeyStatus, TrayStatus};
+
+    use super::*;
+    use crate::launcher::integration::NoPlugins;
+    use crate::{BootOptions, DesktopHost};
+
+    /// 与 P02 已验收资产一致的 PNG 字节；只写入隔离临时目录验证懒图标缓存。
+    const TEST_ICON_PNG: &[u8] =
+        include_bytes!("../../../launcher-view/assets/icons/calculator.png");
+
+    /// 临时隔离根，测试结束自动删除 SQLite、索引快照与图标缓存，不触碰真实用户目录。
+    struct TestRoot {
+        workspace: IsolatedWorkspace,
+        root: PathBuf,
+    }
+
+    impl TestRoot {
+        /// 创建唯一临时目录并保留根路径给测试构造隔离应用来源。
+        fn new(label: &str) -> Self {
+            let workspace = IsolatedWorkspace::create(label).expect("创建隔离工作区");
+            let root = workspace.root().to_path_buf();
+            Self { workspace, root }
+        }
+    }
+
+    impl Drop for TestRoot {
+        /// 子测试进程全部退出后幂等清理；清理失败不覆盖主断言结果。
+        fn drop(&mut self) {
+            let _ = self.workspace.cleanup();
+        }
+    }
+
+    /// 记录调用顺序的假平台外壳；不创建真实窗口/热键，只验证后端的状态转换。
+    struct FakeShell {
+        status: SessionStatus,
+        shows: usize,
+        hides: usize,
+        hides_for_launch: usize,
+        quits: usize,
+        rebound: Vec<String>,
+    }
+
+    impl FakeShell {
+        /// 构造初始隐藏、快捷键生效的测试用状态快照。
+        fn new() -> Self {
+            Self {
+                status: SessionStatus {
+                    running: true,
+                    pid: 1,
+                    profile: "test".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    visible: false,
+                    shortcut: HotkeyStatus::active("Alt+Space"),
+                    tray: TrayStatus::unavailable("private desktop"),
+                    fallback_entries: SessionStatus::fallback_entries(),
+                    last_placement: None,
+                    visible_rect: None,
+                    last_focus_restore: None,
+                },
+                shows: 0,
+                hides: 0,
+                hides_for_launch: 0,
+                quits: 0,
+                rebound: Vec::new(),
+            }
+        }
+    }
+
+    impl HostShell for FakeShell {
+        /// 模拟平台显示窗口并更新逻辑可见性，供初始化/恢复路径断言。
+        fn show(&mut self) -> Result<(), String> {
+            self.shows += 1;
+            self.status.visible = true;
+            Ok(())
+        }
+
+        /// 模拟普通隐藏并记录调用。
+        fn hide(&mut self) -> Result<(), String> {
+            self.hides += 1;
+            self.status.visible = false;
+            Ok(())
+        }
+
+        /// 单独记录启动成功隐藏，验证没有走会抢回焦点的普通 hide。
+        fn hide_for_launch(&mut self) -> Result<(), String> {
+            self.hides_for_launch += 1;
+            self.status.visible = false;
+            Ok(())
+        }
+
+        /// 记录视图退出请求，实际资源由宿主关闭流程验证。
+        fn request_quit(&mut self) {
+            self.quits += 1;
+        }
+
+        /// 返回最新状态快照供后端同步热键提示。
+        fn status(&self) -> SessionStatus {
+            self.status.clone()
+        }
+
+        /// 模拟平台事务改键成功，并更新状态中的生效快捷键。
+        fn rebind(&mut self, shortcut: &str) -> Result<SessionStatus, String> {
+            self.rebound.push(shortcut.to_owned());
+            self.status.shortcut = HotkeyStatus::active(shortcut);
+            Ok(self.status.clone())
+        }
+    }
+
+    /// 排空后台消息直到条件满足或超时；把真实异步任务结果送回后端主线程逻辑。
+    fn pump_until(
+        backend: &mut LauncherBackend,
+        shell: &mut FakeShell,
+        timeout: Duration,
+        mut condition: impl FnMut(&LauncherBackend) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let messages = backend.take_messages();
+            for message in messages {
+                backend.handle_message(message, shell);
+            }
+            if condition(backend) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 构造最小合法 Windows .lnk；带图标路径与结构化参数，验证真实 P07 发现/图标/启动。
+    #[cfg(windows)]
+    fn write_lnk(directory: &Path, stem: &str, target: &Path, args: &str, icon: &Path) -> PathBuf {
+        let target = target.to_string_lossy().into_owned();
+        let icon = icon.to_string_lossy().into_owned();
+        let flags = 0x0000_0002u32 | 0x0000_0080u32 | 0x0000_0020u32 | 0x0000_0040u32;
+        let mut header = vec![0u8; 0x4C];
+        header[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        header[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        header[20..24].copy_from_slice(&flags.to_le_bytes());
+        let mut info = vec![0u8; 0x24];
+        let mut data = Vec::new();
+        for unit in target.encode_utf16() {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        data.extend_from_slice(&0u16.to_le_bytes());
+        let suffix_offset = 0x24u32 + data.len() as u32;
+        data.extend_from_slice(&0u16.to_le_bytes());
+        let info_size = (0x24 + data.len()) as u32;
+        info[0..4].copy_from_slice(&info_size.to_le_bytes());
+        info[4..8].copy_from_slice(&0x24u32.to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes());
+        info[16..20].copy_from_slice(&0x24u32.to_le_bytes());
+        info[24..28].copy_from_slice(&suffix_offset.to_le_bytes());
+        info[28..32].copy_from_slice(&0x24u32.to_le_bytes());
+        info[32..36].copy_from_slice(&suffix_offset.to_le_bytes());
+        info.extend_from_slice(&data);
+        let mut strings = Vec::new();
+        let mut push_string = |value: &str| {
+            let units: Vec<u16> = value.encode_utf16().collect();
+            strings.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            for unit in units {
+                strings.extend_from_slice(&unit.to_le_bytes());
+            }
+        };
+        push_string(args);
+        push_string(&icon);
+        let mut bytes = header;
+        bytes.extend_from_slice(&info);
+        bytes.extend_from_slice(&strings);
+        let path = directory.join(format!("{stem}.lnk"));
+        fs::write(&path, bytes).expect("写入隔离快捷方式");
+        path
+    }
+
+    /// 非 Windows 的分支不在本机验收范围；测试体在 cfg(windows) 模块内。
+    #[cfg(not(windows))]
+    fn write_lnk(
+        _directory: &Path,
+        _stem: &str,
+        _target: &Path,
+        _args: &str,
+        _icon: &Path,
+    ) -> PathBuf {
+        panic!("P10 后端测试当前只在 Windows 主机运行")
+    }
+
+    /// 复用当前测试可执行文件创建临时目标；硬链接失败时退回复制，失败不碰真实程序。
+    fn link_or_copy(source: &Path, destination: &Path) -> Result<(), String> {
+        if fs::hard_link(source, destination).is_ok() {
+            return Ok(());
+        }
+        fs::copy(source, destination)
+            .map(|_| ())
+            .map_err(|error| format!("复制测试目标失败：{error}"))
+    }
+
+    /// 创建共享宿主上的后端实例；使用指定应用目录和长刷新周期避免干扰显式断言。
+    fn start_backend(host: &DesktopHost, paths: StoragePaths, apps: PathBuf) -> LauncherBackend {
+        let handle = host.runtime_handle().expect("共享运行时句柄");
+        LauncherBackend::new(
+            handle,
+            paths,
+            IndexConfig::only_directories([apps]),
+            Duration::from_secs(60),
+            true,
+            Arc::new(NoPlugins),
+        )
+    }
+
+    /// 关闭并 flush 一个后端宿主，确保 SQLite/索引写完后重新创建下一个实例。
+    fn stop_backend(mut backend: LauncherBackend, mut host: DesktopHost) {
+        backend.cancel_work();
+        backend.flush_persistence();
+        drop(backend);
+        let shutdown = host.shutdown();
+        assert!(shutdown.is_ok(), "宿主有序退出失败");
+    }
+
+    /// 真实 P06/P07/P08/P09 数据链路：索引/懒图标、查询取消、别名/固定/历史跨重启、
+    /// 启动成功无焦点恢复隐藏、失败错误卡与失效重扫清理。
+    #[test]
+    fn real_backend_index_search_persist_launch_failure_rescan() {
+        let root = TestRoot::new("p10-backend-real");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let target = root.root.join("DemoTool.exe");
+        link_or_copy(&std::env::current_exe().expect("当前测试程序"), &target)
+            .expect("创建临时目标可执行文件");
+        let icon_file = root.root.join("demo-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        write_lnk(&apps, "Demo Tool", &target, "--list", &icon_file);
+
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths.clone(), apps.clone());
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| { backend.ready() }
+            ),
+            "真实后端初始化超时"
+        );
+        assert_eq!(backend.index_report().map(|r| r.entry_count), Some(1));
+        assert!(shell.shows >= 1, "初始化完成后应显示窗口");
+        let (item_id, item) = backend
+            .catalog()
+            .iter()
+            .next()
+            .map(|(id, item)| (id.clone(), item.clone()))
+            .expect("真实索引应包含临时应用");
+        assert_eq!(item.title, "Demo Tool");
+        assert_eq!(
+            item.target.as_deref(),
+            Some(target.to_string_lossy().as_ref())
+        );
+        assert!(backend.catalog().len() == 1);
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| {
+                    matches!(
+                        backend.catalog().get(&item_id).map(|item| &item.icon),
+                        Some(IconSpec::Png(_))
+                    )
+                }
+            ),
+            "懒图标应在显示后加载为真实 PNG 字节"
+        );
+        assert!(
+            paths.icon_cache_dir().is_dir(),
+            "P07 应写入隔离图标缓存目录"
+        );
+
+        backend.handle_event(
+            LauncherEvent::PinChanged {
+                item: item.clone(),
+                pinned: true,
+            },
+            &mut shell,
+        );
+        assert_eq!(backend.state().pinned_ids, vec![item_id.clone()]);
+        backend
+            .set_alias(&item_id, Some("demo"))
+            .expect("设置别名应成功");
+        assert_eq!(
+            backend.state().aliases.get(&item_id).map(String::as_str),
+            Some("demo")
+        );
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "demo".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| search.query == "demo")
+        ));
+        let outcome = backend.current_search().expect("搜索结果已回填").clone();
+        assert_eq!(
+            outcome.results.first().map(|hit| hit.item.id.as_str()),
+            Some(item_id.as_str())
+        );
+        // 快速连续提交两个查询：旧代次结果必须被取消/丢弃，最终界面仍对应新查询。
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "zzzz".to_owned(),
+            },
+            &mut shell,
+        );
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "demo".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| search.query == "demo" && !search.results.is_empty())
+        ));
+
+        stop_backend(backend, host);
+
+        // 重新启动同一隔离存储：固定项、别名、搜索排序在重启后保留。
+        let host = DesktopHost::boot(BootOptions::default()).expect("重启共享宿主");
+        let mut backend = start_backend(&host, paths.clone(), apps.clone());
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| { backend.ready() }
+        ));
+        assert_eq!(backend.state().pinned_ids, vec![item_id.clone()]);
+        assert_eq!(
+            backend.state().aliases.get(&item_id).map(String::as_str),
+            Some("demo")
+        );
+        assert!(!backend.state().is_first_run());
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "demo".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| search.query == "demo" && !search.results.is_empty())
+        ));
+        let _ = backend.take_view_updates();
+        backend.handle_event(LauncherEvent::Execute { item: item.clone() }, &mut shell);
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| {
+                    !backend.launch_inflight
+                        && backend.state().recent_ids.first().map(String::as_str)
+                            == Some(item_id.as_str())
+                }
+            ),
+            "真实临时应用启动成功并记录历史超时"
+        );
+        assert_eq!(shell.hides_for_launch, 1, "启动成功必须无焦点恢复隐藏");
+        assert_eq!(shell.hides, 0, "启动成功不应走普通 hide 抢回焦点");
+        assert_eq!(
+            backend
+                .state()
+                .history
+                .last()
+                .and_then(|event| event.query.as_deref()),
+            Some("demo")
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| search.query == "demo" && !search.results.is_empty())
+        ));
+        stop_backend(backend, host);
+
+        // 再次重启验证最近使用与查询历史已持久化，然后验证失败与重扫恢复。
+        let host = DesktopHost::boot(BootOptions::default()).expect("二次重启共享宿主");
+        let mut backend = start_backend(&host, paths.clone(), apps.clone());
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| { backend.ready() }
+        ));
+        assert_eq!(
+            backend.state().recent_ids.first().map(String::as_str),
+            Some(item_id.as_str())
+        );
+        assert!(
+            backend
+                .state()
+                .history
+                .iter()
+                .any(|event| { event.id == item_id && event.query.as_deref() == Some("demo") })
+        );
+        let _ = backend.take_view_updates();
+        fs::remove_file(&target).expect("移除临时目标模拟失效应用");
+        backend.handle_event(LauncherEvent::Execute { item: item.clone() }, &mut shell);
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| !backend.launch_inflight
+        ));
+        let updates = backend.take_view_updates();
+        assert!(
+            updates.iter().any(|update| matches!(
+                update,
+                ViewUpdate::Error { item_id: error_id, reason, .. }
+                    if error_id == &item.id && !reason.is_empty()
+            )),
+            "启动失败必须保留错误卡原因: {}",
+            updates.len()
+        );
+        assert_eq!(shell.hides_for_launch, 1, "失败不得隐藏启动器");
+        let refresh_baseline = backend.applied_refresh_sequence();
+        backend.handle_event(
+            LauncherEvent::RescanRequested {
+                failed_item_id: Some(item_id.clone()),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| {
+                backend.applied_refresh_sequence() > refresh_baseline
+                    && backend.index.as_ref().is_some_and(|index| {
+                        index.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+                    })
+                    && !backend.catalog().contains_key(&item_id)
+            }
+        ));
+        assert!(!backend.catalog().contains_key(&item_id));
+        assert!(backend.state().recent_ids.is_empty());
+        assert!(backend.state().pinned_ids.is_empty());
+        let updates = backend.take_view_updates();
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, ViewUpdate::Data(_)))
+        );
+        stop_backend(backend, host);
+    }
+
+    /// 周期后台刷新在无手工事件时也能清理已消失的失效快捷方式。
+    #[test]
+    fn background_refresh_removes_stale_entry() {
+        let root = TestRoot::new("p10-backend-watch");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let target = root.root.join("WatchedTool.exe");
+        link_or_copy(&std::env::current_exe().expect("当前测试程序"), &target)
+            .expect("创建临时目标");
+        let icon_file = root.root.join("watch-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        write_lnk(&apps, "Watched Tool", &target, "--list", &icon_file);
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let handle = host.runtime_handle().expect("共享运行时句柄");
+        let mut backend = LauncherBackend::new(
+            handle,
+            paths,
+            IndexConfig::only_directories([apps]),
+            Duration::from_millis(40),
+            true,
+            Arc::new(NoPlugins),
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 1
+        ));
+        let baseline = backend.applied_refresh_sequence();
+        fs::remove_file(&target).expect("移除目标模拟失效应用");
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(5),
+                |backend| {
+                    backend.applied_refresh_sequence() > baseline
+                        && backend.catalog().is_empty()
+                        && backend.index.as_ref().is_some_and(|index| {
+                            index
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .is_empty()
+                        })
+                }
+            ),
+            "周期后台刷新未把失效清理应用到主线程状态"
+        );
+        assert!(backend.applied_refresh_sequence() > baseline);
+        assert!(backend.catalog().is_empty());
+        stop_backend(backend, host);
+    }
+
+    /// 删除与新增在同一/连续刷新中必须按主线程应用顺序生效，固定/最近状态只清理
+    /// 真正不再存在的条目，不能丢新增或误删重新存在的条目。
+    #[test]
+    fn background_refresh_applies_delete_and_add_in_order() {
+        let root = TestRoot::new("p10-backend-watch-add-delete");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let target = root.root.join("SharedTool.exe");
+        link_or_copy(&std::env::current_exe().expect("当前测试程序"), &target)
+            .expect("创建临时目标");
+        let icon_file = root.root.join("shared-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        let first_path = write_lnk(&apps, "First App", &target, "--list", &icon_file);
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let handle = host.runtime_handle().expect("共享运行时句柄");
+        let mut backend = LauncherBackend::new(
+            handle,
+            paths,
+            IndexConfig::only_directories([apps.clone()]),
+            Duration::from_millis(30),
+            true,
+            Arc::new(NoPlugins),
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 1
+        ));
+        let (first_id, first_item) = backend
+            .catalog()
+            .iter()
+            .next()
+            .map(|(id, item)| (id.clone(), item.clone()))
+            .expect("首个应用存在");
+        assert_eq!(first_item.title, "First App");
+        backend.handle_event(
+            LauncherEvent::PinChanged {
+                item: first_item.clone(),
+                pinned: true,
+            },
+            &mut shell,
+        );
+        assert_eq!(backend.state().pinned_ids, vec![first_id.clone()]);
+        // 旧序号报告必须丢弃；即使序号前进，报告删除也必须以当前索引快照复核，
+        // 索引里仍存在的条目不能被增量报告误删。
+        let stale_sequence = backend.applied_refresh_sequence();
+        let raw_first_id = first_id.strip_prefix("app:").expect("app: 前缀").to_owned();
+        backend.handle_message(
+            UiMessage::RefreshFinished {
+                sequence: stale_sequence,
+                source: RefreshSource::Watch,
+                result: Ok(RefreshReport {
+                    removed: vec![AppId(raw_first_id.clone())],
+                    ..RefreshReport::default()
+                }),
+            },
+            &mut shell,
+        );
+        assert!(backend.catalog().contains_key(&first_id));
+        assert_eq!(backend.state().pinned_ids, vec![first_id.clone()]);
+        // 即使刷新报告声称删除，主线程仍需按当前索引快照复核，索引中仍存在的
+        // 条目不能被增量报告误删（模拟报告与并发重新加入交错的情况）。
+        backend.handle_refresh_finished(
+            RefreshSource::Watch,
+            Ok(RefreshReport {
+                removed: vec![AppId(raw_first_id)],
+                ..RefreshReport::default()
+            }),
+        );
+        assert!(
+            backend.catalog().contains_key(&first_id),
+            "索引中仍存在的条目不得被旧报告删除"
+        );
+        assert_eq!(backend.state().pinned_ids, vec![first_id.clone()]);
+        let baseline = backend.applied_refresh_sequence();
+        let second_path = write_lnk(&apps, "Second App", &target, "--help", &icon_file);
+        fs::remove_file(&first_path).expect("移除首个快捷方式");
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| {
+                    backend.applied_refresh_sequence() > baseline
+                        && backend.catalog().len() == 1
+                        && backend
+                            .catalog()
+                            .values()
+                            .all(|item| item.title == "Second App")
+                }
+            ),
+            "新增/删除快捷方式未按主线程刷新顺序应用"
+        );
+        assert!(!backend.catalog().contains_key(&first_id));
+        assert!(backend.state().pinned_ids.is_empty());
+        let (second_id, second_item) = backend
+            .catalog()
+            .iter()
+            .next()
+            .map(|(id, item)| (id.clone(), item.clone()))
+            .expect("第二个应用存在");
+        backend.handle_event(
+            LauncherEvent::PinChanged {
+                item: second_item,
+                pinned: true,
+            },
+            &mut shell,
+        );
+        assert_eq!(backend.state().pinned_ids, vec![second_id.clone()]);
+        let second_baseline = backend.applied_refresh_sequence();
+        fs::remove_file(&second_path).expect("移除第二个快捷方式");
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| {
+                    backend.applied_refresh_sequence() > second_baseline
+                        && backend.catalog().is_empty()
+                }
+            ),
+            "删除唯一应用后主线程状态未同步清空"
+        );
+        assert!(backend.state().pinned_ids.is_empty());
+        stop_backend(backend, host);
+    }
+
+    /// 存储打开失败时显示可恢复错误卡并允许重试初始化成功，不伪造空数据成功。
+    #[test]
+    fn startup_failure_is_recoverable_after_retry() {
+        let root = TestRoot::new("p10-backend-recover");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建应用目录");
+        let config_dir = paths.config_dir().to_path_buf();
+        fs::create_dir_all(config_dir.parent().expect("配置父目录")).expect("创建父目录");
+        fs::write(&config_dir, b"blocked").expect("用文件阻塞配置目录");
+        let mut shell = FakeShell::new();
+        let mut host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let handle = host.runtime_handle().expect("共享运行时句柄");
+        let mut backend = LauncherBackend::new(
+            handle,
+            paths,
+            IndexConfig::only_directories([apps]),
+            Duration::from_secs(60),
+            true,
+            Arc::new(NoPlugins),
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| !backend.initializing && !backend.ready
+        ));
+        let updates = backend.take_view_updates();
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            ViewUpdate::Error { item_id, .. } if item_id == STARTUP_ERROR_ID
+        )));
+        assert!(shell.shows >= 1, "启动失败时也应显示恢复错误窗口");
+        fs::remove_file(&config_dir).expect("解除存储阻塞");
+        backend.handle_event(
+            LauncherEvent::RetryLaunch {
+                item_id: STARTUP_ERROR_ID.to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+        ));
+        let updates = backend.take_view_updates();
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, ViewUpdate::ClearError))
+        );
+        assert!(backend.index_report().is_some());
+        backend.cancel_work();
+        backend.flush_persistence();
+        drop(backend);
+        let _ = host.shutdown();
+    }
+
+    /// 平台热键冲突错误卡可通过重试改绑候选快捷键恢复，状态保持事务语义。
+    #[test]
+    fn hotkey_conflict_notice_can_rebind_with_candidate() {
+        let mut shell = FakeShell::new();
+        shell.status.shortcut = HotkeyStatus {
+            requested: "Alt+Space".to_owned(),
+            active: None,
+            state: HotkeyState::Conflict,
+            reason: Some("已被其他程序注册".to_owned()),
+            suggestions: vec!["Ctrl+Alt+Space".to_owned()],
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("创建隔离 Tokio 运行时");
+        let mut backend = LauncherBackend {
+            handle: runtime.handle().clone(),
+            storage_paths: StoragePaths::under_root(
+                StorageEnvironment::Test,
+                &std::env::temp_dir(),
+            )
+            .expect("不会创建文件的路径描述"),
+            index_config: IndexConfig::default(),
+            refresh_interval: Duration::from_secs(60),
+            show_when_ready: false,
+            integration: Arc::new(NoPlugins),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            state: LauncherPersistedState::default(),
+            storage: None,
+            index: None,
+            engine: None,
+            catalog: HashMap::new(),
+            loaded_icons: HashMap::new(),
+            icon_requested: HashSet::new(),
+            context_matches: Vec::new(),
+            query_session: QuerySession::new(),
+            current_query: String::new(),
+            current_search: None,
+            view_updates: VecDeque::new(),
+            ready: false,
+            initializing: false,
+            startup_error_shown: false,
+            index_report: None,
+            refresh_task: None,
+            stop_refresh: Arc::new(AtomicBool::new(false)),
+            refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
+            refresh_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            applied_refresh_sequence: 0,
+            persist_tx: None,
+            last_persist_error: None,
+            launch_inflight: false,
+            quit_requested: false,
+            hotkey_error_active: false,
+            last_hotkey_key: None,
+            current_error_item: None,
+        };
+        backend.sync_session_state(&mut shell);
+        let updates = backend.take_view_updates();
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            ViewUpdate::Error { item_id, .. } if item_id == HOTKEY_ERROR_ID
+        )));
+        backend.handle_event(
+            LauncherEvent::RetryLaunch {
+                item_id: HOTKEY_ERROR_ID.to_owned(),
+            },
+            &mut shell,
+        );
+        assert_eq!(shell.rebound, vec!["Ctrl+Alt+Space".to_owned()]);
+        let updates = backend.take_view_updates();
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, ViewUpdate::ClearError))
+        );
+    }
+}

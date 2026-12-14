@@ -1284,3 +1284,433 @@ fn enable_repair_and_failed_lifecycle_paths_keep_epochs_strict() {
     assert_eq!(repaired.authorization.epoch, repair_success_epoch);
     assert!(repaired.authorization.epoch > third_stored);
 }
+
+/// 验证同一插件 ID 卸载后重装（含禁用卸载、重启前后、失败回滚后）授权代次始终严格递增。
+#[test]
+fn uninstall_reinstall_same_id_keeps_epoch_strictly_monotonic_across_restart() {
+    let env = TestEnv::new("p11-epoch-reinstall");
+    let fake = Arc::new(FakeLifecycle::default());
+    let lifecycle: Arc<dyn runba_plugin_manager::PluginLifecycle> = fake.clone();
+    let manager = env.manager_with(env.config(), lifecycle);
+    let package = common::nsh_package(
+        "com.example.reinstall",
+        "1.0.0",
+        &["storage", "clipboard.read"],
+    );
+    let path = env.write_package("reinstall.runba", &package);
+
+    let report = manager
+        .preflight(PackageSource::local(&path))
+        .expect("预检1");
+    let first = manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("首次安装");
+    let e1 = first.authorization.epoch;
+    assert!(e1 >= 1);
+    assert_eq!(
+        manager
+            .resolve_plugin_runtime("com.example.reinstall")
+            .expect("初始描述符")
+            .authorization
+            .epoch,
+        e1
+    );
+
+    // Active 卸载会调用 stop_instance（运行时把 e1 写入 revoked），随后重启再重装必须严格大于 e1。
+    manager
+        .uninstall_plugin("com.example.reinstall")
+        .expect("卸载1");
+    assert_eq!(
+        fake.stop_calls().last(),
+        Some(&("com.example.reinstall".to_owned(), StopReason::Uninstalled))
+    );
+    drop(manager);
+    let manager = env.manager_with(env.config(), fake.clone());
+    let report = manager
+        .preflight(PackageSource::local(&path))
+        .expect("预检2");
+    let second = manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("重启后重装");
+    let e2 = second.authorization.epoch;
+    assert!(e2 > e1, "重装代次 {e2} 必须严格大于卸载前 {e1}");
+
+    // 禁用推进代次后卸载，再重启重装仍继续递增。
+    let disabled = manager
+        .disable_plugin("com.example.reinstall")
+        .expect("禁用");
+    let e_disabled = disabled.authorization.epoch;
+    assert!(e_disabled > e2);
+    manager
+        .uninstall_plugin("com.example.reinstall")
+        .expect("卸载禁用插件");
+    drop(manager);
+    let manager = env.manager_with(env.config(), fake.clone());
+    let report = manager
+        .preflight(PackageSource::local(&path))
+        .expect("预检3");
+    let third = manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("禁用卸载后重启重装");
+    let e3 = third.authorization.epoch;
+    assert!(
+        e3 > e_disabled,
+        "重装代次 {e3} 必须严格大于禁用/卸载前最高值 {e_disabled}"
+    );
+
+    // 失败更新回滚后的旧版本代次也必须继续作为后续卸载/重装的下界。
+    let v2 = common::nsh_package(
+        "com.example.reinstall",
+        "2.0.0",
+        &["storage", "clipboard.read"],
+    );
+    let v2_path = env.write_package("reinstall-2.runba", &v2);
+    let report = manager
+        .preflight(PackageSource::local(&v2_path))
+        .expect("预检 v2");
+    fake.set_fail_health("2.0.0", Some("v2 健康失败"));
+    let failed = assert_kind(
+        manager.confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        ),
+        ManagerErrorKind::ActivationFailed,
+    );
+    assert_eq!(failed.restored_version(), Some("1.0.0"));
+    let rolled_back_epoch = manager
+        .get_plugin("com.example.reinstall")
+        .expect("读取回滚后旧版本")
+        .summary
+        .authorization
+        .epoch;
+    let failed_v2_epoch = fake
+        .health_epoch_calls()
+        .into_iter()
+        .rev()
+        .find(|(id, version, _)| id == "com.example.reinstall" && version == "2.0.0")
+        .map(|(_, _, epoch)| epoch)
+        .expect("记录失败 v2 代次");
+    assert!(rolled_back_epoch > failed_v2_epoch);
+    assert!(rolled_back_epoch > e3);
+    manager
+        .uninstall_plugin("com.example.reinstall")
+        .expect("卸载回滚后插件");
+    drop(manager);
+    let manager = env.manager_with(env.config(), fake.clone());
+    let report = manager
+        .preflight(PackageSource::local(&path))
+        .expect("预检4");
+    let fourth = manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("回滚后再重装");
+    let e4 = fourth.authorization.epoch;
+    assert!(
+        e4 > rolled_back_epoch,
+        "回滚后重装代次 {e4} 必须严格大于回滚记录 {rolled_back_epoch}"
+    );
+}
+
+/// 验证 stop_plugin 与 stop_all 后记录仍为 Active 时已持久化更高代次，旧描述符失效，重启后继续递增。
+#[test]
+fn stop_plugin_and_stop_all_advance_epoch_for_active_records() {
+    let env = TestEnv::new("p11-stop-epoch");
+    let fake = Arc::new(FakeLifecycle::default());
+    let lifecycle: Arc<dyn runba_plugin_manager::PluginLifecycle> = fake.clone();
+    let manager = env.manager_with(env.config(), lifecycle);
+    let package_a = common::nsh_package("com.example.stop.a", "1.0.0", &["storage"]);
+    let package_b = common::nsh_package("com.example.stop.b", "1.0.0", &["storage"]);
+    let package_c = common::nsh_package("com.example.stop.c", "1.0.0", &["storage"]);
+    let path_a = env.write_package("stop-a.runba", &package_a);
+    let path_b = env.write_package("stop-b.runba", &package_b);
+    let path_c = env.write_package("stop-c.runba", &package_c);
+    for path in [&path_a, &path_b, &path_c] {
+        let report = manager.preflight(PackageSource::local(path)).expect("预检");
+        manager
+            .confirm_install(
+                &report.preflight_id,
+                &InstallApproval::all(&report.manifest),
+            )
+            .expect("安装");
+    }
+    let old_a = manager
+        .resolve_plugin_runtime("com.example.stop.a")
+        .expect("旧描述符 A");
+    let old_a_epoch = old_a.authorization.epoch;
+
+    // 手动停止活动插件：状态仍 Active、命令仍注册，但代次推进，旧描述符不能继续使用。
+    assert!(
+        manager
+            .stop_plugin("com.example.stop.a", StopReason::Manual)
+            .expect("手动停止")
+    );
+    let new_a = manager
+        .resolve_plugin_runtime("com.example.stop.a")
+        .expect("新描述符 A");
+    assert!(
+        new_a.authorization.epoch > old_a_epoch,
+        "stop_plugin 后新描述符代次必须大于旧描述符"
+    );
+    assert_eq!(new_a.authorization.epoch, old_a_epoch.saturating_add(1));
+    assert_eq!(
+        manager
+            .get_plugin("com.example.stop.a")
+            .expect("读取 A")
+            .summary
+            .state,
+        PluginState::Active
+    );
+    assert!(
+        manager
+            .active_commands()
+            .iter()
+            .any(|command| command.plugin_id == "com.example.stop.a")
+    );
+    assert_eq!(
+        fake.stop_calls().last(),
+        Some(&("com.example.stop.a".to_owned(), StopReason::Manual))
+    );
+
+    // 停止钩子失败时仍然持久化新代次：旧描述符立即失效，记录仍 Active，可直接重试或重新解析。
+    let epoch_before_failure = new_a.authorization.epoch;
+    fake.set_fail_stop_for_reason(Some("手动停止钩子失败"), StopReason::Manual);
+    assert_kind(
+        manager.stop_plugin("com.example.stop.a", StopReason::Manual),
+        ManagerErrorKind::StopFailed,
+    );
+    let after_failure = manager
+        .resolve_plugin_runtime("com.example.stop.a")
+        .expect("失败后新描述符");
+    assert!(after_failure.authorization.epoch > epoch_before_failure);
+    assert_eq!(
+        manager
+            .get_plugin("com.example.stop.a")
+            .expect("读取 A")
+            .summary
+            .state,
+        PluginState::Active
+    );
+    fake.set_fail_stop(None);
+
+    // stop_all：所有仍 Active 的记录都换代，旧描述符全部失效；再模拟退出钩子失败仍换代。
+    let epochs_before_all: Vec<(String, u64)> = [
+        "com.example.stop.a",
+        "com.example.stop.b",
+        "com.example.stop.c",
+    ]
+    .into_iter()
+    .map(|id| {
+        (
+            id.to_owned(),
+            manager
+                .resolve_plugin_runtime(id)
+                .expect("描述符")
+                .authorization
+                .epoch,
+        )
+    })
+    .collect();
+    let report = manager.stop_all(StopReason::HostShutdown);
+    assert_eq!(report.failures.len(), 0, "{report:?}");
+    assert_eq!(report.stopped.len(), 3);
+    for (id, old_epoch) in &epochs_before_all {
+        let new_epoch = manager
+            .resolve_plugin_runtime(id)
+            .expect("stop_all 后描述符")
+            .authorization
+            .epoch;
+        assert!(
+            new_epoch > *old_epoch,
+            "stop_all 后 {id} 代次 {new_epoch} 必须大于旧代次 {old_epoch}"
+        );
+        let details = manager.get_plugin(id).expect("读取");
+        assert_eq!(details.summary.state, PluginState::Active);
+    }
+    assert!(
+        manager
+            .active_commands()
+            .iter()
+            .any(|command| command.plugin_id == "com.example.stop.b")
+    );
+
+    fake.set_fail_stop_for_reason(Some("退出停止钩子失败"), StopReason::HostShutdown);
+    let epochs_before_failed_all: Vec<(String, u64)> = [
+        "com.example.stop.a",
+        "com.example.stop.b",
+        "com.example.stop.c",
+    ]
+    .into_iter()
+    .map(|id| {
+        (
+            id.to_owned(),
+            manager
+                .resolve_plugin_runtime(id)
+                .expect("描述符")
+                .authorization
+                .epoch,
+        )
+    })
+    .collect();
+    let report = manager.stop_all(StopReason::HostShutdown);
+    assert_eq!(report.stopped.len(), 0);
+    assert_eq!(report.failures.len(), 3);
+    for (id, old_epoch) in &epochs_before_failed_all {
+        let new_epoch = manager
+            .resolve_plugin_runtime(id)
+            .expect("失败 stop_all 后描述符")
+            .authorization
+            .epoch;
+        assert!(new_epoch > *old_epoch);
+        assert_eq!(
+            manager.get_plugin(id).expect("读取").summary.state,
+            PluginState::Active
+        );
+    }
+    fake.set_fail_stop(None);
+
+    // 重启后记录与水位保留，继续 stop_plugin 仍严格递增。
+    let before_restart = manager
+        .resolve_plugin_runtime("com.example.stop.b")
+        .expect("重启前描述符")
+        .authorization
+        .epoch;
+    drop(manager);
+    let reopened = env.manager_with(env.config(), fake.clone());
+    let after_restart = reopened
+        .resolve_plugin_runtime("com.example.stop.b")
+        .expect("重启后描述符")
+        .authorization
+        .epoch;
+    assert_eq!(after_restart, before_restart);
+    assert!(
+        reopened
+            .stop_plugin("com.example.stop.b", StopReason::Manual)
+            .expect("重启后手动停止")
+    );
+    let after_restart_stop = reopened
+        .resolve_plugin_runtime("com.example.stop.b")
+        .expect("重启停止后描述符")
+        .authorization
+        .epoch;
+    assert!(after_restart_stop > before_restart);
+}
+
+/// 验证权限授予/撤销与回滚每次都持久化推进代次（不依赖清空运行时表），并在重启后保持单调。
+#[test]
+fn revocation_and_rollback_persist_monotonic_epochs_across_restart() {
+    let env = TestEnv::new("p11-revoke-epoch");
+    let fake = Arc::new(FakeLifecycle::default());
+    let lifecycle: Arc<dyn runba_plugin_manager::PluginLifecycle> = fake.clone();
+    let manager = env.manager_with(env.config(), lifecycle);
+    let package = common::nsh_package(
+        "com.example.revoke",
+        "1.0.0",
+        &["storage", "clipboard.read"],
+    );
+    let path = env.write_package("revoke.runba", &package);
+    let report = manager
+        .preflight(PackageSource::local(&path))
+        .expect("预检");
+    let receipt = manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("安装");
+    let e1 = receipt.authorization.epoch;
+
+    let granted = manager
+        .grant_permission("com.example.revoke", "clipboard.read")
+        .expect("授权");
+    let e2 = granted.epoch;
+    assert!(e2 > e1);
+    let revoked = manager
+        .revoke_permission("com.example.revoke", "storage")
+        .expect("撤销权限");
+    let e3 = revoked.epoch;
+    assert!(e3 > e2);
+    assert!(!revoked.has_permission("storage"));
+    assert!(revoked.revoked.contains(&"storage".to_owned()));
+    assert_eq!(
+        fake.stop_calls().last(),
+        Some(&(
+            "com.example.revoke".to_owned(),
+            StopReason::PermissionRevoked
+        ))
+    );
+    let descriptor = manager
+        .resolve_plugin_runtime("com.example.revoke")
+        .expect("撤销后描述符");
+    assert_eq!(descriptor.authorization.epoch, e3);
+    assert!(!manager.has_permission("com.example.revoke", "storage"));
+    assert!(manager.has_permission("com.example.revoke", "clipboard.read"));
+
+    // 重启后权限撤销与代次保持；旧描述符代次仍低于新代次。
+    drop(manager);
+    let manager = env.manager_with(env.config(), fake.clone());
+    let after_restart = manager
+        .resolve_plugin_runtime("com.example.revoke")
+        .expect("重启后描述符");
+    assert_eq!(after_restart.authorization.epoch, e3);
+    assert!(!manager.has_permission("com.example.revoke", "storage"));
+
+    // 更新健康失败回滚：旧版本代次严格大于失败尝试与撤销前的值，并持久化到重启后。
+    let v2 = common::nsh_package(
+        "com.example.revoke",
+        "2.0.0",
+        &["storage", "clipboard.read"],
+    );
+    let v2_path = env.write_package("revoke-2.runba", &v2);
+    let report = manager
+        .preflight(PackageSource::local(&v2_path))
+        .expect("预检 v2");
+    fake.set_fail_health("2.0.0", Some("v2 健康失败"));
+    let failed = assert_kind(
+        manager.confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        ),
+        ManagerErrorKind::ActivationFailed,
+    );
+    assert_eq!(failed.restored_version(), Some("1.0.0"));
+    let failed_epoch = fake
+        .health_epoch_calls()
+        .into_iter()
+        .rev()
+        .find(|(id, version, _)| id == "com.example.revoke" && version == "2.0.0")
+        .map(|(_, _, epoch)| epoch)
+        .expect("记录失败 v2 代次");
+    let rolled_back = manager
+        .get_plugin("com.example.revoke")
+        .expect("读取回滚后")
+        .summary
+        .authorization;
+    assert!(failed_epoch > e3);
+    assert!(rolled_back.epoch > failed_epoch);
+    assert_eq!(rolled_back.epoch, failed_epoch.saturating_add(1));
+    drop(manager);
+
+    let reopened = env.manager_with(env.config(), fake.clone());
+    let persisted = reopened
+        .authorization("com.example.revoke")
+        .expect("重启后授权");
+    assert_eq!(persisted.epoch, rolled_back.epoch);
+    assert!(!persisted.has_permission("storage"));
+    let before_revoke = persisted.epoch;
+    let revoked_again = reopened
+        .revoke_permission("com.example.revoke", "clipboard.read")
+        .expect("重启后再撤销");
+    assert!(revoked_again.epoch > before_revoke);
+    assert!(!reopened.has_permission("com.example.revoke", "clipboard.read"));
+}

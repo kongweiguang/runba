@@ -7715,10 +7715,16 @@ version = "1.0.0"
 dependencies = [
  "embed-resource",
  "futures",
+ "gpui-kit",
+ "image",
+ "runba-app-index",
  "runba-application",
+ "runba-contracts",
  "runba-infrastructure",
+ "runba-launcher-view",
  "runba-platform",
  "runba-plugin-runtime",
+ "runba-search",
  "runba-ui",
  "serde",
  "serde_json",
@@ -7767,6 +7773,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "runba-nsh-runtime"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "embed-resource",
+ "gpui-kit",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-platform-gpui",
+ "runba-contracts",
+ "runba-infrastructure",
+ "runba-plugin-manager",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
 name = "runba-p01-prototype"
 version = "0.1.0"
 dependencies = [
@@ -7803,6 +7829,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "runba-plugin-center"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
+ "ed25519-dalek",
+ "embed-resource",
+ "gpui-kit",
+ "image",
+ "runba-application",
+ "runba-contracts",
+ "runba-infrastructure",
+ "runba-launcher-view",
+ "runba-market-signature",
+ "runba-plugin-manager",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "ureq",
+ "url",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
 name = "runba-plugin-manager"
 version = "0.1.0"
 dependencies = [
@@ -7824,6 +7876,20 @@ name = "runba-plugin-runtime"
 version = "0.1.0"
 dependencies = [
  "runba-application",
+]
+
+[[package]]
+name = "runba-script-runtime"
+version = "0.1.0"
+dependencies = [
+ "quickjs-jit",
+ "runba-application",
+ "runba-contracts",
+ "runba-infrastructure",
+ "runba-plugin-manager",
+ "serde",
+ "serde_json",
+ "zip",
 ]
 
 [[package]]

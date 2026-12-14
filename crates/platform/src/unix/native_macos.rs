@@ -25,16 +25,22 @@ use super::shortcut::{Modifiers, ShortcutSpec, suggestions_for};
 pub(crate) struct MacNative {
     tray: Option<TrayIcon>,
     hotkey: Option<CarbonHotkey>,
+    pump_appkit: bool,
 }
 
 impl MacNative {
     /// 在主线程创建状态项并注册 Carbon 热键；测试/未知会话完全跳过。
+    ///
+    /// `embed_in_gpui=true` 表示 GPUI 已拥有 AppKit 主事件循环：状态项仍必须在
+    /// 主线程创建，但本模块不再二次 `finishLaunching`，`poll` 也不从 NSApp 队列
+    /// 取走事件，只泵 Carbon 热键与托盘菜单回调，避免干扰 GPUI 输入。
     pub(crate) fn start(
         session: DesktopSession,
         shortcut: &ShortcutSpec,
         profile: &str,
         events: &Sender<NativeEvent>,
         initial_menu: &[MenuEntry],
+        embed_in_gpui: bool,
     ) -> (Self, NativeReport) {
         if session != DesktopSession::MacOs {
             return (Self::empty(), NativeReport::skipped());
@@ -54,8 +60,10 @@ impl MacNative {
         };
 
         let app = NSApplication::sharedApplication(mtm);
-        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        app.finishLaunching();
+        if !embed_in_gpui {
+            let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            app.finishLaunching();
+        }
 
         let (hotkey, hotkey_report) = match CarbonHotkey::register(shortcut, events) {
             Ok(hotkey) => (
@@ -103,7 +111,11 @@ impl MacNative {
         };
 
         (
-            Self { tray, hotkey },
+            Self {
+                tray,
+                hotkey,
+                pump_appkit: !embed_in_gpui,
+            },
             NativeReport {
                 hotkey: hotkey_report,
                 tray: tray_report,
@@ -116,14 +128,17 @@ impl MacNative {
         Self {
             tray: None,
             hotkey: None,
+            pump_appkit: true,
         }
     }
 
     /// 每轮泵 AppKit/Carbon 事件，并把菜单与状态项动作转成统一事件。
     pub(crate) fn poll(&mut self, _events: &Sender<NativeEvent>, out: &mut Vec<NativeEvent>) {
-        // 先取 Carbon 热键事件，再让 AppKit 处理状态项/菜单事件；两者不该互相吞掉。
+        // 先取 Carbon 热键事件；独立会话再泵 AppKit，GPUI 嵌入时由其主循环负责。
         pump_carbon_events();
-        pump_appkit();
+        if self.pump_appkit {
+            pump_appkit();
+        }
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event.id.as_ref() {

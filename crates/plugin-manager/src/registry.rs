@@ -125,11 +125,16 @@ impl PluginRecord {
 }
 
 /// 插件注册表：插件 ID 到持久化记录的映射，revision 每次写入递增便于诊断。
+///
+/// epoch_watermarks 按插件 ID 保存已分配过的最大授权代次，注册记录被卸载删除后仍保留；
+/// 这样同 ID 重装、禁用/启用、手动停止和回滚都不会回退或复用旧代次。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Registry {
     pub schema_version: u32,
     pub revision: u64,
     pub plugins: BTreeMap<String, PluginRecord>,
+    #[serde(default)]
+    pub epoch_watermarks: BTreeMap<String, u64>,
 }
 
 impl Registry {
@@ -139,6 +144,44 @@ impl Registry {
             schema_version: REGISTRY_SCHEMA_VERSION,
             revision: 0,
             plugins: BTreeMap::new(),
+            epoch_watermarks: BTreeMap::new(),
+        }
+    }
+
+    /// 把每个现存记录的代次同步进水位表，兼容旧版本未保存水位的历史注册表。
+    pub(crate) fn normalize_epoch_watermarks(&mut self) {
+        for (id, record) in &self.plugins {
+            let entry = self.epoch_watermarks.entry(id.clone()).or_insert(0);
+            *entry = (*entry).max(record.authorization.epoch);
+        }
+    }
+
+    /// 为指定插件分配严格大于历史水位、当前记录与下限的新授权代次，并回写水位。
+    ///
+    /// 所有生命周期、权限、回滚与安装路径必须共用此分配器；不能仅对当前记录 +1，
+    /// 否则卸载删除记录后同 ID 重装会从 1 重新开始，与运行时按插件 ID 保存的撤销代次冲突。
+    pub(crate) fn allocate_epoch(&mut self, plugin_id: &str, minimum_ceiling: u64) -> u64 {
+        let record_epoch = self
+            .plugins
+            .get(plugin_id)
+            .map_or(0, |record| record.authorization.epoch);
+        let watermark = self.epoch_watermarks.get(plugin_id).copied().unwrap_or(0);
+        let ceiling = watermark.max(record_epoch).max(minimum_ceiling);
+        let next = ceiling.saturating_add(1);
+        self.epoch_watermarks.insert(plugin_id.to_owned(), next);
+        next
+    }
+
+    /// 删除记录前保留并抬高水位，确保卸载后历史最高代次不会因记录消失而丢失。
+    pub(crate) fn retain_epoch_watermark(&mut self, plugin_id: &str, minimum: u64) {
+        let record_epoch = self
+            .plugins
+            .get(plugin_id)
+            .map_or(0, |record| record.authorization.epoch);
+        let watermark = self.epoch_watermarks.get(plugin_id).copied().unwrap_or(0);
+        let next = watermark.max(record_epoch).max(minimum);
+        if next > 0 {
+            self.epoch_watermarks.insert(plugin_id.to_owned(), next);
         }
     }
 
@@ -194,6 +237,22 @@ impl Registry {
                     "插件记录内嵌清单未通过契约校验，原件已保留",
                 )
             })?;
+            if record.authorization.epoch == 0 || record.authorization.epoch == u64::MAX {
+                return Err(ManagerError::new(
+                    ManagerErrorKind::StateCorrupt,
+                    operation,
+                    "插件记录的授权代次越界，原件已保留",
+                ));
+            }
+        }
+        for (id, watermark) in &self.epoch_watermarks {
+            if !runba_contracts::is_plugin_id(id) || *watermark == 0 || *watermark == u64::MAX {
+                return Err(ManagerError::new(
+                    ManagerErrorKind::StateCorrupt,
+                    operation,
+                    "授权代次水位表包含非法插件 ID 或越界值，原件已保留",
+                ));
+            }
         }
         Ok(())
     }
@@ -300,8 +359,9 @@ pub(crate) fn load_registry(root: &Path) -> Result<Registry, ManagerError> {
     let registry: Option<Registry> =
         read_json_optional(&path, MAX_STATE_FILE_BYTES, "load-registry")?;
     match registry {
-        Some(registry) => {
+        Some(mut registry) => {
             registry.validate("load-registry")?;
+            registry.normalize_epoch_watermarks();
             Ok(registry)
         }
         None => Ok(Registry::empty()),
@@ -447,26 +507,26 @@ fn recover_cleanup(
     })
 }
 
-/// 计算恢复后旧版本应使用的新授权代次，必须严格大于已失败新版本收到的代次。
-fn restored_epoch_for(previous_epoch: u64, attempted_epoch: u64) -> u64 {
-    previous_epoch.max(attempted_epoch).saturating_add(1)
-}
-
-/// 计算全新安装失败记录应使用的授权代次，必须严格大于失败新版本收到的代次。
-fn failed_epoch_for(attempted_epoch: u64) -> u64 {
-    attempted_epoch.saturating_add(1)
-}
-
 /// 从日志字段或当前目标记录推导失败新版本实际收到的授权代次，兼容缺少新字段的旧日志。
+///
+/// 旧日志没有 attempted_epoch 时，从旧记录代次与水位表取下界，确保后续恢复分配不会
+/// 低于已使用的代次；新日志直接返回记录下来的 attempted_epoch。
 fn attempted_epoch_of(journal: &InstallJournal, current_target_epoch: Option<u64>) -> u64 {
     if journal.attempted_epoch > 0 {
         return journal.attempted_epoch;
     }
-    let derived = journal
+    let previous_epoch = journal
         .previous_registry
         .plugins
         .get(&journal.plugin_id)
-        .map_or(1, |record| record.authorization.epoch.saturating_add(1));
+        .map_or(0, |record| record.authorization.epoch);
+    let watermark = journal
+        .previous_registry
+        .epoch_watermarks
+        .get(&journal.plugin_id)
+        .copied()
+        .unwrap_or(0);
+    let derived = previous_epoch.max(watermark).saturating_add(1);
     current_target_epoch.map_or(derived, |epoch| derived.max(epoch))
 }
 
@@ -570,21 +630,22 @@ fn recover_switched(
                     "事务日志声称存在旧版本但缺少旧记录",
                 )
             })?;
-        let mut desired = previous_record.clone();
+        let restored_epoch = current.allocate_epoch(
+            &journal.plugin_id,
+            attempted.max(previous_record.authorization.epoch),
+        );
+        let mut desired = previous_record;
         desired.last_failure = Some(failure);
-        desired.authorization.epoch =
-            restored_epoch_for(previous_record.authorization.epoch, attempted);
-        if current.plugins.get(&journal.plugin_id) != Some(&desired) {
-            current.plugins.insert(journal.plugin_id.clone(), desired);
-            current.revision = current.revision.saturating_add(1);
-            save_registry(root, &current).map_err(|error| {
-                rollback_pending(
-                    "recover-switched",
-                    "恢复旧插件记录失败，事务日志已保留待下次重试",
-                    &error,
-                )
-            })?;
-        }
+        desired.authorization.epoch = restored_epoch;
+        current.plugins.insert(journal.plugin_id.clone(), desired);
+        current.revision = current.revision.saturating_add(1);
+        save_registry(root, &current).map_err(|error| {
+            rollback_pending(
+                "recover-switched",
+                "恢复旧插件记录失败，事务日志已保留待下次重试",
+                &error,
+            )
+        })?;
         let restored_version = current
             .plugins
             .get(&journal.plugin_id)
@@ -600,33 +661,41 @@ fn recover_switched(
             detail: "未确认的新版本已回滚，旧版本与数据已恢复，保留失败诊断供重试".to_owned(),
         })
     } else {
-        let desired_epoch = failed_epoch_for(attempted);
-        let mut desired = target_record.clone();
+        let mut desired = target_record;
+        let mut changed = false;
         match desired.state {
             PluginState::Active => {
+                let assigned = current.allocate_epoch(&journal.plugin_id, attempted);
                 desired.state = PluginState::Failed;
                 desired.last_failure = Some(failure);
-                desired.authorization.epoch = desired.authorization.epoch.max(desired_epoch);
+                desired.authorization.epoch = assigned;
+                changed = true;
             }
             PluginState::Failed => {
                 if desired.last_failure.is_none() {
                     desired.last_failure = Some(failure);
+                    changed = true;
                 }
-                if desired.authorization.epoch < desired_epoch {
-                    desired.authorization.epoch = desired_epoch;
+                if desired.authorization.epoch <= attempted {
+                    desired.authorization.epoch =
+                        current.allocate_epoch(&journal.plugin_id, attempted);
+                    changed = true;
                 }
             }
             PluginState::Disabled => {
                 // 后续合法操作已把该版本置为禁用时，保留禁用状态，只保证代次不倒退。
                 if desired.authorization.epoch <= attempted {
-                    desired.authorization.epoch = desired_epoch;
+                    desired.authorization.epoch =
+                        current.allocate_epoch(&journal.plugin_id, attempted);
+                    changed = true;
                 }
                 if desired.last_failure.is_none() {
                     desired.last_failure = Some(failure);
+                    changed = true;
                 }
             }
         }
-        if current.plugins.get(&journal.plugin_id) != Some(&desired) {
+        if changed {
             current.plugins.insert(journal.plugin_id.clone(), desired);
             current.revision = current.revision.saturating_add(1);
             save_registry(root, &current).map_err(|error| {
@@ -666,8 +735,9 @@ fn recover_rolling_back(
             now_unix_ms(),
         )
     });
-    let current = load_registry(root)?;
-    let target_record = current
+    let mut updated = load_registry(root)?;
+    let base_revision = updated.revision;
+    let target_record = updated
         .plugins
         .get(&journal.plugin_id)
         .filter(|record| {
@@ -688,7 +758,6 @@ fn recover_rolling_back(
             &error,
         )
     })?;
-    let mut updated = current.clone();
     let mut changed = false;
     if journal.has_previous_active {
         let previous_record = journal
@@ -703,33 +772,48 @@ fn recover_rolling_back(
                     "事务日志声称存在旧版本但缺少旧记录",
                 )
             })?;
-        let desired_epoch = restored_epoch_for(previous_record.authorization.epoch, attempted);
-        if let Some(existing) = updated.plugins.get_mut(&journal.plugin_id) {
+        let existing = updated.plugins.get(&journal.plugin_id).cloned();
+        if let Some(existing) = existing {
             let is_target = existing.install_dir == journal.target_install_dir
                 && existing.version == journal.target_version;
             let is_previous = existing.install_dir == previous_record.install_dir
                 && existing.version == previous_record.version;
             if is_target {
-                let mut desired = previous_record.clone();
+                let restored_epoch = updated.allocate_epoch(
+                    &journal.plugin_id,
+                    attempted.max(previous_record.authorization.epoch),
+                );
+                let mut desired = previous_record;
                 desired.last_failure = Some(failure);
-                desired.authorization.epoch = desired_epoch;
-                *existing = desired;
+                desired.authorization.epoch = restored_epoch;
+                updated.plugins.insert(journal.plugin_id.clone(), desired);
                 changed = true;
             } else if is_previous {
                 // 已回滚（或之后只改了启用/授权状态）：保留现有合法状态，只补齐代次与诊断。
-                if existing.last_failure.is_none() {
-                    existing.last_failure = Some(failure);
-                    changed = true;
-                }
-                if existing.authorization.epoch <= attempted {
-                    existing.authorization.epoch = desired_epoch;
-                    changed = true;
+                let needs_failure = existing.last_failure.is_none();
+                let needs_epoch = existing.authorization.epoch <= attempted;
+                if needs_failure || needs_epoch {
+                    let assigned = if needs_epoch {
+                        Some(updated.allocate_epoch(&journal.plugin_id, attempted))
+                    } else {
+                        None
+                    };
+                    if let Some(record) = updated.plugins.get_mut(&journal.plugin_id) {
+                        if needs_failure {
+                            record.last_failure = Some(failure);
+                            changed = true;
+                        }
+                        if let Some(epoch) = assigned {
+                            record.authorization.epoch = epoch;
+                            changed = true;
+                        }
+                    }
                 }
             }
             // 其他版本说明之后发生过合法重装/更新，不再用旧快照覆盖。
         }
         if changed {
-            updated.revision = current.revision.saturating_add(1);
+            updated.revision = base_revision.saturating_add(1);
             save_registry(root, &updated).map_err(|error| {
                 rollback_pending(
                     "recover-rolling-back",
@@ -758,26 +842,36 @@ fn recover_rolling_back(
             .get(&journal.plugin_id)
             .is_some_and(|record| record.install_dir == journal.target_install_dir);
         if current_references_target {
-            let desired_epoch = failed_epoch_for(attempted);
-            if let Some(record) = updated.plugins.get_mut(&journal.plugin_id) {
-                match record.state {
-                    PluginState::Active => {
-                        record.state = PluginState::Failed;
-                        changed = true;
+            if let Some(existing) = updated.plugins.get(&journal.plugin_id).cloned() {
+                let state_active = existing.state == PluginState::Active;
+                let state_failed = existing.state == PluginState::Failed;
+                let needs_failure =
+                    (state_active || state_failed) && existing.last_failure.is_none();
+                let needs_epoch = existing.authorization.epoch <= attempted || state_active;
+                if state_active || needs_failure || needs_epoch {
+                    let assigned = if needs_epoch {
+                        Some(updated.allocate_epoch(&journal.plugin_id, attempted))
+                    } else {
+                        None
+                    };
+                    if let Some(record) = updated.plugins.get_mut(&journal.plugin_id) {
+                        if state_active {
+                            record.state = PluginState::Failed;
+                            changed = true;
+                        }
+                        if (state_active || state_failed) && record.last_failure.is_none() {
+                            record.last_failure = Some(failure);
+                            changed = true;
+                        }
+                        if let Some(epoch) = assigned {
+                            record.authorization.epoch = epoch;
+                            changed = true;
+                        }
                     }
-                    PluginState::Failed | PluginState::Disabled => {}
-                }
-                if record.state == PluginState::Failed && record.last_failure.is_none() {
-                    record.last_failure = Some(failure);
-                    changed = true;
-                }
-                if record.authorization.epoch <= attempted {
-                    record.authorization.epoch = desired_epoch;
-                    changed = true;
                 }
             }
             if changed {
-                updated.revision = current.revision.saturating_add(1);
+                updated.revision = base_revision.saturating_add(1);
                 save_registry(root, &updated).map_err(|error| {
                     rollback_pending(
                         "recover-rolling-back",

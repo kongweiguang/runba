@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.runba.p13.fixture",
+  "name": "P13 验收面板",
+  "version": "1.0.0",
+  "description": "P13 真实磁盘 TSX 编译包与 HostChannel 验收夹具",
+  "author": "Runba",
+  "license": "MIT",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": ["windows", "macos", "linux"],
+  "runtime": "nsh",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "panel",
+      "title": "打开 P13 面板",
+      "keywords": ["p13"],
+      "accepts": ["empty", "text", "json"],
+      "mode": "view"
+    },
+    {
+      "id": "note",
+      "title": "文本面板",
+      "keywords": ["p13note"],
+      "accepts": ["text"],
+      "mode": "view"
+    }
+  ],
+  "permissions": ["storage", "clipboard.write"]
+}

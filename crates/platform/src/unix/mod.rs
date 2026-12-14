@@ -40,7 +40,7 @@ pub use desktop::{
     WindowPlacement, capture_focus, compute_window_placement, restore_focus,
 };
 pub use menu::{MenuAction, MenuEntry, menu_entries};
-pub use session::{SessionOptions, SessionUi};
+pub use session::{SessionOptions, SessionUi, UnixSession, UnixSessionPoll, UnixSessionStart};
 pub use shortcut::{PortalStatus, ShortcutStatus, shortcut_status};
 
 /// Unix 会话统一入口：`start` 启动单实例会话，`toggle` 切换显隐，`quit` 结束会话。

@@ -17,6 +17,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use runba_infrastructure::IsolatedWorkspace;
 use serde_json::Value;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
@@ -29,6 +30,28 @@ use windows_sys::Win32::System::Threading::{
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 本测试进程使用的临时隔离根；子进程只通过 --isolated-root 使用其中的 Test 目录与自定义应用目录。
+struct IsolatedRoot {
+    workspace: IsolatedWorkspace,
+    root: String,
+}
+
+impl IsolatedRoot {
+    /// 创建唯一临时根供真实 runba 子进程隔离存储/索引，Drop 时清理所有临时数据。
+    fn new(tag: &str) -> Self {
+        let workspace = IsolatedWorkspace::create(tag).expect("创建隔离工作区");
+        let root = workspace.root().to_string_lossy().into_owned();
+        Self { workspace, root }
+    }
+}
+
+impl Drop for IsolatedRoot {
+    /// 所有子进程先于本结构销毁；此处幂等清理临时目录，失败不掩盖主断言。
+    fn drop(&mut self) {
+        let _ = self.workspace.cleanup();
+    }
+}
 
 /// 生成测试进程内唯一标签，避免并行测试的 profile/文件名/桌面名冲突。
 fn unique_tag(prefix: &str) -> String {
@@ -352,7 +375,13 @@ fn assert_visible_rect_valid(status: &Value) {
     assert_eq!(rect["x"], placement["rect"]["x"]);
     assert_eq!(rect["y"], placement["rect"]["y"]);
     assert_eq!(rect["width"], placement["rect"]["width"]);
-    assert_eq!(rect["height"], placement["rect"]["height"]);
+    assert!(
+        height
+            <= placement["rect"]["height"]
+                .as_i64()
+                .expect("placement.height"),
+        "真实内容高度不得超过平台放置高度: rect={rect} placement={placement}"
+    );
     let wx = work["x"].as_i64().expect("work.x");
     let wy = work["y"].as_i64().expect("work.y");
     let ww = work["width"].as_i64().expect("work.width");
@@ -366,6 +395,7 @@ fn assert_visible_rect_valid(status: &Value) {
 #[test]
 fn dual_process_single_instance_toggle_rebind_and_cleanup() {
     let desktop = TestDesktop::new(&unique_tag("dual"));
+    let isolated = IsolatedRoot::new("p10-dual");
     let profile = unique_tag("profile-dual");
     let shortcut = "Ctrl+Alt+Shift+F8";
     let new_shortcut = "Ctrl+Alt+Shift+F7";
@@ -378,6 +408,8 @@ fn dual_process_single_instance_toggle_rebind_and_cleanup() {
             "--shortcut",
             shortcut,
             "--hidden",
+            "--isolated-root",
+            &isolated.root,
         ],
         "primary",
     );
@@ -408,7 +440,15 @@ fn dual_process_single_instance_toggle_rebind_and_cleanup() {
     // 第二个同 profile 进程必须单实例转发 show 并退出，不替换主进程 PID。
     let second = DesktopChild::spawn(
         &desktop.name,
-        &["start", "--profile", &profile, "--shortcut", shortcut],
+        &[
+            "start",
+            "--profile",
+            &profile,
+            "--shortcut",
+            shortcut,
+            "--isolated-root",
+            &isolated.root,
+        ],
         "second",
     );
     let second_code = second.wait_exit(Duration::from_secs(5));
@@ -496,6 +536,8 @@ fn dual_process_single_instance_toggle_rebind_and_cleanup() {
             "--shortcut",
             new_shortcut,
             "--hidden",
+            "--isolated-root",
+            &isolated.root,
         ],
         "restarted",
     );
@@ -523,6 +565,10 @@ fn dual_process_single_instance_toggle_rebind_and_cleanup() {
 #[test]
 fn dual_process_hotkey_conflict_fallback_and_rebind() {
     let desktop = TestDesktop::new(&unique_tag("conflict"));
+    let isolated_a = IsolatedRoot::new("p10-conflict-a");
+    let isolated_b = IsolatedRoot::new("p10-conflict-b");
+    let isolated_c = IsolatedRoot::new("p10-conflict-c");
+    let isolated_d = IsolatedRoot::new("p10-conflict-d");
     let profile_a = unique_tag("profile-conflict-a");
     let profile_b = unique_tag("profile-conflict-b");
     let shortcut = "Ctrl+Alt+Shift+F6";
@@ -536,6 +582,8 @@ fn dual_process_hotkey_conflict_fallback_and_rebind() {
             "--shortcut",
             shortcut,
             "--hidden",
+            "--isolated-root",
+            &isolated_a.root,
         ],
         "conflict-a",
     );
@@ -553,6 +601,8 @@ fn dual_process_hotkey_conflict_fallback_and_rebind() {
             "--shortcut",
             shortcut,
             "--hidden",
+            "--isolated-root",
+            &isolated_b.root,
         ],
         "conflict-b",
     );
@@ -668,6 +718,8 @@ fn dual_process_hotkey_conflict_fallback_and_rebind() {
             "--shortcut",
             shortcut,
             "--hidden",
+            "--isolated-root",
+            &isolated_c.root,
         ],
         "conflict-c",
     );
@@ -688,6 +740,8 @@ fn dual_process_hotkey_conflict_fallback_and_rebind() {
             "--shortcut",
             &suggestion,
             "--hidden",
+            "--isolated-root",
+            &isolated_d.root,
         ],
         "conflict-d",
     );

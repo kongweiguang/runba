@@ -1,0 +1,53 @@
+# @author kongweiguang
+
+[package]
+name = "runba-plugin-center"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba P16 插件中心：签名市场、离线缓存、安装确认、进度取消与独立 GPUI 窗口"
+build = "build.rs"
+
+[lib]
+name = "runba_plugin_center"
+path = "src/lib.rs"
+
+[[example]]
+name = "p16_acceptance"
+path = "examples/p16_acceptance.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+runba-application = { path = "../application" }
+runba-contracts = { path = "../contracts" }
+runba-infrastructure = { path = "../infrastructure" }
+runba-launcher-view = { path = "../launcher-view" }
+runba-market-signature = { path = "../market-signature" }
+runba-plugin-manager = { path = "../plugin-manager" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq = "3"
+url.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+crc32fast = "1.5"
+ed25519-dalek.workspace = true
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+embed-resource = "3"

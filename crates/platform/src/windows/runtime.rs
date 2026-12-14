@@ -323,6 +323,18 @@ impl FocusTracker {
         self.previous != 0
     }
 
+    /// 启动目标应用成功后放弃恢复先前窗口，避免把焦点从新应用抢回旧窗口。
+    ///
+    /// 仍记录真实原因供状态/诊断核对，但不调用任何 SetForegroundWindow。
+    fn skip_for_launch(&mut self) {
+        self.previous = 0;
+        self.last = Some(FocusRestoreRecord {
+            attempted: false,
+            restored: false,
+            reason: Some("启动成功后交由目标应用保持焦点".to_owned()),
+        });
+    }
+
     /// 隐藏或退出时尝试恢复一次先前窗口，并记录真实尝试/结果与失败原因。
     fn restore(&mut self, ops: &dyn ForegroundOps) {
         let previous = std::mem::replace(&mut self.previous, 0);
@@ -577,6 +589,21 @@ impl PlatformRuntime {
             return Err("界面适配器已接受 hide 但窗口仍可见".to_owned());
         }
         self.restore_previous_foreground();
+        self.refresh_tray_tooltip();
+        Ok(())
+    }
+
+    /// 启动应用成功后隐藏启动器并放弃恢复先前前台窗口，让目标应用保留焦点。
+    fn do_hide_for_launch(&mut self) -> Result<(), String> {
+        if !self.ui.is_visible() {
+            self.focus.skip_for_launch();
+            return Ok(());
+        }
+        self.ui.hide()?;
+        if self.ui.is_visible() {
+            return Err("界面适配器已接受 hide 但窗口仍可见".to_owned());
+        }
+        self.focus.skip_for_launch();
         self.refresh_tray_tooltip();
         Ok(())
     }
@@ -883,6 +910,15 @@ impl PlatformRuntime {
         Ok(self.status())
     }
 
+    /// 应用程序成功启动后隐藏启动器：不恢复旧前台窗口，把焦点留给刚启动的目标应用。
+    ///
+    /// P05 的普通 hide 会归还先前窗口焦点；启动成功路径若沿用该行为，会抢走
+    /// 新进程刚获得的焦点，因此单独提供不改焦点的隐藏入口。
+    pub fn hide_for_launch(&mut self) -> Result<SessionStatus, String> {
+        self.do_hide_for_launch()?;
+        Ok(self.status())
+    }
+
     /// 编程式切换显示/隐藏，供 P09 快捷键或按钮复用平台状态机。
     pub fn toggle(&mut self) -> Result<SessionStatus, String> {
         self.do_toggle()?;
@@ -1146,6 +1182,33 @@ mod tests {
         let record = tracker.last_record().expect("应记录未尝试");
         assert!(!record.attempted && !record.restored);
         assert!(record.reason.is_some());
+    }
+
+    /// 启动目标应用成功后隐藏时不恢复先前窗口，避免抢走新应用焦点。
+    #[test]
+    fn tracker_skips_restore_after_launch_success() {
+        let ops = FakeForegroundOps {
+            foreground: 88,
+            same_desktop: true,
+            restore_result: Ok(()),
+            restore_calls: Cell::new(0),
+        };
+        let mut tracker = FocusTracker::default();
+        tracker.capture(&ops);
+        assert!(tracker.has_previous());
+        tracker.skip_for_launch();
+        assert!(!tracker.has_previous());
+        assert_eq!(ops.restore_calls.get(), 0, "启动成功不应调用前台恢复");
+        let record = tracker.last_record().expect("应记录跳过原因");
+        assert!(!record.attempted && !record.restored);
+        assert!(
+            record
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("目标应用"))
+        );
+        tracker.restore(&ops);
+        assert_eq!(ops.restore_calls.get(), 0);
     }
 
     /// 恢复失败必须保留系统原因并标记 attempted=true、restored=false。

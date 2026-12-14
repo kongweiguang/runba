@@ -661,6 +661,84 @@ fn item_menu_actions_and_disabled_entries() {
     );
 }
 
+/// 操作菜单在任何可见条目上都不得遮挡选中格，且必须完全落在窗口边距内。
+#[test]
+fn item_menu_avoids_selected_item_rect() {
+    let mut controller = home(800.0);
+    assert!(controller.toggle_group(GroupKind::Recent));
+    let keys: Vec<String> = controller
+        .visible_items()
+        .into_iter()
+        .map(|item| item.key)
+        .collect();
+    assert!(!keys.is_empty());
+    for key in &keys {
+        assert!(controller.open_item_menu_at(key), "应能打开 {key}");
+        let menu = controller.action_menu().expect("菜单已打开").clone();
+        let anchor = controller
+            .layout()
+            .item_window_rect(key)
+            .expect("选中格几何");
+        let placement = menu.placement;
+        let overlap_x =
+            (placement.left + placement.width).min(anchor.right()) - placement.left.max(anchor.x);
+        let overlap_y =
+            (placement.top + placement.height).min(anchor.bottom()) - placement.top.max(anchor.y);
+        assert!(
+            overlap_x <= 0.01 || overlap_y <= 0.01,
+            "菜单遮挡 {key}: menu={placement:?} anchor={anchor:?}"
+        );
+        assert!(placement.left >= 11.99 && placement.top >= 11.99);
+        assert!(placement.left + placement.width <= 800.0 - 12.0 + 0.01);
+        assert!(placement.top + placement.height <= controller.layout().height - 12.0 + 0.01);
+        controller.close_item_menu();
+    }
+    // 680 宽六列与滚动后的首屏仍保持同样约束。
+    let mut compact = home(680.0);
+    compact.scroll_by(160.0);
+    let keys: Vec<String> = compact
+        .visible_items()
+        .into_iter()
+        .map(|item| item.key)
+        .collect();
+    for key in keys.iter().take(12) {
+        if compact.open_item_menu_at(key) {
+            let placement = compact.action_menu().expect("菜单已打开").placement;
+            let anchor = compact.layout().item_window_rect(key).expect("选中格几何");
+            let overlap_x = (placement.left + placement.width).min(anchor.right())
+                - placement.left.max(anchor.x);
+            let overlap_y = (placement.top + placement.height).min(anchor.bottom())
+                - placement.top.max(anchor.y);
+            assert!(
+                overlap_x <= 0.01 || overlap_y <= 0.01,
+                "六列菜单遮挡 {key}: menu={placement:?} anchor={anchor:?}"
+            );
+            compact.close_item_menu();
+        }
+    }
+}
+
+/// 按 UTF-8 字符边界放置光标并能在中间位置插入文本，非法字节夹到前一边界。
+#[test]
+fn text_caret_placement_handles_cjk_boundaries() {
+    let mut controller = home(800.0);
+    controller.set_query_text("控制面板ab");
+    let _ = controller.take_events();
+    assert!(controller.set_text_caret(3, false));
+    assert_eq!(controller.text_caret(), 3);
+    assert!(controller.ime_replace_text(None, "X"));
+    assert_eq!(controller.query(), "控X制面板ab");
+    let _ = controller.take_events();
+    let end = controller.query().len();
+    assert!(controller.set_text_caret(end, false));
+    // 字节 5 位于“制”的 UTF-8 编码中间，必须夹到前一个字符边界（4）。
+    assert!(controller.set_text_caret(5, false));
+    assert_eq!(controller.text_caret(), 4);
+    assert!(controller.text_selection().is_empty());
+    assert!(controller.ime_replace_text(None, "Y"));
+    assert_eq!(controller.query(), "控XY制面板ab");
+}
+
 /// 固定上限 24 项、副本清除高亮、Ctrl+D 切换与事件一致。
 #[test]
 fn pin_cap_highlight_strip_and_ctrl_d() {

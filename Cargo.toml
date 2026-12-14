@@ -17,6 +17,9 @@ members = [
     "crates/launcher-view",
     "crates/plugin-manager",
     "crates/search",
+    "crates/script-runtime",
+    "crates/nsh-runtime",
+    "crates/plugin-center",
 ]
 resolver = "3"
 

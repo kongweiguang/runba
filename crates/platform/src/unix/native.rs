@@ -98,17 +98,21 @@ impl NativeRuntime {
         shortcut: &ShortcutSpec,
         profile: &str,
         initial_menu: &[MenuEntry],
+        embed_in_gpui: bool,
     ) -> (Self, NativeReport) {
         let (sender, receiver) = mpsc::channel();
 
         #[cfg(target_os = "linux")]
-        let (inner, report) = super::native_linux::LinuxNative::start(
-            session,
-            shortcut,
-            profile,
-            &sender,
-            initial_menu,
-        );
+        let (inner, report) = {
+            let _ = embed_in_gpui;
+            super::native_linux::LinuxNative::start(
+                session,
+                shortcut,
+                profile,
+                &sender,
+                initial_menu,
+            )
+        };
         #[cfg(target_os = "macos")]
         let (inner, report) = super::native_macos::MacNative::start(
             session,
@@ -116,10 +120,11 @@ impl NativeRuntime {
             profile,
             &sender,
             initial_menu,
+            embed_in_gpui,
         );
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (inner, report) = {
-            let _ = (session, shortcut, profile, initial_menu);
+            let _ = (session, shortcut, profile, initial_menu, embed_in_gpui);
             (UnsupportedNative, NativeReport::skipped())
         };
 

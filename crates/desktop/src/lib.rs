@@ -10,6 +10,7 @@
 
 pub mod cli;
 mod host;
+pub mod launcher;
 mod smoke;
 
 pub use host::{BootOptions, DesktopHost};

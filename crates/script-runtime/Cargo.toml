@@ -1,0 +1,29 @@
+# @author kongweiguang
+
+[package]
+name = "runba-script-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+description = "Runba P12 受限脚本运行时：声明式动作、独立 QuickJS 工作进程、受控宿主调用与生命周期接线"
+
+[lib]
+name = "runba_script_runtime"
+path = "src/lib.rs"
+
+[[bin]]
+name = "runba-script-worker"
+path = "src/bin/runba-script-worker.rs"
+
+[dependencies]
+quickjs-jit = "=0.14.2"
+runba-application = { path = "../application" }
+runba-contracts = { path = "../contracts" }
+runba-plugin-manager = { path = "../plugin-manager" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+runba-infrastructure = { path = "../infrastructure" }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

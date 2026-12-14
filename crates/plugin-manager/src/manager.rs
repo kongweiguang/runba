@@ -719,78 +719,61 @@ impl PluginManager {
         )
     }
 
-    /// 禁用插件：先停止实例，再原子切换为 Disabled、清空运行时授权并递增授权代次。
+    /// 禁用插件：先在原状态下推进授权代次使其已停实例与旧描述符失效，再停止实例，
+    /// 最后原子切换为 Disabled、清空运行时授权。
     ///
-    /// 停止失败时不改变状态，避免界面显示已禁用而旧实例仍在运行；禁用后安装批准记录
-    /// 保留供重新启用，但运行时会话授权必须重新确认。
+    /// 两段持久化确保即使停止钩子失败或最终状态写入失败，旧代次也不会继续被当作有效
+    /// 描述符；停止失败时记录保持原状态（Active/Failed）但代次已推进，可安全重试。
     pub fn disable_plugin(&self, plugin_id: &str) -> Result<PluginSummary, ManagerError> {
         let _op = self.lock_op()?;
         self.ensure_journal_clear()?;
         validate_plugin_id(plugin_id)?;
-        let (registry, record) = self.record_snapshot(plugin_id, "disable-plugin")?;
+        let (mut updated, record) = self.record_snapshot(plugin_id, "disable-plugin")?;
         match record.state {
             PluginState::Disabled => {
                 return Ok(record.summary(&self.inner.root));
             }
-            PluginState::Failed => {
-                // Failed 记录可能由中断或停止失败的激活过程留下残留实例，转禁用前必须停止。
-                if let Err(error) = self
-                    .inner
-                    .lifecycle
-                    .stop_instance(plugin_id, StopReason::Disabled)
-                {
-                    return Err(ManagerError::new(
-                        ManagerErrorKind::StopFailed,
-                        "disable-plugin",
-                        format!(
-                            "停止失败插件的残留实例失败，状态保持 Failed：{}",
-                            error.message()
-                        ),
-                    )
-                    .with_plugin(plugin_id));
-                }
-                let mut updated = registry;
-                if let Some(item) = updated.plugins.get_mut(plugin_id) {
-                    item.state = PluginState::Disabled;
-                    item.authorization.runtime_granted.clear();
-                    item.authorization.epoch = item.authorization.epoch.saturating_add(1);
-                }
-                updated.revision = updated.revision.saturating_add(1);
-                save_registry(&self.inner.root, &updated)?;
-                self.publish_registry(updated.clone());
-                self.notify_commands_changed();
-                return Ok(updated
-                    .plugins
-                    .get(plugin_id)
-                    .expect("刚写入的记录存在")
-                    .summary(&self.inner.root));
-            }
-            PluginState::Active => {}
+            PluginState::Active | PluginState::Failed => {}
         }
-        if let Err(error) = self
-            .inner
-            .lifecycle
-            .stop_instance(plugin_id, StopReason::Disabled)
-        {
-            return Err(ManagerError::new(
-                ManagerErrorKind::StopFailed,
-                "disable-plugin",
-                format!("停止插件实例失败，插件保持启用：{}", error.message()),
-            )
-            .with_plugin(plugin_id));
-        }
-        let mut updated = registry;
+        let bumped_epoch = updated.allocate_epoch(plugin_id, 0);
         if let Some(item) = updated.plugins.get_mut(plugin_id) {
-            item.state = PluginState::Disabled;
-            item.authorization.runtime_granted.clear();
-            item.authorization.epoch = item.authorization.epoch.saturating_add(1);
+            item.authorization.epoch = bumped_epoch;
             item.updated_at_unix_ms = now_unix_ms();
         }
         updated.revision = updated.revision.saturating_add(1);
         save_registry(&self.inner.root, &updated)?;
         self.publish_registry(updated.clone());
+        if let Err(error) = self
+            .inner
+            .lifecycle
+            .stop_instance(plugin_id, StopReason::Disabled)
+        {
+            let state_label = if record.state == PluginState::Failed {
+                "Failed"
+            } else {
+                "启用"
+            };
+            return Err(ManagerError::new(
+                ManagerErrorKind::StopFailed,
+                "disable-plugin",
+                format!(
+                    "停止插件实例失败，状态保持 {state_label} 且旧描述符已换代：{}",
+                    error.message()
+                ),
+            )
+            .with_plugin(plugin_id));
+        }
+        let mut disabled = updated;
+        if let Some(item) = disabled.plugins.get_mut(plugin_id) {
+            item.state = PluginState::Disabled;
+            item.authorization.runtime_granted.clear();
+            item.updated_at_unix_ms = now_unix_ms();
+        }
+        disabled.revision = disabled.revision.saturating_add(1);
+        save_registry(&self.inner.root, &disabled)?;
+        self.publish_registry(disabled.clone());
         self.notify_commands_changed();
-        Ok(updated
+        Ok(disabled
             .plugins
             .get(plugin_id)
             .expect("刚写入的记录存在")
@@ -838,13 +821,21 @@ impl PluginManager {
 
     /// 卸载插件：默认保留独立数据目录，仅移除注册记录与已安装版本文件。
     ///
-    /// Active 插件先通过生命周期端口停止实例；停止失败则不卸载。卸载后插件数据仍在
-    /// 原目录，重装可继续使用，需通过 clear_plugin_data 或 P06 命名空间删除显式清理。
+    /// 先在记录中推进授权代次并持久化水位，再停止 Active/Failed 实例并删除记录；
+    /// 即使停止或删除失败，旧描述符也因代次提升而无法继续使用，卸载后同 ID 重装会
+    /// 分配严格大于历史最高值的代次。数据仍保留，需通过 clear_plugin_data 显式清理。
     pub fn uninstall_plugin(&self, plugin_id: &str) -> Result<UninstallReport, ManagerError> {
         let _op = self.lock_op()?;
         self.ensure_journal_clear()?;
         validate_plugin_id(plugin_id)?;
-        let (registry, record) = self.record_snapshot(plugin_id, "uninstall-plugin")?;
+        let (mut updated, record) = self.record_snapshot(plugin_id, "uninstall-plugin")?;
+        let bumped_epoch = updated.allocate_epoch(plugin_id, 0);
+        if let Some(item) = updated.plugins.get_mut(plugin_id) {
+            item.authorization.epoch = bumped_epoch;
+        }
+        updated.revision = updated.revision.saturating_add(1);
+        save_registry(&self.inner.root, &updated)?;
+        self.publish_registry(updated.clone());
         if matches!(record.state, PluginState::Active | PluginState::Failed)
             && let Err(error) = self
                 .inner
@@ -854,11 +845,14 @@ impl PluginManager {
             return Err(ManagerError::new(
                 ManagerErrorKind::StopFailed,
                 "uninstall-plugin",
-                format!("停止插件实例失败，已取消卸载：{}", error.message()),
+                format!(
+                    "停止插件实例失败，已取消卸载且旧描述符已换代：{}",
+                    error.message()
+                ),
             )
             .with_plugin(plugin_id));
         }
-        let mut updated = registry;
+        updated.retain_epoch_watermark(plugin_id, bumped_epoch);
         updated.plugins.remove(plugin_id);
         updated.revision = updated.revision.saturating_add(1);
         save_registry(&self.inner.root, &updated)?;
@@ -926,6 +920,7 @@ impl PluginManager {
             .with_plugin(plugin_id)
         })?;
         let mut updated = registry;
+        let next_epoch = updated.allocate_epoch(plugin_id, 0);
         let item = updated
             .plugins
             .get_mut(plugin_id)
@@ -936,7 +931,7 @@ impl PluginManager {
                 .runtime_granted
                 .insert(permission.to_owned());
         }
-        item.authorization.epoch = item.authorization.epoch.saturating_add(1);
+        item.authorization.epoch = next_epoch;
         updated.revision = updated.revision.saturating_add(1);
         save_registry(&self.inner.root, &updated)?;
         let snapshot = updated
@@ -963,13 +958,14 @@ impl PluginManager {
         let (registry, record) = self.record_snapshot(plugin_id, "revoke-permission")?;
         validate_declared_permission(&record, permission)?;
         let mut updated = registry;
+        let next_epoch = updated.allocate_epoch(plugin_id, 0);
         let item = updated
             .plugins
             .get_mut(plugin_id)
             .expect("record snapshot 保证存在");
         item.authorization.revoked.insert(permission.to_owned());
         item.authorization.runtime_granted.remove(permission);
-        item.authorization.epoch = item.authorization.epoch.saturating_add(1);
+        item.authorization.epoch = next_epoch;
         updated.revision = updated.revision.saturating_add(1);
         save_registry(&self.inner.root, &updated)?;
         let snapshot = updated
@@ -997,59 +993,119 @@ impl PluginManager {
         Ok(snapshot)
     }
 
-    /// 停止单个活动插件的运行实例；不改变启用状态或持久权限。
+    /// 停止单个活动插件实例；记录保持原状态，但立即持久化更高授权代次使旧描述符失效。
     ///
-    /// 供宿主手动停止或 P12/P13 在权限/主题等场景下调用；非活动插件返回 Ok(false)。
+    /// 即使停止钩子返回失败，代次也已推进并落盘，避免运行时撤销了旧代次而 P11 仍以
+    /// 同一代次 Active 暴露；调用方可直接重新解析到新代次描述符或在修复后重试。
     pub fn stop_plugin(&self, plugin_id: &str, reason: StopReason) -> Result<bool, ManagerError> {
         validate_plugin_id(plugin_id)?;
-        let record = {
-            let state = self.read_state()?;
-            state
-                .registry
-                .plugins
-                .get(plugin_id)
-                .cloned()
-                .ok_or_else(|| not_installed("stop-plugin", plugin_id))?
-        };
+        let _op = self.lock_op()?;
+        self.ensure_journal_clear()?;
+        let (mut updated, record) = self.record_snapshot(plugin_id, "stop-plugin")?;
         if !matches!(record.state, PluginState::Active | PluginState::Failed) {
             return Ok(false);
         }
-        self.inner
-            .lifecycle
-            .stop_instance(plugin_id, reason)
-            .map_err(|error| {
-                ManagerError::new(
-                    ManagerErrorKind::StopFailed,
-                    "stop-plugin",
-                    format!("停止插件实例失败：{}", error.message()),
-                )
-                .with_plugin(plugin_id)
-            })?;
+        let next_epoch = updated.allocate_epoch(plugin_id, 0);
+        if let Some(item) = updated.plugins.get_mut(plugin_id) {
+            item.authorization.epoch = next_epoch;
+            item.updated_at_unix_ms = now_unix_ms();
+        }
+        updated.revision = updated.revision.saturating_add(1);
+        save_registry(&self.inner.root, &updated)?;
+        self.publish_registry(updated);
+        if let Err(error) = self.inner.lifecycle.stop_instance(plugin_id, reason) {
+            return Err(ManagerError::new(
+                ManagerErrorKind::StopFailed,
+                "stop-plugin",
+                format!(
+                    "停止插件实例失败，已推进授权代次使旧描述符失效：{}",
+                    error.message()
+                ),
+            )
+            .with_plugin(plugin_id));
+        }
         Ok(true)
     }
 
-    /// 宿主退出时逐个停止所有活动插件实例；单项失败不阻止继续停止其余插件。
+    /// 宿主退出时批量停止活动/Failed 插件实例，并在调用钩子前为每条记录持久化新代次。
     ///
-    /// 不改变插件启用状态与持久授权，仅供退出清理；需要阻止旧回调的实现由生命周期
-    /// 端口在 stop_instance 内撤销订阅、资源并拒绝过期代次回调。
+    /// 这样 stop_all 后仍为 Active 的记录也拥有严格更高的 epoch，旧描述符立即失效，
+    /// 运行时无需修改启用状态即可按新代次重新激活；单项停止或持久化失败不阻止其余插件清理。
     pub fn stop_all(&self, reason: StopReason) -> ShutdownReport {
-        let active_ids: Vec<String> = self
-            .read_state()
-            .map(|state| {
-                state
-                    .registry
-                    .plugins
-                    .values()
-                    .filter(|record| {
-                        matches!(record.state, PluginState::Active | PluginState::Failed)
-                    })
-                    .map(|record| record.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut stopped = Vec::new();
         let mut failures = Vec::new();
-        for plugin_id in active_ids {
+        let _op = match self.lock_op() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return ShutdownReport {
+                    stopped,
+                    failures: vec![ShutdownFailure {
+                        plugin_id: "plugin-manager".to_owned(),
+                        message: error.message().to_owned(),
+                    }],
+                };
+            }
+        };
+        let (targets, updated_registry, persist_failure) = {
+            let state = match self.read_state() {
+                Ok(state) => state,
+                Err(error) => {
+                    return ShutdownReport {
+                        stopped,
+                        failures: vec![ShutdownFailure {
+                            plugin_id: "plugin-manager".to_owned(),
+                            message: error.message().to_owned(),
+                        }],
+                    };
+                }
+            };
+            let ids: Vec<String> = state
+                .registry
+                .plugins
+                .values()
+                .filter(|record| matches!(record.state, PluginState::Active | PluginState::Failed))
+                .map(|record| record.id.clone())
+                .collect();
+            if ids.is_empty() {
+                return ShutdownReport { stopped, failures };
+            }
+            if state.journal_pending {
+                (
+                    ids,
+                    None,
+                    Some("存在未确认或未恢复事务，停止后无法持久化新授权代次".to_owned()),
+                )
+            } else {
+                let mut updated = state.registry.clone();
+                for id in &ids {
+                    let next_epoch = updated.allocate_epoch(id, 0);
+                    if let Some(item) = updated.plugins.get_mut(id) {
+                        item.authorization.epoch = next_epoch;
+                        item.updated_at_unix_ms = now_unix_ms();
+                    }
+                }
+                updated.revision = updated.revision.saturating_add(1);
+                match save_registry(&self.inner.root, &updated) {
+                    Ok(()) => (ids, Some(updated), None),
+                    Err(error) => (
+                        ids,
+                        None,
+                        Some(format!("持久化停止后的授权代次失败：{}", error.message())),
+                    ),
+                }
+            }
+        };
+        if let Some(updated) = updated_registry {
+            self.publish_registry(updated);
+            self.notify_commands_changed();
+        }
+        for plugin_id in targets {
+            if let Some(message) = &persist_failure {
+                failures.push(ShutdownFailure {
+                    plugin_id: plugin_id.clone(),
+                    message: message.clone(),
+                });
+            }
             match self.inner.lifecycle.stop_instance(&plugin_id, reason) {
                 Ok(()) => stopped.push(plugin_id),
                 Err(error) => failures.push(ShutdownFailure {
@@ -1119,7 +1175,7 @@ impl PluginManager {
         let manifest = &inspection.manifest;
         let id = manifest.id.as_str().to_owned();
         let version = manifest.version.as_str().to_owned();
-        let registry_before = { self.read_state()?.registry.clone() };
+        let mut registry_before = { self.read_state()?.registry.clone() };
         let previous_record = registry_before.plugins.get(&id).cloned();
         let has_previous_active = previous_record.as_ref().is_some_and(|record| {
             matches!(record.state, PluginState::Active | PluginState::Disabled)
@@ -1131,10 +1187,6 @@ impl PluginManager {
         } else {
             None
         };
-        let previous_epoch = previous_record
-            .as_ref()
-            .map_or(0, |record| record.authorization.epoch);
-        let attempted_epoch = previous_epoch.saturating_add(1);
         let txn_id = new_token("txn");
         let digest_prefix: String = report.package.sha256.chars().take(12).collect();
         let dir_name = format!("{version}-{digest_prefix}-{txn_id}");
@@ -1156,6 +1208,13 @@ impl PluginManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(io_error_path("confirm-install", &data_path, error)),
         };
+        // 统一由水位表分配本次尝试的新代次，并在创建事务日志前落盘水位与 revision；
+        // 这样取消/切换前失败也会消耗该代次，旧日志/后续重装都不会复用旧值。
+        let attempted_epoch = registry_before.allocate_epoch(&id, 0);
+        registry_before.revision = registry_before.revision.saturating_add(1);
+        save_registry(&self.inner.root, &registry_before)
+            .map_err(|error| error.with_plugin(id.clone()))?;
+        self.publish_registry(registry_before.clone());
 
         let mut journal = InstallJournal {
             schema_version: 1,
@@ -1468,13 +1527,10 @@ impl PluginManager {
                 let restored_result: Result<(Registry, Option<String>), ManagerError> =
                     if has_previous_active {
                         let mut restored = journal.previous_registry.clone();
+                        let restored_epoch = restored.allocate_epoch(&id, attempted_epoch);
                         if let Some(record) = restored.plugins.get_mut(&id) {
                             record.last_failure = Some(failure.clone());
-                            record.authorization.epoch = record
-                                .authorization
-                                .epoch
-                                .max(attempted_epoch)
-                                .saturating_add(1);
+                            record.authorization.epoch = restored_epoch;
                         }
                         restored.revision = switched_registry.revision.saturating_add(1);
                         save_registry(&root, &restored).map(|_| {
@@ -1486,13 +1542,11 @@ impl PluginManager {
                         })
                     } else {
                         let mut updated = switched_registry.clone();
+                        let failed_epoch = updated.allocate_epoch(&id, attempted_epoch);
                         if let Some(record) = updated.plugins.get_mut(&id) {
                             record.state = PluginState::Failed;
                             record.last_failure = Some(failure.clone());
-                            record.authorization.epoch = record
-                                .authorization
-                                .epoch
-                                .max(attempted_epoch.saturating_add(1));
+                            record.authorization.epoch = failed_epoch;
                         }
                         updated.revision = switched_registry.revision.saturating_add(1);
                         save_registry(&root, &updated).map(|_| (updated, None))
@@ -1550,7 +1604,7 @@ impl PluginManager {
     ) -> Result<PluginSummary, ManagerError> {
         let plugin_id = record.id.clone();
         let mut registry = { self.read_state()?.registry.clone() };
-        let preview_epoch = record.authorization.epoch.saturating_add(1);
+        let preview_epoch = registry.allocate_epoch(&plugin_id, 0);
         {
             let item = registry
                 .plugins
@@ -1602,12 +1656,12 @@ impl PluginManager {
                     .inner
                     .lifecycle
                     .stop_instance(&plugin_id, StopReason::ActivationFailed);
-                let final_epoch = preview_epoch.saturating_add(1);
                 let mut updated = registry;
+                let final_epoch = updated.allocate_epoch(&plugin_id, preview_epoch);
                 if let Some(item) = updated.plugins.get_mut(&plugin_id) {
                     item.state = failure_state;
                     item.last_failure = Some(failure.clone());
-                    item.authorization.epoch = item.authorization.epoch.max(final_epoch);
+                    item.authorization.epoch = final_epoch;
                     item.authorization.runtime_granted.clear();
                     item.updated_at_unix_ms = now_unix_ms();
                 }

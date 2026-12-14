@@ -979,3 +979,63 @@ fn stale_journal_recovery_preserves_later_changes_and_is_idempotent() {
         PluginState::Disabled
     );
 }
+
+/// 验证崩溃恢复后的回滚代次高于失败尝试，之后卸载并重启重装继续严格递增。
+#[test]
+fn crash_recovery_then_uninstall_reinstall_keeps_epoch_monotonic() {
+    let env = CrashEnv::new();
+    let manager = env.open(Arc::new(NoopLifecycle));
+    let v1 = env.write(&script_zip("com.example.epochcrash", "1.0.0"));
+    install(&manager, &v1);
+    let data = manager
+        .ensure_plugin_data_dir("com.example.epochcrash")
+        .expect("数据目录");
+    fs::write(data.join("state.txt"), b"v1").expect("写入数据");
+    let v2 = env.write(&script_zip("com.example.epochcrash", "2.0.0"));
+    let (preflight_id, approval) = prepare_confirm(&manager, &v2);
+    manager.set_test_fault(Some(FaultPoint::RegistrySwitch));
+    assert!(confirm_expect_crash(&manager, &preflight_id, &approval));
+    drop(manager);
+
+    let root = env.paths.plugin_data_dir();
+    let attempted = load_registry(&root)
+        .expect("读取注册表")
+        .epoch_watermarks
+        .get("com.example.epochcrash")
+        .copied()
+        .expect("失败尝试已落盘水位");
+    let reopened = env.open(Arc::new(NoopLifecycle));
+    let report = reopened.recovery_report().expect("恢复报告");
+    assert!(matches!(report.outcome, RecoveryOutcome::RolledBack { .. }));
+    let rolled_back_epoch = reopened
+        .get_plugin("com.example.epochcrash")
+        .expect("读取恢复后旧版本")
+        .summary
+        .authorization
+        .epoch;
+    assert!(
+        rolled_back_epoch > attempted,
+        "恢复代次 {rolled_back_epoch} 必须大于失败尝试水位 {attempted}"
+    );
+    assert_eq!(fs::read(data.join("state.txt")).expect("数据恢复"), b"v1");
+    reopened
+        .uninstall_plugin("com.example.epochcrash")
+        .expect("卸载");
+    drop(reopened);
+
+    let reopened = env.open(Arc::new(NoopLifecycle));
+    let report = reopened
+        .preflight(PackageSource::local(&v1))
+        .expect("重装预检");
+    let receipt = reopened
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("重启后重装");
+    assert!(
+        receipt.authorization.epoch > rolled_back_epoch,
+        "重装代次 {} 必须大于回滚代次 {rolled_back_epoch}",
+        receipt.authorization.epoch
+    );
+}

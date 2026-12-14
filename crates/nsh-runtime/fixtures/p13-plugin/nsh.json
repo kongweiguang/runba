@@ -1,0 +1,9 @@
+{
+  "name": "Runba P13 Fixture",
+  "id": "dev.runba.p13.fixture",
+  "version": "1.0.0",
+  "build": 1,
+  "capabilities": {
+    "host": ["runba.host"]
+  }
+}

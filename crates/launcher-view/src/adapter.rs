@@ -83,6 +83,26 @@ impl LauncherUiBridge {
         self.shared.shared_notice_take()
     }
 
+    /// 只取走热键生效通知；冲突/托盘不可用等通知保留给宿主处理。
+    ///
+    /// 驱动 tick 只负责同步隐藏快捷键文案，若沿用 take_notice 会把宿主尚未读取的
+    /// 冲突提示吞掉，因此单独按类型读取，不影响其他通知队列语义。
+    pub fn take_hotkey_active_notice(&self) -> Option<String> {
+        let mut guard = self
+            .shared
+            .latest_notice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(guard.as_ref(), Some(SessionNotice::HotkeyActive { .. })) {
+            match guard.take() {
+                Some(SessionNotice::HotkeyActive { shortcut }) => Some(shortcut),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
     /// 驱动层窗口创建失败时回退逻辑可见性，避免会话状态停留在“已显示但无窗口”。
     pub fn report_open_failure(&self) {
         self.shared.visible.store(false, Ordering::SeqCst);
@@ -316,9 +336,9 @@ impl GpuiLauncherDriver {
                 }
             }
         }
-        // 冲突/不可用/托盘不可用通知由宿主通过桥读取并引导改键；视图只在快捷键生效时
-        // 同步品牌菜单文案，不阻塞平台泵。
-        if let Some(SessionNotice::HotkeyActive { shortcut }) = self.bridge.take_notice() {
+        // 冲突/不可用/托盘不可用通知保留给宿主通过桥读取并引导改键；视图只在快捷键
+        // 生效时同步品牌菜单文案，不阻塞平台泵，也不吞掉宿主待处理通知。
+        if let Some(shortcut) = self.bridge.take_hotkey_active_notice() {
             cx.update(|app| {
                 self.view.update(app, |view, cx| {
                     view.set_hide_shortcut(shortcut, cx);
@@ -328,11 +348,19 @@ impl GpuiLauncherDriver {
         self.sync_visible_rect(cx);
     }
 
-    /// 退出清理：关闭真实窗口并把桥标记为关闭；重复调用无副作用。
-    pub async fn shutdown(&mut self, cx: &mut AsyncApp) {
+    /// 关闭真实窗口并把桥标记为关闭，但不触发 `App::quit`。
+    ///
+    /// 桌面会话需要先等 `DesktopHost` 完成异步清理并把退出结果写回调用方，再由
+    /// 会话外层统一调用 `app.quit()`；否则 GPUI 提前停止前台任务会丢失退出摘要。
+    pub async fn shutdown_window(&mut self, cx: &mut AsyncApp) {
         self.close_window(cx);
         self.bridge.close();
         let _ = self.bridge.take_commands();
+    }
+
+    /// 退出清理：关闭真实窗口、把桥标记为关闭并请求 GPUI 退出；重复调用无副作用。
+    pub async fn shutdown(&mut self, cx: &mut AsyncApp) {
+        self.shutdown_window(cx).await;
         cx.update(|app| app.quit());
     }
 

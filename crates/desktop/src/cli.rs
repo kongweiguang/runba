@@ -1,6 +1,8 @@
 // @author kongweiguang
 
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use runba_application::{HostError, HostPhase};
 use runba_platform::{DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH};
@@ -9,11 +11,13 @@ use runba_platform::{DEFAULT_PROFILE, DEFAULT_SHORTCUT, SessionConfig};
 use runba_platform::{RequestError, SessionRequest};
 use runba_ui::present_error;
 
-use crate::{BootOptions, DesktopHost, run_smoke};
+use crate::run_smoke;
 
 const USAGE: &str = "用法：
   runba [start] [--profile <名称>] [--shortcut <快捷键>] [--hidden]
-                      启动平台会话（单实例、托盘、全局热键与 IPC）
+        [--isolated-root <绝对路径>]
+                      启动平台会话（单实例、托盘、全局热键与 IPC；
+                      隔离根仅用于测试/验收，使用临时目录与自定义应用来源）
   runba toggle [--profile <名称>]
                       切换已运行实例的显示/隐藏
   runba quit [--profile <名称>]
@@ -36,6 +40,7 @@ enum CliCommand {
         profile: String,
         shortcut: String,
         hidden: bool,
+        isolated_root: Option<String>,
     },
     Toggle {
         profile: String,
@@ -99,10 +104,12 @@ fn parse_options(
     start_index: usize,
     allow_shortcut: bool,
     allow_hidden: bool,
-) -> Result<(String, Option<String>, bool), String> {
+    allow_isolated: bool,
+) -> Result<(String, Option<String>, bool, Option<String>), String> {
     let mut profile: Option<String> = None;
     let mut shortcut: Option<String> = None;
     let mut hidden = false;
+    let mut isolated_root: Option<String> = None;
     let mut index = start_index;
     while index < args.len() {
         let arg = &args[index];
@@ -129,6 +136,16 @@ fn parse_options(
                 }
                 hidden = true;
             }
+            "--isolated-root" if allow_isolated => {
+                if isolated_root.is_some() {
+                    return Err("参数 --isolated-root 重复指定".to_owned());
+                }
+                let value = take_option_value(args, &mut index, "--isolated-root", inline)?;
+                if !PathBuf::from(&value).is_absolute() {
+                    return Err("参数 --isolated-root 必须是绝对路径".to_owned());
+                }
+                isolated_root = Some(value);
+            }
             _ => return Err(format!("未知参数：{arg}")),
         }
         index += 1;
@@ -137,6 +154,7 @@ fn parse_options(
         profile.unwrap_or_else(|| DEFAULT_PROFILE.to_owned()),
         shortcut,
         hidden,
+        isolated_root,
     ))
 }
 
@@ -147,6 +165,7 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             profile: DEFAULT_PROFILE.to_owned(),
             shortcut: DEFAULT_SHORTCUT.to_owned(),
             hidden: false,
+            isolated_root: None,
         });
     }
     if args.len() == 1 {
@@ -159,23 +178,25 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     }
     match args[0].as_str() {
         "start" => {
-            let (profile, shortcut, hidden) = parse_options(args, 1, true, true)?;
+            let (profile, shortcut, hidden, isolated_root) =
+                parse_options(args, 1, true, true, true)?;
             Ok(CliCommand::Start {
                 profile,
                 shortcut: shortcut.unwrap_or_else(|| DEFAULT_SHORTCUT.to_owned()),
                 hidden,
+                isolated_root,
             })
         }
         "toggle" => {
-            let (profile, _, _) = parse_options(args, 1, false, false)?;
+            let (profile, _, _, _) = parse_options(args, 1, false, false, false)?;
             Ok(CliCommand::Toggle { profile })
         }
         "quit" => {
-            let (profile, _, _) = parse_options(args, 1, false, false)?;
+            let (profile, _, _, _) = parse_options(args, 1, false, false, false)?;
             Ok(CliCommand::Quit { profile })
         }
         "status" => {
-            let (profile, _, _) = parse_options(args, 1, false, false)?;
+            let (profile, _, _, _) = parse_options(args, 1, false, false, false)?;
             Ok(CliCommand::Status { profile })
         }
         "rebind" => {
@@ -183,16 +204,18 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                 return Err("rebind 需要提供快捷键，例如 `runba rebind Ctrl+Alt+Space`".to_owned());
             }
             let shortcut = args[1].clone();
-            let (profile, _, _) = parse_options(args, 2, false, false)?;
+            let (profile, _, _, _) = parse_options(args, 2, false, false, false)?;
             Ok(CliCommand::Rebind { profile, shortcut })
         }
         first if first.starts_with("--") => {
             // 省略 start 直接跟选项时按启动处理，保持 `runba --profile dev` 可用。
-            let (profile, shortcut, hidden) = parse_options(args, 0, true, true)?;
+            let (profile, shortcut, hidden, isolated_root) =
+                parse_options(args, 0, true, true, true)?;
             Ok(CliCommand::Start {
                 profile,
                 shortcut: shortcut.unwrap_or_else(|| DEFAULT_SHORTCUT.to_owned()),
                 hidden,
+                isolated_root,
             })
         }
         _ => Err("参数无法识别或过多".to_owned()),
@@ -211,99 +234,221 @@ fn build_session_config(profile: String, shortcut: String, hidden: bool) -> Sess
     }
 }
 
-/// 启动会话并绑定核心宿主生命周期：平台会话运行期间核心宿主保持启动，退出后有序回收。
+/// 启动真实桌面会话：Windows 与 Unix 都在 GPUI 主线程接入真实索引/搜索/存储
+/// 与 P05 平台会话；Unix 通过 P05 `SessionUi` 逐步驱动同一会话状态机。
 ///
-/// Windows 使用显式平台配置区分隐藏启动与转发已有实例；Unix 接入其隐藏启动选项并
-/// 不伪造状态/清理摘要，只报告会话结束，真实桌面能力由 Unix 平台模块负责。
-fn run_start(profile: String, shortcut: String, hidden: bool) -> ExitCode {
+/// 先校验 profile/快捷键再检查已有实例，避免第二个进程重复初始化数据库与
+/// GUI；同一 profile 已运行时只转发显示请求并成功退出。隔离根只在显式参数下
+/// 使用 Test 存储与自定义应用目录，生产默认绝不读取或写入测试数据。
+fn run_start(
+    profile: String,
+    shortcut: String,
+    hidden: bool,
+    isolated_root: Option<String>,
+) -> ExitCode {
     let config = build_session_config(profile, shortcut, hidden);
     if let Err(error) = config.validate() {
         report_message_error("cli", error);
         return ExitCode::FAILURE;
     }
-    let mut host = match DesktopHost::boot(BootOptions::default()) {
-        Ok(host) => host,
-        Err(error) => {
-            report_error(&error, HostPhase::Stopped);
-            return ExitCode::FAILURE;
-        }
-    };
 
     #[cfg(windows)]
     {
-        let platform_result = runba_platform::windows::start_with_config(config);
-        let shutdown_result = host.shutdown();
-        let exit = match platform_result {
-            Ok(runba_platform::StartOutcome::Ran { status, cleanup }) => {
-                println!(
-                    "Runba {} 会话已有序退出（profile={}，pid={}，热键={}，托盘={}，清理={}）。",
-                    status.version,
-                    status.profile,
-                    status.pid,
-                    cleanup.hotkey_unregistered,
-                    cleanup.tray_removed,
-                    cleanup.ui_closed
-                        && cleanup.host_window_destroyed
-                        && cleanup.ipc_stopped
-                        && cleanup.mutex_released
-                );
-                ExitCode::SUCCESS
+        run_start_windows(config, hidden, isolated_root)
+    }
+
+    #[cfg(unix)]
+    {
+        run_start_unix(config, hidden, isolated_root)
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (config, hidden, isolated_root);
+        report_message_error("platform", "当前目标平台尚未实现桌面启动器");
+        ExitCode::FAILURE
+    }
+}
+
+/// 解析生产/隔离存储与索引配置，生成跨平台一致的 GPUI 启动选项。
+///
+/// 隔离根只接受绝对路径并创建 `<root>/apps`，使用 Test 存储与 500ms 刷新周期；
+/// 生产使用正式平台目录与默认索引来源，不读写任何测试数据。
+fn build_launcher_options(
+    config: SessionConfig,
+    hidden: bool,
+    isolated_root: Option<String>,
+) -> Result<crate::launcher::LauncherStartOptions, String> {
+    use std::sync::Arc;
+
+    use runba_app_index::IndexConfig;
+    use runba_infrastructure::{StorageEnvironment, StoragePaths};
+    use runba_launcher_view::ThemeKind;
+
+    use crate::launcher::{LauncherStartOptions, NoPlugins};
+
+    let (storage_paths, index_config, refresh_interval) = match isolated_root.as_deref() {
+        Some(root) => {
+            let root_path = PathBuf::from(root);
+            if !root_path.is_absolute() {
+                return Err("隔离根目录必须是绝对路径".to_owned());
             }
-            Ok(runba_platform::StartOutcome::Forwarded { status }) => {
+            let paths = StoragePaths::under_root(StorageEnvironment::Test, &root_path).map_err(
+                |error| {
+                    format!(
+                        "无法解析隔离存储目录：{}；{}",
+                        error.message(),
+                        error.recovery().instruction()
+                    )
+                },
+            )?;
+            let apps = root_path.join("apps");
+            std::fs::create_dir_all(&apps)
+                .map_err(|error| format!("无法创建隔离应用目录：{error}"))?;
+            (
+                paths,
+                IndexConfig::only_directories([apps]),
+                Duration::from_millis(500),
+            )
+        }
+        None => {
+            let paths =
+                StoragePaths::for_environment(StorageEnvironment::Production).map_err(|error| {
+                    format!(
+                        "无法解析正式存储目录：{}；{}",
+                        error.message(),
+                        error.recovery().instruction()
+                    )
+                })?;
+            (paths, IndexConfig::default(), Duration::from_secs(15))
+        }
+    };
+    Ok(LauncherStartOptions {
+        session: config,
+        show_when_ready: !hidden,
+        storage_paths,
+        index_config,
+        refresh_interval,
+        theme: ThemeKind::Dark,
+        integration: Arc::new(NoPlugins),
+    })
+}
+
+/// Windows 真实启动路径：转发已有实例、解析隔离/正式路径并驱动 GPUI 会话。
+#[cfg(windows)]
+fn run_start_windows(
+    config: SessionConfig,
+    hidden: bool,
+    isolated_root: Option<String>,
+) -> ExitCode {
+    use crate::launcher::run_gui_session;
+
+    match runba_platform::windows::request(&config.profile, SessionRequest::Show) {
+        Ok(status) => {
+            println!(
+                "Runba 已在运行（profile={}，pid={}），已转发显示请求。",
+                status.profile, status.pid
+            );
+            return ExitCode::SUCCESS;
+        }
+        Err(RequestError::NotRunning) => {}
+        Err(error) => {
+            report_message_error("platform", format!("检查已有 Runba 实例失败：{error}"));
+            return ExitCode::FAILURE;
+        }
+    }
+    let options = match build_launcher_options(config.clone(), hidden, isolated_root) {
+        Ok(options) => options,
+        Err(error) => {
+            report_message_error("storage", error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let profile = config.profile.clone();
+    match run_gui_session(options) {
+        Ok(outcome) => {
+            println!(
+                "Runba {} 会话已有序退出（profile={}，pid={}，热键={}，托盘={}，清理={}）。",
+                outcome.status.version,
+                outcome.status.profile,
+                outcome.status.pid,
+                outcome.cleanup.hotkey_unregistered,
+                outcome.cleanup.tray_removed,
+                outcome.cleanup.ui_closed
+                    && outcome.cleanup.host_window_destroyed
+                    && outcome.cleanup.ipc_stopped
+                    && outcome.cleanup.mutex_released
+            );
+            if let Some(error) = outcome.host_error {
+                report_message_error("desktop", format!("核心宿主退出清理失败：{error}"));
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            // 获取单实例锁时可能刚好与另一进程竞争；再尝试转发一次显示请求。
+            if error.contains("已有运行中的 Runba 实例")
+                && let Ok(status) = runba_platform::windows::request(&profile, SessionRequest::Show)
+            {
                 println!(
                     "Runba 已在运行（profile={}，pid={}），已转发显示请求。",
                     status.profile, status.pid
                 );
-                ExitCode::SUCCESS
+                return ExitCode::SUCCESS;
             }
-            Err(error) => {
-                report_message_error("platform", error);
-                ExitCode::FAILURE
-            }
-        };
-        if let Err(error) = shutdown_result {
-            report_error(&error, HostPhase::Stopping);
-            return ExitCode::FAILURE;
+            report_message_error("platform", error);
+            ExitCode::FAILURE
         }
-        exit
     }
+}
 
-    #[cfg(not(windows))]
-    {
-        #[cfg(unix)]
-        let platform_result = runba_platform::unix::run_session_with_options(
-            "start",
-            &config.profile,
-            &config.shortcut,
-            runba_platform::unix::SessionOptions {
-                show_on_start: !hidden,
-            },
-        );
-        #[cfg(not(unix))]
-        let platform_result = {
-            let _ = hidden;
-            runba_platform::run_session("start", &config.profile, &config.shortcut)
-        };
-        let shutdown_result = host.shutdown();
-        let exit = match platform_result {
-            Ok(()) => {
-                println!("Runba 会话已结束（profile={}）。", config.profile);
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                report_message_error("platform", error);
-                ExitCode::FAILURE
-            }
-        };
-        if let Err(error) = shutdown_result {
-            report_error(&error, HostPhase::Stopping);
+/// Unix 真实启动路径：在 GPUI 主线程创建并逐步驱动 P05 `SessionUi` 会话。
+///
+/// 第二个同 profile 实例由平台会话锁检测并转发 show，CLI 识别转发结果后正常退出；
+/// 不伪造 PID/清理字段，退出失败保留具体平台或宿主错误。
+#[cfg(unix)]
+fn run_start_unix(config: SessionConfig, hidden: bool, isolated_root: Option<String>) -> ExitCode {
+    use crate::launcher::run_gui_session;
+
+    let options = match build_launcher_options(config, hidden, isolated_root) {
+        Ok(options) => options,
+        Err(error) => {
+            report_message_error("storage", error);
             return ExitCode::FAILURE;
         }
-        exit
+    };
+    match run_gui_session(options) {
+        Ok(outcome) => {
+            println!(
+                "Runba {} 会话已有序退出（profile={}，pid={}，平台={}，清理={}）。",
+                outcome.status.version,
+                outcome.status.profile,
+                outcome.status.pid,
+                std::env::consts::OS,
+                outcome.cleanup.ui_closed
+                    && outcome.cleanup.ipc_stopped
+                    && outcome.cleanup.hotkey_unregistered
+                    && outcome.cleanup.tray_removed
+            );
+            if let Some(error) = outcome.host_error {
+                report_message_error("desktop", format!("会话退出清理失败：{error}"));
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            if error.contains("已转发显示请求") {
+                println!("Runba 已在运行，已转发显示请求。");
+                return ExitCode::SUCCESS;
+            }
+            report_message_error("platform", error);
+            ExitCode::FAILURE
+        }
     }
 }
 
 /// 输出成功获取的状态 JSON，便于脚本和验收直接解析同一结构。
+#[cfg(windows)]
 fn print_status(status: &runba_platform::SessionStatus) -> ExitCode {
     match serde_json::to_string_pretty(status) {
         Ok(json) => {
@@ -471,7 +616,8 @@ where
             profile,
             shortcut,
             hidden,
-        } => run_start(profile, shortcut, hidden),
+            isolated_root,
+        } => run_start(profile, shortcut, hidden, isolated_root),
         other => run_client_command(other),
     }
 }
@@ -506,22 +652,31 @@ mod tests {
             CliCommand::Start {
                 profile: DEFAULT_PROFILE.to_owned(),
                 shortcut: DEFAULT_SHORTCUT.to_owned(),
-                hidden: false
+                hidden: false,
+                isolated_root: None,
             }
         );
+        let absolute_root = if cfg!(windows) {
+            "C:\\runba-test-root"
+        } else {
+            "/tmp/runba-test-root"
+        };
         assert_eq!(
             parse_args(&args(&[
                 "start",
                 "--profile",
                 "dev",
                 "--shortcut=Ctrl+Alt+Space",
-                "--hidden"
+                "--hidden",
+                "--isolated-root",
+                absolute_root,
             ]))
             .unwrap(),
             CliCommand::Start {
                 profile: "dev".to_owned(),
                 shortcut: "Ctrl+Alt+Space".to_owned(),
-                hidden: true
+                hidden: true,
+                isolated_root: Some(absolute_root.to_owned()),
             }
         );
         assert_eq!(
@@ -529,9 +684,11 @@ mod tests {
             CliCommand::Start {
                 profile: "test".to_owned(),
                 shortcut: DEFAULT_SHORTCUT.to_owned(),
-                hidden: false
+                hidden: false,
+                isolated_root: None,
             }
         );
+        assert!(parse_args(&args(&["start", "--isolated-root", "relative/path"])).is_err());
     }
 
     /// 客户端命令只接受自身允许选项；重复、缺值和未知参数必须拒绝。
@@ -565,6 +722,7 @@ mod tests {
         for bad in [
             args(&["rebind"]),
             args(&["toggle", "--hidden"]),
+            args(&["toggle", "--isolated-root", "C:\\tmp"]),
             args(&["toggle", "--profile"]),
             args(&["toggle", "--profile", "a", "--profile", "b"]),
             args(&["status", "extra"]),

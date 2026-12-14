@@ -201,6 +201,16 @@ impl DesktopHost {
         self.host.phase()
     }
 
+    /// 复制共享运行时句柄供同一进程的 P06/P07/P08 后台任务与存储服务复用。
+    ///
+    /// 桌面不另建 Tokio 运行时：初始化、搜索、索引刷新、图标读取与持久化全部
+    /// 调度到该句柄，退出时由宿主统一关闭。
+    pub(crate) fn runtime_handle(&self) -> Option<Handle> {
+        self.runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone())
+    }
+
     /// 拆出共享运行时引用和可变应用宿主，供同一 crate 内的 smoke/测试在运行时上驱动任务。
     pub(crate) fn split_mut(&mut self) -> Option<(&Runtime, &mut AppHost)> {
         self.runtime

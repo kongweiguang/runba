@@ -508,6 +508,22 @@ impl LauncherController {
         self.text.marked()
     }
 
+    /// 当前输入光标的 UTF-8 字节位置；供鼠标点击定位和输入法锚点换算读取。
+    pub fn text_caret(&self) -> usize {
+        self.text.caret()
+    }
+
+    /// 按 UTF-8 字节位置放置输入光标（或按住 Shift 扩展选区）。
+    ///
+    /// 组合输入期间忽略点击，避免破坏输入法预编辑；不在字符边界的字节会被夹到
+    /// 前一个字符边界，保证后续切片与查询文本一致。返回是否实际改变了选区。
+    pub fn set_text_caret(&mut self, byte: usize, extend: bool) -> bool {
+        if self.text.is_composing() {
+            return false;
+        }
+        self.text.set_caret(byte, extend)
+    }
+
     /// 宿主数据更新：保留已有搜索回复（新数据未带搜索时），并按稳定 ID 保持选择。
     pub fn set_data(&mut self, mut data: LauncherData) {
         if data.search.is_none() {
@@ -870,7 +886,12 @@ impl LauncherController {
         let viewport_height = content_height.min(max_viewport);
         let max_scroll = (content_height - viewport_height).max(0.0);
         let scroll_top = self.scroll_top.clamp(0.0, max_scroll);
-        let height = (viewport_y + viewport_height).max(MIN_WINDOW_HEIGHT);
+        let mut height = (viewport_y + viewport_height).max(MIN_WINDOW_HEIGHT);
+        // 操作菜单是绝对定位浮层；打开时窗口需临时增高到菜单底边以内，否则
+        // 根视图的 overflow_hidden 会裁切菜单，或在矮窗口里被迫压到选中格上。
+        if let Some(menu) = &self.action_menu {
+            height = height.max(menu.placement.top + menu.placement.height + 12.0);
+        }
         LauncherLayout {
             width,
             height,
@@ -1379,9 +1400,19 @@ impl LauncherController {
                     .map(|item| item.title.clone())
             })
             .unwrap_or_else(|| item_id.clone());
+        self.show_launch_error_with_title(item_id, title, reason);
+    }
+
+    /// 宿主级错误（存储/索引/快捷键）直接提供主题标题，避免把内部错误 ID 显示给用户。
+    pub fn show_launch_error_with_title(
+        &mut self,
+        item_id: impl Into<String>,
+        title: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
         self.launch_error = Some(LaunchError {
-            item_id,
-            title,
+            item_id: item_id.into(),
+            title: title.into(),
             reason: reason.into(),
         });
         self.action_menu = None;
@@ -1590,7 +1621,12 @@ impl LauncherController {
         self.open_item_menu_at(&key)
     }
 
-    /// 为指定条目打开操作菜单（右键点击）；锚定该条目所在格并夹紧在窗口内。
+    /// 为指定条目打开操作菜单（右键点击或 Ctrl+K）；始终优先避开选中格并夹紧在窗口内。
+    ///
+    /// 早期实现只在上/下方之间二选一并直接夹紧到 12px，窗口较矮时会把菜单压到
+    /// 选中格上，既遮挡标题又让点击落回被操作项。这里改为按“下方 → 上方 → 右侧 →
+    /// 左侧”顺序评估候选位置，候选必须完整落在窗口边距内且与选中格矩形不相交；
+    /// 实在没有无重叠位置时选择重叠面积最小的候选，保证菜单仍完整可操作。
     pub fn open_item_menu_at(&mut self, key: &str) -> bool {
         let groups = self.build_groups();
         let Some(item) = groups
@@ -1608,16 +1644,56 @@ impl LauncherController {
         let height =
             ACTION_MENU_PAD * 2.0 + ACTION_MENU_LABEL_H + entries.len() as f32 * ACTION_MENU_ITEM_H;
         let width = ACTION_MENU_WIDTH;
-        let window_height = layout.height.max(height + 24.0);
-        let left =
-            (anchor.center_x() - width / 2.0).clamp(12.0, (self.width - width - 12.0).max(12.0));
-        let below = anchor.bottom() + 8.0;
-        let top = if below + height > window_height - 12.0 {
-            (anchor.y - height - 8.0).max(12.0)
-        } else {
-            below
+        // 预留菜单高度加边距的窗口空间，确保侧放候选可以完整落在窗口内且
+        // 不压住选中格；侧放菜单从内容区顶部起排，不覆盖顶部输入区。
+        let margin = 12.0;
+        let gap = 8.0;
+        let side_min_top = layout.viewport_y.max(margin);
+        let window_height = layout
+            .height
+            .max(MIN_WINDOW_HEIGHT)
+            .max(height + 24.0)
+            .max(side_min_top + height + margin);
+        let max_left = (self.width - width - margin).max(margin);
+        let max_top = (window_height - height - margin).max(side_min_top);
+        let centered_left = (anchor.center_x() - width / 2.0).clamp(margin, max_left);
+        let centered_top = (anchor.center_y() - height / 2.0).clamp(side_min_top, max_top);
+        let candidates = [
+            (centered_left, anchor.bottom() + gap),
+            (centered_left, anchor.y - gap - height),
+            (anchor.right() + gap, centered_top),
+            (anchor.x - gap - width, centered_top),
+        ];
+        let inside = |left: f32, top: f32| {
+            left >= margin - 0.01
+                && top >= margin - 0.01
+                && left + width <= self.width - margin + 0.01
+                && top + height <= window_height - margin + 0.01
         };
-        let top = top.min((window_height - height - 12.0).max(12.0));
+        let overlap_area = |left: f32, top: f32| {
+            let overlap_x = (left + width).min(anchor.right()) - left.max(anchor.x);
+            let overlap_y = (top + height).min(anchor.bottom()) - top.max(anchor.y);
+            overlap_x.max(0.0) * overlap_y.max(0.0)
+        };
+        let (left, top) = candidates
+            .iter()
+            .copied()
+            .find(|(left, top)| inside(*left, *top) && overlap_area(*left, *top) <= 0.01)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|(left, top)| inside(*left, *top))
+                    .min_by(|a, b| {
+                        overlap_area(a.0, a.1)
+                            .partial_cmp(&overlap_area(b.0, b.1))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            })
+            .unwrap_or((
+                centered_left,
+                (anchor.bottom() + gap).clamp(margin, max_top),
+            ));
         self.brand_menu = None;
         self.action_menu = Some(ActionMenuState {
             target_key: key.to_owned(),
@@ -2354,6 +2430,33 @@ impl TextField {
         }
         self.selection = 0..self.text.len();
         self.reversed = false;
+    }
+
+    /// 把插入点/选区活动端放到指定字节；`extend` 时保留原锚点扩展选区。
+    ///
+    /// 字节先夹到字符边界，避免把中文/表情切成半个字符导致切片 panic；
+    /// 返回选区或活动端是否真正变化，供视图决定是否重绘与刷新输入法锚点。
+    pub fn set_caret(&mut self, byte: usize, extend: bool) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        let mut caret = byte.min(self.text.len());
+        while caret > 0 && !self.text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        let before_selection = self.selection.clone();
+        let before_reversed = self.reversed;
+        if extend {
+            let anchor = self.anchor();
+            if anchor == caret {
+                self.collapse_to(caret);
+            } else {
+                self.set_extended(anchor, caret);
+            }
+        } else {
+            self.collapse_to(caret);
+        }
+        self.selection != before_selection || self.reversed != before_reversed
     }
 
     /// 文本 UTF-16 长度。
