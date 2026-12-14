@@ -1,0 +1,19 @@
+# @author kongweiguang
+
+[package]
+name = "runba-search"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+description = "Runba 本地内存搜索引擎：Unicode 标准化、拼音首字母、nucleo 模糊匹配、别名、命令、历史学习与可取消查询"
+
+[dependencies]
+nucleo-matcher = { version = "=0.3.1", default-features = false, features = ["unicode-normalization", "unicode-casefold"] }
+pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
+runba-app-index = { path = "../app-index" }
+runba-contracts = { path = "../contracts" }
+unicode-normalization = "=0.1.26"
+
+[dev-dependencies]
+runba-infrastructure = { path = "../infrastructure" }

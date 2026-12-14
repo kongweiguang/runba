@@ -1,0 +1,269 @@
+{
+  "items": [
+    {
+      "id": "app:kerminal",
+      "kind": "application",
+      "title": "Kerminal",
+      "subtitle": "终端工作台",
+      "icon": { "kind": "builtin", "name": "kerminal" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "kerminal" }
+    },
+    {
+      "id": "app:krita",
+      "kind": "application",
+      "title": "Krita",
+      "subtitle": "绘图",
+      "icon": { "kind": "builtin", "name": "krita" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "krita" }
+    },
+    {
+      "id": "app:kimi",
+      "kind": "application",
+      "title": "Kimi",
+      "subtitle": "智能助手",
+      "icon": { "kind": "builtin", "name": "kimi" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "kimi" }
+    },
+    {
+      "id": "app:keepass",
+      "kind": "application",
+      "title": "KeePass",
+      "subtitle": "密码库",
+      "icon": { "kind": "builtin", "name": "keepass" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "keepass" }
+    },
+    {
+      "id": "app:kotlin-notes",
+      "kind": "application",
+      "title": "Kotlin 学习笔记",
+      "subtitle": "Markdown",
+      "icon": { "kind": "builtin", "name": "notes" },
+      "source": "app-index",
+      "applicationSource": "desktop",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "kotlin-notes" }
+    },
+    {
+      "id": "app:kubernetes-dashboard",
+      "kind": "application",
+      "title": "Kubernetes Dashboard",
+      "subtitle": "网页",
+      "icon": { "kind": "builtin", "name": "k8s" },
+      "source": "app-index",
+      "applicationSource": "desktop",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "kubernetes-dashboard" }
+    },
+    {
+      "id": "app:control",
+      "kind": "application",
+      "title": "控制面板",
+      "subtitle": "系统设置",
+      "icon": { "kind": "builtin", "name": "control" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "control" }
+    },
+    {
+      "id": "app:startup",
+      "kind": "application",
+      "title": "开机启动",
+      "subtitle": "系统设置",
+      "icon": { "kind": "builtin", "name": "startup" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "startup" }
+    },
+    {
+      "id": "app:features",
+      "kind": "application",
+      "title": "可选功能",
+      "subtitle": "系统设置",
+      "icon": { "kind": "builtin", "name": "features" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "features" }
+    },
+    {
+      "id": "app:dev-settings",
+      "kind": "application",
+      "title": "开发者设置",
+      "subtitle": "系统设置",
+      "icon": { "kind": "builtin", "name": "settings" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "dev-settings" }
+    },
+    {
+      "id": "app:assistant",
+      "kind": "application",
+      "title": "快捷助手",
+      "subtitle": "系统设置",
+      "icon": { "kind": "builtin", "name": "assistant" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "assistant" }
+    },
+    {
+      "id": "app:quark",
+      "kind": "application",
+      "title": "夸克浏览器",
+      "subtitle": "浏览器",
+      "icon": { "kind": "builtin", "name": "quark" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "quark" }
+    },
+    {
+      "id": "app:photos",
+      "kind": "application",
+      "title": "看图工具",
+      "subtitle": "图片",
+      "icon": { "kind": "builtin", "name": "photos" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "photos" }
+    },
+    {
+      "id": "app:quick-notes",
+      "kind": "application",
+      "title": "快速笔记",
+      "subtitle": "笔记",
+      "icon": { "kind": "builtin", "name": "notes" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "quick-notes" }
+    },
+    {
+      "id": "app:reliability-monitor",
+      "kind": "application",
+      "title": "可靠性监视器",
+      "subtitle": "系统工具",
+      "icon": { "kind": "builtin", "name": "monitor" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "reliability-monitor" }
+    },
+    {
+      "id": "app:shortcut-settings",
+      "kind": "application",
+      "title": "快捷键设置",
+      "subtitle": "系统设置",
+      "icon": { "kind": "builtin", "name": "keyboard" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "shortcut-settings" }
+    },
+    {
+      "id": "app:cockpit",
+      "kind": "application",
+      "title": "Cockpit Tools",
+      "subtitle": "系统工具",
+      "icon": { "kind": "builtin", "name": "cockpit" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 3, "end": 4 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "cockpit" }
+    },
+    {
+      "id": "app:nndesk",
+      "kind": "application",
+      "title": "nnDesk",
+      "subtitle": "远程桌面",
+      "icon": { "kind": "builtin", "name": "nndesk" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 5, "end": 6 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "nndesk" }
+    },
+    {
+      "id": "app:console",
+      "kind": "application",
+      "title": "控制台",
+      "subtitle": "终端",
+      "icon": { "kind": "builtin", "name": "console" },
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "match": { "field": "title", "ranges": [{ "start": 0, "end": 1 }] },
+      "primaryAction": { "kind": "launch-app", "appId": "console" }
+    },
+    {
+      "id": "plugin:runba.calculator:calc",
+      "kind": "command",
+      "title": "计算稿纸",
+      "subtitle": "随手计算并保留上下文",
+      "source": "plugin",
+      "icon": { "kind": "builtin", "name": "calculator" },
+      "plugin": { "pluginId": "runba.calculator", "commandId": "calc" },
+      "primaryAction": {
+        "kind": "invoke-command",
+        "pluginId": "runba.calculator",
+        "commandId": "calc"
+      }
+    },
+    {
+      "id": "plugin:runba.code-helper:convert",
+      "kind": "command",
+      "title": "编码小助手",
+      "subtitle": "时间戳、Base64、URL 与进制转换",
+      "source": "plugin",
+      "icon": { "kind": "builtin", "name": "codehelper" },
+      "plugin": { "pluginId": "runba.code-helper", "commandId": "convert" },
+      "primaryAction": {
+        "kind": "invoke-command",
+        "pluginId": "runba.code-helper",
+        "commandId": "convert"
+      }
+    },
+    {
+      "id": "plugin:runba.json-editor:format",
+      "kind": "command",
+      "title": "JSON 编辑器",
+      "subtitle": "格式化、压缩与校验",
+      "source": "plugin",
+      "icon": { "kind": "builtin", "name": "json" },
+      "plugin": { "pluginId": "runba.json-editor", "commandId": "format" },
+      "primaryAction": {
+        "kind": "invoke-command",
+        "pluginId": "runba.json-editor",
+        "commandId": "format"
+      }
+    },
+    {
+      "id": "plugin:runba.market:search",
+      "kind": "command",
+      "title": "插件应用市场 搜一搜",
+      "subtitle": "在插件中心搜索",
+      "source": "plugin",
+      "icon": { "kind": "builtin", "name": "market" },
+      "plugin": { "pluginId": "runba.market", "commandId": "search" },
+      "primaryAction": {
+        "kind": "invoke-command",
+        "pluginId": "runba.market",
+        "commandId": "search"
+      }
+    }
+  ]
+}

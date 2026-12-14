@@ -13,6 +13,10 @@ members = [
     "crates/ui",
     "crates/desktop",
     "crates/xtask",
+    "crates/app-index",
+    "crates/launcher-view",
+    "crates/plugin-manager",
+    "crates/search",
 ]
 resolver = "3"
 

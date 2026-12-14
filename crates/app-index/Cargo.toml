@@ -1,0 +1,27 @@
+# @author kongweiguang
+
+[package]
+name = "runba-app-index"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+description = "Runba 应用索引适配器：三端来源发现、稳定 ID、去重、图标缓存、增量刷新与快照恢复"
+
+[dependencies]
+runba-application = { path = "../application" }
+runba-contracts = { path = "../contracts" }
+runba-infrastructure = { path = "../infrastructure" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.11.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

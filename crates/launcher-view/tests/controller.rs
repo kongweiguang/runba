@@ -1,0 +1,1020 @@
+// @author kongweiguang
+
+//! 启动器纯状态机测试：不创建窗口、不启动 GPUI，覆盖真实窗口验收不易穷举的边界。
+//!
+//! 这里直接驱动公开的 `LauncherController`、`KeyChord` 与样例数据，验证列数断点、
+//! 跨组与末行导航、迟到结果、IME/文本编辑、菜单禁用项与定位、固定上限和滚动几何。
+
+use runba_launcher_view::controller::{
+    EmptyKind, GroupKind, KeyChord, LauncherController, LauncherOptions, MoveDirection,
+};
+use runba_launcher_view::model::{
+    ContextKind, LauncherContext, LauncherEvent, LauncherItem, SearchHit, SearchOutcome,
+    TextHighlight,
+};
+use runba_launcher_view::sample::{
+    BROKEN_ITEM_ID, BROKEN_REASON, sample_context_matches, sample_data, sample_first_run_data,
+    sample_item, sample_search,
+};
+use runba_launcher_view::theme::ThemeKind;
+
+/// 800 宽暗色日常首页控制器。
+fn home(width: f32) -> LauncherController {
+    LauncherController::new(
+        sample_data(),
+        LauncherOptions {
+            theme: ThemeKind::Dark,
+            width,
+            ..Default::default()
+        },
+    )
+}
+
+/// 输入一段查询并模拟宿主按样例回填结果，返回产生的事件。
+fn search(controller: &mut LauncherController, query: &str) -> Vec<LauncherEvent> {
+    controller.set_query_text(query);
+    if !query.trim().is_empty() {
+        assert!(controller.set_search_outcome(sample_search(query)));
+    }
+    controller.take_events()
+}
+
+/// 群组键列表；方便断言可见条目与总数。
+fn keys(controller: &LauncherController, index: usize) -> Vec<String> {
+    controller
+        .build_groups()
+        .get(index)
+        .map(|group| group.items.iter().map(|item| item.key.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// 方向键实体。
+fn key(key: &str) -> KeyChord {
+    KeyChord::plain(key)
+}
+
+/// ctrl+键实体。
+fn ctrl(key: &str) -> KeyChord {
+    KeyChord::plain(key).ctrl()
+}
+
+/// 800 宽八列首页与 680 宽六列的截断、分组动作与列数变化回落规则。
+#[test]
+fn width_change_reflows_groups_and_reconciles_selection() {
+    let mut controller = home(800.0);
+    let groups = controller.build_groups();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].kind, GroupKind::Recent);
+    assert_eq!(groups[0].items.len(), 16);
+    assert_eq!(groups[0].total, 26);
+    assert_eq!(
+        groups[0].action.as_ref().map(|a| a.label.as_str()),
+        Some("展开（26）")
+    );
+    assert_eq!(groups[1].items.len(), 8);
+    assert_eq!(
+        groups[1].action.as_ref().map(|a| a.label.as_str()),
+        Some("全部")
+    );
+    assert_eq!(controller.selected_key(), Some("recent:app:zed"));
+
+    // 选中 8 列收起时可见的最后一项（第 16 项开发者设置），缩到 6 列后该格不可见，应回落到
+    // 同组最后仍可见的格子（第 12 项 v2rayN）而不是首项或悬空。
+    for _ in 0..7 {
+        assert!(controller.move_selection(MoveDirection::Right));
+    }
+    assert!(controller.move_selection(MoveDirection::Down));
+    assert_eq!(controller.selected_key(), Some("recent:app:dev-settings"));
+    assert!(controller.set_width(680.0));
+    assert_eq!(controller.columns(), 6);
+    let groups = controller.build_groups();
+    assert_eq!(groups[0].items.len(), 12);
+    assert_eq!(
+        groups[0].action.as_ref().map(|a| a.label.as_str()),
+        Some("展开（26）")
+    );
+    assert_eq!(groups[1].items.len(), 6);
+    assert_eq!(controller.selected_key(), Some("recent:app:v2rayn"));
+
+    // 展开后 26 项在 6 列下 5 行，全部可见；收起时选中项仍在可见区。
+    controller.toggle_group(GroupKind::Recent);
+    assert_eq!(keys(&controller, 0).len(), 26);
+    let layout = controller.layout();
+    assert_eq!(layout.columns, 6);
+    assert_eq!(layout.content_height, 650.0);
+    assert_eq!(layout.viewport_height, 574.0);
+    assert_eq!(layout.height, 640.0);
+    assert!(layout.scroll_top <= 76.0 + 0.01);
+
+    // 宽度回到 800：8 列、最近两行 16 项容量恢复。
+    assert!(controller.set_width(800.0));
+    assert_eq!(controller.columns(), 8);
+    let groups = controller.build_groups();
+    assert_eq!(groups[0].items.len(), 26, "展开状态跨宽度变化保持");
+}
+
+/// 首次启动无历史时显示“开始使用/系统工具”，空数据时显示首页空态，不冒充结果。
+#[test]
+fn first_run_and_home_empty_groups() {
+    let controller = LauncherController::new(sample_first_run_data(), LauncherOptions::default());
+    let groups = controller.build_groups();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].kind, GroupKind::First);
+    assert_eq!(groups[0].title, "开始使用");
+    assert_eq!(groups[0].subtitle, Some("推荐入口"));
+    assert_eq!(groups[0].items.len(), 8);
+    assert_eq!(groups[1].kind, GroupKind::Tools);
+    assert_eq!(groups[1].items.len(), 6);
+    assert_eq!(controller.selected_key(), Some("first:builtin:market"));
+    let layout = controller.layout();
+    assert!(layout.first_note);
+    assert_eq!(layout.empty_kind, None);
+
+    let mut compact = LauncherController::new(
+        sample_first_run_data(),
+        LauncherOptions {
+            width: 680.0,
+            ..Default::default()
+        },
+    );
+    let groups = compact.build_groups();
+    assert_eq!(groups[0].items.len(), 6);
+    assert_eq!(
+        groups[0].action.as_ref().map(|a| a.label.as_str()),
+        Some("展开（8）")
+    );
+    assert!(compact.toggle_group(GroupKind::First));
+    assert_eq!(keys(&compact, 0).len(), 8);
+
+    let empty = LauncherController::new(
+        runba_launcher_view::LauncherData::default(),
+        LauncherOptions::default(),
+    );
+    assert!(empty.build_groups().is_empty());
+    assert_eq!(empty.layout().empty_kind, Some(EmptyKind::HomeEmpty));
+    assert_eq!(empty.selected_key(), None);
+}
+
+/// 方向键按几何矩形移动：跨行、跨组保持列，末行不足落最近格；鼠标点击会标记已导航。
+#[test]
+fn keyboard_navigation_across_groups_and_partial_last_row() {
+    let mut controller = home(800.0);
+    assert_eq!(controller.selected_key(), Some("recent:app:zed"));
+    // 右 1 → kerminal，下 1 → row1 col1 = cockpit，再下 → 固定组 col1 = screenshot。
+    assert!(controller.move_selection(MoveDirection::Right));
+    assert_eq!(controller.selected_key(), Some("recent:app:kerminal"));
+    assert!(controller.move_selection(MoveDirection::Down));
+    assert_eq!(controller.selected_key(), Some("recent:app:cockpit"));
+    assert!(controller.move_selection(MoveDirection::Down));
+    assert_eq!(controller.selected_key(), Some("pinned:app:screenshot"));
+    assert!(controller.move_selection(MoveDirection::Up));
+    assert_eq!(controller.selected_key(), Some("recent:app:cockpit"));
+    // 左移一列到首格 zed；首列左移没有同排目标，保持不动；首行上移保持不动。
+    assert!(controller.move_selection(MoveDirection::Up));
+    assert_eq!(controller.selected_key(), Some("recent:app:kerminal"));
+    assert!(controller.move_selection(MoveDirection::Left));
+    assert_eq!(controller.selected_key(), Some("recent:app:zed"));
+    assert!(!controller.move_selection(MoveDirection::Left));
+    assert_eq!(controller.selected_key(), Some("recent:app:zed"));
+    assert!(!controller.move_selection(MoveDirection::Up));
+
+    // 6 列展开最近使用：末行只有 2 项，从固定组 col0 上移到末行 col0，再右移到末行第 2 项，
+    // 再下移跨组到固定组 col1。
+    let mut compact = home(680.0);
+    compact.toggle_group(GroupKind::Recent);
+    compact.select_key("pinned:builtin:market");
+    assert!(compact.move_selection(MoveDirection::Up));
+    assert_eq!(compact.selected_key(), Some("recent:builtin:docs"));
+    assert!(compact.move_selection(MoveDirection::Right));
+    assert_eq!(compact.selected_key(), Some("recent:builtin:projects"));
+    assert!(compact.move_selection(MoveDirection::Down));
+    assert_eq!(compact.selected_key(), Some("pinned:app:screenshot"));
+    // 末行只有 2 项时，从固定组 col3 向上应落到末行最接近的有效格（col1 projects）。
+    compact.select_key("pinned:plugin:runba.calculator:calc");
+    assert!(compact.move_selection(MoveDirection::Up));
+    assert_eq!(compact.selected_key(), Some("recent:builtin:projects"));
+}
+
+/// 搜索未回填时为等待态；同一查询迟到结果按稳定 ID 保持，主动导航后目标消失清空选择不误启动。
+#[test]
+fn search_pending_late_results_and_stale_query() {
+    let mut controller = home(800.0);
+    controller.set_query_text("k");
+    let _ = controller.take_events();
+    assert!(controller.awaiting_search());
+    assert!(controller.build_groups().is_empty());
+    assert_eq!(
+        controller.layout().empty_kind,
+        Some(EmptyKind::SearchPending)
+    );
+    assert_eq!(controller.selected_key(), None);
+    // 旧查询回复被拒绝且不污染当前状态。
+    assert!(!controller.set_search_outcome(SearchOutcome::empty("old")));
+    assert!(controller.awaiting_search());
+
+    assert!(controller.set_search_outcome(sample_search("k")));
+    assert!(!controller.awaiting_search());
+    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    let groups = controller.build_groups();
+    assert_eq!(groups[0].total, 19);
+    assert_eq!(groups[0].items.len(), 16);
+    assert_eq!(groups[1].items.len(), 4);
+    let control = groups[0]
+        .items
+        .iter()
+        .find(|item| item.item.title == "控制面板")
+        .expect("控制面板应在 k 结果中");
+    assert_eq!(control.highlights, vec![TextHighlight::new(0, 1)]);
+
+    // 未主动导航时迟到重排：原键仍在可见范围内则按 ID 保持；选中项消失则自动落到新首项。
+    let mut reordered = sample_search("k");
+    if let Some(position) = reordered
+        .results
+        .iter()
+        .position(|hit| hit.item.id == "app:kerminal")
+    {
+        let hit = reordered.results.remove(position);
+        reordered.results.insert(2, hit);
+    }
+    assert_eq!(reordered.results[2].item.id, "app:kerminal");
+    assert!(controller.set_search_outcome(reordered.clone()));
+    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    reordered
+        .results
+        .retain(|hit| hit.item.id != "app:kerminal");
+    assert!(controller.set_search_outcome(reordered.clone()));
+    assert_eq!(controller.selected_key(), Some("results:app:krita"));
+
+    // 主动导航到 kimi 后，迟到结果移除 kimi：选择清空，回车不执行；下一次方向键重新选中首项。
+    controller.select_key("results:app:kimi");
+    controller.click_select("results:app:kimi");
+    assert!(controller.has_user_navigated());
+    let mut removed = sample_search("k");
+    removed.results.retain(|hit| hit.item.id != "app:kimi");
+    assert!(controller.set_search_outcome(removed));
+    assert_eq!(controller.selected_key(), None);
+    let _ = controller.take_events();
+    assert!(!controller.execute_selected());
+    assert!(
+        controller.take_events().is_empty(),
+        "无选择时回车不得产生执行事件"
+    );
+    assert!(controller.move_selection(MoveDirection::Right));
+    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+
+    // 新查询到来时旧搜索与选中清空，等待新结果。
+    controller.set_query_text("k2");
+    let _ = controller.take_events();
+    assert!(controller.selected_key().is_none());
+    assert!(controller.awaiting_search());
+}
+
+/// 空搜索结果给出明确空态；清空查询恢复离开首页前的选中项与展开重置。
+#[test]
+fn no_result_and_home_selection_restore() {
+    let mut controller = home(800.0);
+    // 在首页移动到 vscode 并展开最近使用，确认首页选择被记住。
+    controller.move_selection(MoveDirection::Right);
+    controller.move_selection(MoveDirection::Right);
+    assert_eq!(controller.selected_key(), Some("recent:app:vscode"));
+    controller.toggle_group(GroupKind::Recent);
+    assert!(controller.expanded_recent());
+    let events = search(&mut controller, "zzzz");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::QueryChanged { query } if query == "zzzz"))
+    );
+    assert!(controller.build_groups().is_empty());
+    assert_eq!(controller.layout().empty_kind, Some(EmptyKind::NoResults));
+    assert_eq!(controller.selected_key(), None);
+    assert_eq!(controller.layout().height, 370.0);
+
+    // Esc 清空查询：回到首页、恢复 vscode、搜索展开重置，但首页的最近展开状态保留。
+    assert!(controller.handle_key(&key("escape")));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "");
+    assert!(controller.is_home_mode());
+    assert_eq!(controller.selected_key(), Some("recent:app:vscode"));
+    assert!(controller.expanded_recent());
+    assert!(!controller.expanded_search());
+    assert_eq!(controller.layout().scroll_top, 0.0);
+    // 空首页 Esc 发 HideRequested。
+    assert!(controller.handle_key(&key("escape")));
+    assert!(
+        controller
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::HideRequested))
+    );
+}
+
+/// 即时结果作为首项整行呈现，回车发出 ExecuteInstant；结果超出两行可展开/收起。
+#[test]
+fn instant_result_and_search_expansion() {
+    let mut controller = home(800.0);
+    let events = search(&mut controller, "123*456");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::QueryChanged { .. }))
+    );
+    let groups = controller.build_groups();
+    assert_eq!(groups[0].kind, GroupKind::Instant);
+    assert_eq!(groups[0].items[0].key, "instant:instant");
+    assert_eq!(groups[1].kind, GroupKind::Matches);
+    assert!(groups[1].items.len() >= 4);
+    assert!(
+        groups[1]
+            .items
+            .iter()
+            .any(|item| item.item.id == "plugin:runba.calculator:calc")
+    );
+    assert!(
+        groups[1]
+            .items
+            .iter()
+            .any(|item| item.item.id == "plugin:runba.market:search")
+    );
+    assert_eq!(controller.selected_key(), Some("instant:instant"));
+    assert!(controller.execute_selected());
+    let events = controller.take_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LauncherEvent::ExecuteInstant { expression, result, open }
+            if expression == "123*456" && result == "56088" && open.id == "plugin:runba.calculator:calc"
+    )));
+
+    controller.set_query_text("k");
+    let _ = controller.take_events();
+    controller.set_search_outcome(sample_search("k"));
+    assert_eq!(keys(&controller, 0).len(), 16);
+    assert!(controller.toggle_group(GroupKind::Results));
+    assert_eq!(keys(&controller, 0).len(), 19);
+    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    assert!(controller.toggle_group(GroupKind::Results));
+    assert_eq!(keys(&controller, 0).len(), 16);
+}
+
+/// 上下文模式：设置后清空查询与选中，宿主回填命令后选首项；输入字符自动移除上下文。
+#[test]
+fn context_mode_and_typing_transition() {
+    let mut controller = home(800.0);
+    controller.move_selection(MoveDirection::Right);
+    controller.move_selection(MoveDirection::Right);
+    assert_eq!(controller.selected_key(), Some("recent:app:vscode"));
+    let context = LauncherContext::from_text("{\"a\":1}");
+    assert_eq!(context.kind, ContextKind::Json);
+    controller.set_context(context.clone());
+    let events = controller.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::ContextChanged { context: Some(_) }))
+    );
+    assert_eq!(controller.query(), "");
+    assert_eq!(controller.selected_key(), None);
+    assert_eq!(controller.layout().chips_height, 38.0);
+    // 未回填匹配前是上下文空态，回填后选中首项。
+    assert_eq!(
+        controller.layout().empty_kind,
+        Some(EmptyKind::NoContextMatch)
+    );
+    controller.set_context_matches(sample_context_matches(&context));
+    let groups = controller.build_groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].kind, GroupKind::Context);
+    assert_eq!(groups[0].title, "可处理此内容");
+    assert_eq!(
+        controller.selected_key(),
+        Some("context:plugin:runba.calculator:calc")
+    );
+    assert!(
+        groups[0]
+            .items
+            .iter()
+            .any(|item| item.item.id == "plugin:runba.market:search")
+    );
+
+    // 直接键入字符：上下文被移除，转入查询模式并发出 ContextChanged(None)+QueryChanged。
+    assert!(controller.ime_replace_text(None, "a"));
+    let events = controller.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::ContextChanged { context: None }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::QueryChanged { query } if query == "a"))
+    );
+    assert_eq!(controller.query(), "a");
+    assert!(controller.context().is_none());
+    assert_eq!(controller.layout().chips_height, 0.0);
+    // 清空查询恢复首页记住的选中项。
+    controller.clear_input();
+    let _ = controller.take_events();
+    assert_eq!(controller.selected_key(), Some("recent:app:vscode"));
+
+    // 再设置上下文并显式清除。
+    controller.set_context(LauncherContext::json("[]"));
+    let _ = controller.take_events();
+    controller.clear_context();
+    assert!(controller.context().is_none());
+    assert!(
+        controller
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::ContextChanged { context: None }))
+    );
+    assert_eq!(controller.selected_key(), Some("recent:app:vscode"));
+}
+
+/// 输入法组合、提交、取消、预编辑文本替换与选区/文本编辑边界。
+#[test]
+fn ime_composition_commit_and_text_editing() {
+    let mut controller = home(800.0);
+    let _ = controller.take_events();
+    // 开始组合：显示预编辑文本但不发 QueryChanged。
+    assert!(controller.ime_replace_and_mark(None, "kong", None));
+    assert_eq!(controller.query(), "kong");
+    assert!(controller.is_composing());
+    assert_eq!(controller.ime_marked_range(), Some(0..4));
+    assert_eq!(controller.ime_selected_range(), 4..4);
+    assert!(controller.take_events().is_empty());
+    // 组合期间 Esc、方向键、回车都不触发启动器动作。
+    for raw in [
+        "escape",
+        "enter",
+        "up",
+        "down",
+        "left",
+        "right",
+        "backspace",
+    ] {
+        assert!(!controller.handle_key(&key(raw)), "{raw} 应交给输入法");
+    }
+    assert_eq!(controller.query(), "kong");
+    assert!(controller.take_events().is_empty());
+    // 扩展组合文本：替换旧组合区而不是追加。
+    controller.ime_replace_and_mark(None, "kongzhi", None);
+    assert_eq!(controller.query(), "kongzhi");
+    assert_eq!(controller.ime_marked_range(), Some(0..7));
+    assert_eq!(controller.ime_text_length(), 7);
+    let (text, adjusted) = controller.ime_text_for_range(0..4);
+    assert_eq!(text, "kong");
+    assert_eq!(adjusted, 0..4);
+    // 提交：组合区替换为“控制”，触发查询并恢复非组合态。
+    assert!(controller.ime_replace_text(None, "控制"));
+    assert!(!controller.is_composing());
+    assert_eq!(controller.query(), "控制");
+    assert_eq!(controller.ime_text_length(), 2);
+    let events = controller.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::QueryChanged { query } if query == "控制"))
+    );
+    controller.set_search_outcome(sample_search("控制"));
+    assert_eq!(controller.selected_key(), Some("results:app:control"));
+
+    // 取消组合：移除预编辑文本，回到原查询。
+    controller.clear_input();
+    let _ = controller.take_events();
+    controller.ime_replace_and_mark(None, "ni", None);
+    let outcome = controller.ime_replace_and_mark(None, "", None);
+    assert!(outcome);
+    assert_eq!(controller.query(), "");
+    assert!(!controller.is_composing());
+    assert_eq!(controller.selected_key(), Some("recent:app:zed"));
+
+    // 菜单打开期间输入法/文本提交被忽略，不会改写查询。
+    controller.open_brand_menu();
+    assert!(!controller.ime_replace_text(None, "x"));
+    assert!(!controller.ime_replace_and_mark(None, "kong", None));
+    assert_eq!(controller.query(), "");
+    controller.close_brand_menu();
+}
+
+/// UTF-16 索引、中文/表情字符边界、退格/删除、选区与全选替换。
+#[test]
+fn unicode_text_field_boundaries_and_selection() {
+    let mut controller = home(800.0);
+    assert!(controller.ime_replace_text(None, "Zed😀测试"));
+    // UTF-16：Zed=3，😀=2，测=1，试=1 共 7。
+    assert_eq!(controller.ime_text_length(), 7);
+    let range = controller.ime_selected_range();
+    assert_eq!(range, 7..7);
+    // 退格删除最后一个“试”。
+    assert!(controller.handle_key(&key("backspace")));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "Zed😀测");
+    // 退格删除多字节“测”不切坏 UTF-8。
+    assert!(controller.handle_key(&key("backspace")));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "Zed😀");
+    // Home 到开头，Delete 删除 'Z'；End 回末尾。
+    assert!(controller.handle_key(&key("home")));
+    assert!(controller.handle_key(&key("delete")));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "ed😀");
+    assert!(controller.handle_key(&key("end")));
+    // Shift+Home 选中全部，再输入替换。
+    assert!(controller.handle_key(&key("home").shift()));
+    assert!(controller.ime_replace_text(None, "ok"));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "ok");
+    // 光标在中间：Left 优先移动光标，不改选中项。
+    controller.clear_input();
+    let _ = controller.take_events();
+    controller.set_query_text("k");
+    let _ = controller.take_events();
+    controller.set_search_outcome(sample_search("k"));
+    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    assert!(controller.handle_key(&key("left")));
+    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    // 再左移已在开头 → 网格左移（首列无可移动目标，保持）。
+    assert!(controller.handle_key(&key("left")));
+    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    // 两次右移：第一次移动光标，第二次在末尾触发网格右移到 krita。
+    assert!(controller.handle_key(&key("right")));
+    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    assert!(controller.handle_key(&key("right")));
+    assert_eq!(controller.selected_key(), Some("results:app:krita"));
+    // 全选替换会重置查询并重新等待搜索。
+    assert!(controller.handle_key(&ctrl("a")));
+    assert!(controller.ime_replace_text(None, "控制台"));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "控制台");
+    assert!(controller.awaiting_search());
+    // 替换单个已有字符（显式 UTF-16 范围 0..1 为“控”）。
+    assert!(controller.ime_replace_text(Some(0..1), "K"));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "K制台");
+    // 换行与控制字符清洗为空格，保持单行。
+    let all = controller.ime_text_length();
+    assert!(controller.ime_replace_text(Some(0..all), "a\nb\tc"));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "a b c");
+}
+
+/// 当前项操作菜单：禁用项跳过、快捷键/固定/定位/移除最近与复制文本目标正确。
+#[test]
+fn item_menu_actions_and_disabled_entries() {
+    let mut controller = home(800.0);
+    // zed：应用、有路径、在最近、未固定 → 全部可用。
+    controller.click_select("recent:app:zed");
+    assert!(controller.open_item_menu_for_selected());
+    let entries = controller.item_menu_entries();
+    let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "打开",
+            "复制路径",
+            "固定到首页",
+            "设置独立快捷键…",
+            "在文件夹中显示",
+            "从最近使用中移除"
+        ]
+    );
+    assert!(entries.iter().all(|entry| entry.enabled));
+    assert!(controller.item_menu_move(1));
+    assert!(controller.item_menu_move(1));
+    assert_eq!(controller.action_menu().map(|menu| menu.active), Some(2));
+    assert!(controller.item_menu_move(-2));
+    assert_eq!(controller.action_menu().map(|menu| menu.active), Some(0));
+    let _ = controller.take_events();
+    assert!(controller.item_menu_activate_active());
+    let events = controller.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::Execute { item } if item.id == "app:zed"))
+    );
+    assert!(controller.action_menu().is_none());
+
+    // 不在最近使用的条目（固定组里的下载）：移除最近禁用；向下移动应跳过它并循环回首项。
+    controller.select_key("pinned:builtin:downloads");
+    assert!(controller.open_item_menu_for_selected());
+    let entries = controller.item_menu_entries();
+    assert!(!entries[5].enabled, "不在最近使用应禁用移除");
+    assert!(controller.item_menu_move(-1));
+    assert_eq!(
+        controller.action_menu().map(|menu| menu.active),
+        Some(4),
+        "应跳过禁用的最后一项"
+    );
+    // 向下循环回首项。
+    assert!(controller.item_menu_move(1));
+    assert_eq!(controller.action_menu().map(|menu| menu.active), Some(0));
+    assert!(!controller.item_menu_click(5));
+    controller.close_item_menu();
+
+    // 插件命令：复制插件 ID、隐藏“在文件夹中显示”禁用；执行 TogglePin 并裁剪效果。
+    controller.set_query_text("k");
+    let _ = controller.take_events();
+    controller.set_search_outcome(sample_search("k"));
+    controller.select_key("matches:plugin:runba.calculator:calc");
+    assert!(controller.open_item_menu_for_selected());
+    let entries = controller.item_menu_entries();
+    assert_eq!(entries[1].label, "复制插件 ID");
+    assert!(entries[1].enabled);
+    assert!(!entries[4].enabled);
+    assert!(controller.item_menu_click(1));
+    let events = controller.take_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LauncherEvent::CopyText { text, label }
+            if text == "runba.calculator:calc" && label == "插件 ID 已复制"
+    )));
+
+    // 无 target 的条目：复制路径/定位禁用，向下应跳到“固定到首页”。
+    let custom = LauncherItem::new(
+        "builtin:naked",
+        "无目标条目",
+        "file",
+        runba_launcher_view::ItemKind::Custom,
+        runba_launcher_view::ItemSource::Builtin,
+    );
+    let mut data = sample_data();
+    data.recent.insert(0, custom.clone());
+    controller.set_data(data);
+    controller.clear_input();
+    let _ = controller.take_events();
+    controller.select_key(&format!("recent:{}", custom.id));
+    assert!(controller.open_item_menu_for_selected());
+    let entries = controller.item_menu_entries();
+    assert!(!entries[1].enabled && !entries[4].enabled);
+    assert!(controller.item_menu_move(1));
+    assert_eq!(controller.action_menu().map(|menu| menu.active), Some(2));
+    assert!(controller.item_menu_click(2));
+    let events = controller.take_events();
+    assert!(events.iter().any(|event| matches!(event, LauncherEvent::PinChanged { item, pinned } if item.id == "builtin:naked" && *pinned)));
+    assert!(
+        controller
+            .data()
+            .pinned
+            .iter()
+            .any(|item| item.id == "builtin:naked")
+    );
+}
+
+/// 固定上限 24 项、副本清除高亮、Ctrl+D 切换与事件一致。
+#[test]
+fn pin_cap_highlight_strip_and_ctrl_d() {
+    let mut controller = home(800.0);
+    controller.move_selection(MoveDirection::Right);
+    controller.move_selection(MoveDirection::Right);
+    assert_eq!(controller.selected_key(), Some("recent:app:vscode"));
+    let _ = controller.take_events();
+    assert!(controller.handle_key(&ctrl("d")));
+    let events = controller.take_events();
+    assert!(events.iter().any(|event| matches!(event, LauncherEvent::PinChanged { item, pinned } if item.id == "app:vscode" && *pinned)));
+    assert_eq!(controller.data().pinned.len(), 11);
+    assert_eq!(controller.build_groups()[1].total, 11);
+    assert!(controller.handle_key(&ctrl("d")));
+    let events = controller.take_events();
+    assert!(events.iter().any(|event| matches!(event, LauncherEvent::PinChanged { item, pinned } if item.id == "app:vscode" && !*pinned)));
+    assert_eq!(controller.data().pinned.len(), 10);
+
+    // 搜索结果的命中高亮不得带入固定副本。
+    controller.set_query_text("k");
+    let _ = controller.take_events();
+    controller.set_search_outcome(sample_search("k"));
+    controller.select_key("results:app:krita");
+    assert!(controller.toggle_pinned_selected());
+    let pinned_krita = controller
+        .data()
+        .pinned
+        .iter()
+        .find(|item| item.id == "app:krita")
+        .expect("krita 已固定");
+    assert!(pinned_krita.highlights.is_empty());
+    let _ = controller.take_events();
+
+    // 加满 24 项后再固定新项，挤掉最早的一项。
+    let mut data = sample_data();
+    data.pinned = (0..24)
+        .map(|index| {
+            LauncherItem::new(
+                format!("user:pin-{index}"),
+                format!("固定项 {index}"),
+                "file",
+                runba_launcher_view::ItemKind::Custom,
+                runba_launcher_view::ItemSource::User,
+            )
+        })
+        .collect();
+    controller.set_data(data);
+    controller.clear_input();
+    let _ = controller.take_events();
+    let extra = sample_item("builtin:translate").expect("翻译样例");
+    assert!(controller.toggle_pinned_item(&extra));
+    assert_eq!(controller.data().pinned.len(), 24);
+    assert!(
+        !controller
+            .data()
+            .pinned
+            .iter()
+            .any(|item| item.id == "user:pin-0")
+    );
+    assert!(
+        controller
+            .data()
+            .pinned
+            .iter()
+            .any(|item| item.id == "builtin:translate")
+    );
+}
+
+/// 品牌菜单：非阻塞动作、更新点、位置夹紧与键盘/鼠标导航。
+#[test]
+fn brand_menu_entries_actions_and_placement() {
+    let mut controller = home(680.0);
+    assert!(controller.open_brand_menu());
+    let entries = controller.brand_menu_entries();
+    let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["插件中心", "设置", "检查更新", "隐藏窗口", "退出 Runba"]
+    );
+    assert_eq!(entries[2].shortcut.as_deref(), Some("最新"));
+    assert!(!entries[2].dot);
+    assert!(entries[3].separator_before);
+    assert_eq!(entries[3].shortcut.as_deref(), Some("Alt+Space"));
+    let placement = controller.brand_menu_placement();
+    assert_eq!(placement.left, 680.0 - 16.0 - 238.0);
+    assert_eq!(placement.top, 60.0);
+    assert_eq!(placement.width, 238.0);
+    assert_eq!(placement.height, 6.0 * 2.0 + 24.0 + 5.0 * 34.0 + 11.0);
+    // 菜单打开时按键被菜单消费：Down→设置，Enter→OpenSettings。
+    assert!(controller.handle_key(&key("down")));
+    assert_eq!(controller.brand_menu().map(|menu| menu.active), Some(1));
+    assert!(controller.handle_key(&key("enter")));
+    let events = controller.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::OpenSettings))
+    );
+    assert!(controller.brand_menu().is_none());
+    assert_eq!(controller.selected_key(), Some("recent:app:zed"));
+    // 更新提示点切换。
+    controller.set_update_available(true);
+    let entries = controller.brand_menu_entries();
+    assert!(entries[2].dot);
+    assert!(entries[2].shortcut.is_none());
+    controller.set_update_available(false);
+    // 鼠标点击“退出”与“隐藏”发出对应事件；关闭菜单 Esc 不改查询。
+    controller.open_brand_menu();
+    assert!(controller.brand_menu_click(4));
+    assert!(
+        controller
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::QuitRequested))
+    );
+    controller.open_brand_menu();
+    assert!(controller.brand_menu_click(3));
+    assert!(
+        controller
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::HideRequested))
+    );
+    controller.open_brand_menu();
+    assert!(controller.handle_key(&key("escape")));
+    assert!(controller.brand_menu().is_none());
+    // 菜单打开时普通按键/文本被吞掉，不改变查询。
+    controller.open_brand_menu();
+    assert!(controller.handle_key(&key("x")));
+    assert!(!controller.ime_replace_text(None, "x"));
+    assert_eq!(controller.query(), "");
+    controller.close_brand_menu();
+}
+
+/// 操作菜单位置按条目锚定并夹紧在窗口内，不越出左右边界。
+#[test]
+fn item_menu_placement_is_clamped_within_window() {
+    let mut controller = home(800.0);
+    // 左上首格：菜单不会越出左边界或上边界。
+    assert!(controller.open_item_menu_at("recent:app:zed"));
+    let menu = controller.action_menu().expect("菜单已打开").clone();
+    assert!(menu.placement.left >= 12.0);
+    assert!(menu.placement.top >= 12.0);
+    assert!(menu.placement.left + menu.placement.width <= 800.0 - 12.0 + 0.01);
+    assert!(menu.placement.top + menu.placement.height <= 440.0 - 12.0 + 0.01);
+    assert_eq!(menu.placement.width, 248.0);
+    assert_eq!(menu.placement.height, 6.0 * 2.0 + 24.0 + 6.0 * 33.0);
+    controller.close_item_menu();
+    // 最右列固定组条目：右边夹紧，纵向按需翻转/夹紧。
+    controller.toggle_group(GroupKind::Pinned);
+    assert!(controller.open_item_menu_at("pinned:plugin:runba.code-helper:convert"));
+    let menu = controller.action_menu().expect("菜单已打开").clone();
+    assert!(menu.placement.left + menu.placement.width <= 800.0 - 12.0 + 0.01);
+    assert!(menu.placement.left >= 12.0);
+    assert!(menu.placement.top >= 12.0);
+    assert!(menu.placement.top + menu.placement.height <= controller.layout().height - 12.0 + 0.01);
+    // 不存在的键不打开菜单。
+    assert!(!controller.open_item_menu_at("recent:missing"));
+}
+
+/// 滚动：只滚内容区、夹紧上下界、选中项始终滚入可视区。
+#[test]
+fn scroll_clamps_and_keeps_selection_visible() {
+    let mut controller = home(680.0);
+    controller.toggle_group(GroupKind::Recent);
+    let layout = controller.layout();
+    assert_eq!(layout.content_height, 650.0);
+    assert_eq!(layout.viewport_height, 574.0);
+    assert!(!controller.scroll_by(-10.0));
+    assert_eq!(controller.scroll_top(), 0.0);
+    assert!(controller.scroll_by(500.0));
+    assert_eq!(controller.scroll_top(), 76.0);
+    assert!(!controller.scroll_by(50.0));
+    assert!(controller.scroll_by(-500.0));
+    assert_eq!(controller.scroll_top(), 0.0);
+    // 选择底部固定组条目（在 6 列展开内容里位于视口下方）自动把内容滚动到可见范围以内。
+    assert!(controller.select_key("pinned:plugin:runba.calculator:calc"));
+    let layout = controller.layout();
+    assert!(layout.scroll_top > 0.0);
+    let rect = layout
+        .item_rect("pinned:plugin:runba.calculator:calc")
+        .expect("固定项可见");
+    assert!(rect.bottom() <= layout.scroll_top + layout.viewport_height + 0.1);
+    assert!(rect.y >= layout.scroll_top - 0.1);
+    // 选中首行条目后最小幅度滚回，让首格重新进入视口（不强制跳回顶部）。
+    assert!(controller.select_key("recent:app:zed"));
+    let layout = controller.layout();
+    let rect = layout.item_rect("recent:app:zed").expect("zed 可见");
+    assert!(rect.y >= layout.scroll_top - 0.1);
+    assert!(rect.bottom() <= layout.scroll_top + layout.viewport_height + 0.1);
+    assert!(layout.scroll_top < 76.0);
+}
+
+/// 启动失败提示高度、重试/重新扫描/诊断事件与清除后的布局恢复。
+#[test]
+fn launch_error_notice_and_recovery_events() {
+    let mut controller = home(800.0);
+    let base_height = controller.layout().height;
+    controller.show_launch_error(BROKEN_ITEM_ID, BROKEN_REASON);
+    let layout = controller.layout();
+    assert_eq!(layout.height, base_height + 74.0);
+    assert!(layout.notice.is_some());
+    assert_eq!(layout.notice.unwrap().height, 62.0);
+    assert_eq!(
+        controller.launch_error().map(|error| error.title.as_str()),
+        Some("v2rayN.exe - 快捷方式")
+    );
+    controller.retry_launch();
+    let events = controller.take_events();
+    assert!(events.iter().any(
+        |event| matches!(event, LauncherEvent::RetryLaunch { item_id } if item_id == BROKEN_ITEM_ID)
+    ));
+    controller.diagnose();
+    assert!(controller.take_events().iter().any(|event| matches!(event, LauncherEvent::Diagnose { item_id: Some(id) } if id == BROKEN_ITEM_ID)));
+    controller.rescan_after_failure();
+    assert!(controller.launch_error().is_none());
+    assert_eq!(controller.layout().height, base_height);
+    assert!(controller.take_events().iter().any(|event| matches!(event, LauncherEvent::RescanRequested { failed_item_id: Some(id) } if id == BROKEN_ITEM_ID)));
+    // 再次失败后由宿主清除错误（例如成功执行前）也要恢复布局。
+    controller.show_launch_error(BROKEN_ITEM_ID, BROKEN_REASON);
+    controller.clear_launch_error();
+    assert_eq!(controller.layout().height, base_height);
+    // 输入新字符清除错误与搜索态。
+    controller.show_launch_error(BROKEN_ITEM_ID, BROKEN_REASON);
+    controller.set_query_text("k");
+    let _ = controller.take_events();
+    assert!(controller.launch_error().is_none());
+}
+
+/// 主题切换不改变状态；Alt+Space 与 Ctrl+V / Ctrl+, 快捷键发出对应事件。
+#[test]
+fn theme_and_global_shortcut_events() {
+    let mut controller = home(800.0);
+    controller.move_selection(MoveDirection::Right);
+    controller.set_theme(ThemeKind::Light);
+    assert_eq!(controller.theme(), ThemeKind::Light);
+    assert_eq!(controller.selected_key(), Some("recent:app:kerminal"));
+    let _ = controller.take_events();
+    assert!(controller.handle_key(&KeyChord::plain("space").alt()));
+    assert!(controller.handle_key(&ctrl("v")));
+    assert!(controller.handle_key(&ctrl(",")));
+    let events = controller.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::HideRequested))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::PasteRequested))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::OpenSettings))
+    );
+    // 带 Ctrl 的方向键不属于编辑/导航键，不改变选中。
+    let selected = controller.selected_key().map(str::to_owned);
+    assert!(!controller.handle_key(&KeyChord::plain("up").ctrl()));
+    assert_eq!(controller.selected_key(), selected.as_deref());
+    // 平台修饰键（macOS Command）等价于 Ctrl 组合。
+    assert!(controller.handle_key(&KeyChord::plain("k").platform()));
+    assert!(controller.action_menu().is_some());
+    controller.close_item_menu();
+}
+
+/// 空态按钮的宿主意图方法不依赖演示逻辑：插件中心可按关键词搜索，设置入口单独发事件。
+#[test]
+fn empty_state_intent_methods_emit_host_events() {
+    let mut controller = home(800.0);
+    let _ = controller.take_events();
+    controller.emit_open_plugin_center(Some("zzzz".to_owned()));
+    controller.emit_open_settings();
+    controller.emit_open_plugin_center(None);
+    let events = controller.take_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LauncherEvent::OpenPluginCenter { query: Some(query) } if query == "zzzz"
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::OpenPluginCenter { query: None }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::OpenSettings))
+    );
+}
+
+/// 宿主原样传入契约 ResultItem 经转换后可作为条目参与搜索与菜单（不依赖演示数据）。
+#[test]
+fn hosting_real_items_through_public_api() {
+    let mut data = runba_launcher_view::LauncherData::default();
+    let item = LauncherItem {
+        id: "plugin:runba.notes:open".to_owned(),
+        title: "Markdown 笔记".to_owned(),
+        subtitle: Some("打开笔记".to_owned()),
+        icon: runba_launcher_view::IconSpec::Named("notes".to_owned()),
+        kind: runba_launcher_view::ItemKind::Command,
+        source: runba_launcher_view::ItemSource::Plugin,
+        target: Some("runba.notes:open".to_owned()),
+        accepts: vec!["text".to_owned()],
+        highlights: vec![TextHighlight::new(0, 8)],
+    };
+    data.recent.push(item.clone());
+    let mut controller = LauncherController::new(
+        data,
+        LauncherOptions {
+            theme: ThemeKind::Light,
+            width: 800.0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        controller.selected_key(),
+        Some("recent:plugin:runba.notes:open")
+    );
+    // 宿主搜索回填（所有字段由调用方提供，视图不依赖 sample）。
+    controller.set_query_text("mark");
+    let _ = controller.take_events();
+    let hit_item = LauncherItem {
+        highlights: vec![TextHighlight::new(0, 4)],
+        ..item.clone()
+    };
+    let outcome = SearchOutcome {
+        query: "mark".to_owned(),
+        results: vec![SearchHit::new(hit_item)],
+        matches: Vec::new(),
+        instant: None,
+    };
+    assert!(controller.set_search_outcome(outcome));
+    assert_eq!(
+        controller.selected_key(),
+        Some("results:plugin:runba.notes:open")
+    );
+    assert!(controller.execute_selected());
+    let events = controller.take_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LauncherEvent::Execute { item } if item.id == "plugin:runba.notes:open"
+    )));
+    // 宿主更新上下文命令列表（空列表 → 空态）。
+    controller.set_context(LauncherContext::url("https://example.com"));
+    let _ = controller.take_events();
+    controller.set_context_matches(Vec::new());
+    assert_eq!(
+        controller.layout().empty_kind,
+        Some(EmptyKind::NoContextMatch)
+    );
+    assert_eq!(
+        controller.context().map(|context| context.kind),
+        Some(ContextKind::Url)
+    );
+}

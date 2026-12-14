@@ -1,0 +1,665 @@
+// @author kongweiguang
+
+//! 启动器视图的数据模型与宿主事件。
+//!
+//! 视图只消费这里的纯数据，不读应用索引、不启动进程、不访问系统剪贴板；
+//! 真实数据与动作执行都由 P10 通过 `LauncherData`、`set_search_outcome` 和
+//! `LauncherEvent` 接入。P03 v1 契约的 `ResultItem` 可直接转换为 `LauncherItem`，
+//! 样例只用于演示和测试。
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+/// 条目种类，与 P03 契约 `ResultKind` 对齐。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemKind {
+    Application,
+    Command,
+    Custom,
+}
+
+impl ItemKind {
+    /// 从契约枚举映射；保持一一对应，未知语义不会悄悄落到应用类型。
+    pub fn from_contract(kind: runba_contracts::ResultKind) -> Self {
+        match kind {
+            runba_contracts::ResultKind::Application => Self::Application,
+            runba_contracts::ResultKind::Command => Self::Command,
+            runba_contracts::ResultKind::Custom => Self::Custom,
+        }
+    }
+}
+
+/// 条目来源，与 P03 契约 `ResultSource` 对齐。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ItemSource {
+    AppIndex,
+    Plugin,
+    Builtin,
+    User,
+}
+
+impl ItemSource {
+    /// 从契约枚举映射；菜单的“复制路径/复制插件 ID”等文案按来源区分。
+    pub fn from_contract(source: runba_contracts::ResultSource) -> Self {
+        match source {
+            runba_contracts::ResultSource::AppIndex => Self::AppIndex,
+            runba_contracts::ResultSource::Plugin => Self::Plugin,
+            runba_contracts::ResultSource::Builtin => Self::Builtin,
+            runba_contracts::ResultSource::User => Self::User,
+        }
+    }
+}
+
+/// 图标来源：优先使用内置原创图标注册名，也接受宿主提供的 PNG 字节（例如 P07 图标缓存）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum IconSpec {
+    /// `assets/icons` 中注册的图标名；未知名称回退到中性文件图标，避免空白格。
+    Named(String),
+    /// 宿主提供的 PNG 字节；解码交给 GPUI 图片管线，视图不解析系统图标格式。
+    Png(Arc<[u8]>),
+}
+
+impl IconSpec {
+    /// 以注册名构造图标，便于调用方写 `IconSpec::named("calculator")`。
+    pub fn named(name: impl Into<String>) -> Self {
+        Self::Named(name.into())
+    }
+
+    /// 以 PNG 字节构造图标；P10 从图标缓存读取真实应用图标时使用。
+    pub fn png(bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self::Png(bytes.into())
+    }
+}
+
+/// 标题命中高亮；`start` 与 `length` 以字符计，而不是字节，中文与表情不会被切坏。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextHighlight {
+    pub start: usize,
+    pub length: usize,
+}
+
+impl TextHighlight {
+    /// 构造字符级命中范围；长度为 0 的高亮在绘制时被忽略。
+    pub fn new(start: usize, length: usize) -> Self {
+        Self { start, length }
+    }
+
+    /// 把字符范围换算成当前标题的 UTF-8 字节范围，供 GPUI 文本高亮使用。
+    ///
+    /// 越界或空范围返回 `None`，这样校验过的契约样本和未知的宿主数据都不会触发 panic。
+    pub fn byte_range(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        if self.length == 0 {
+            return None;
+        }
+        let mut start_byte = None;
+        let mut end_byte = None;
+        for (char_index, (byte_index, _)) in text.char_indices().enumerate() {
+            if char_index == self.start {
+                start_byte = Some(byte_index);
+            }
+            if char_index == self.start + self.length {
+                end_byte = Some(byte_index);
+                break;
+            }
+        }
+        let end = end_byte.unwrap_or(text.len());
+        let start = start_byte?;
+        (start < end).then_some(start..end)
+    }
+}
+
+/// 视图渲染所需的条目数据；所有可执行语义保留为不透明字段由宿主解释。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LauncherItem {
+    /// 稳定标识，例如 `app:demo.zed`、`plugin:runba.calculator:calc`；跨组去重和选中保持都按它判断。
+    pub id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub icon: IconSpec,
+    pub kind: ItemKind,
+    pub source: ItemSource,
+    /// 宿主拥有的不透明目标文本（路径、网址、插件命令键）；视图只用于菜单复制与事件回传。
+    pub target: Option<String>,
+    /// 该命令可处理的上下文种类，例如 `text`、`json`、`url`、`image`、`file`、`files`。
+    pub accepts: Vec<String>,
+    /// 搜索命中高亮；首页条目为空。
+    pub highlights: Vec<TextHighlight>,
+}
+
+impl LauncherItem {
+    /// 构造一个最小条目，其余可选字段默认空；方便演示和测试声明样例。
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        icon: impl Into<String>,
+        kind: ItemKind,
+        source: ItemSource,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            subtitle: None,
+            icon: IconSpec::Named(icon.into()),
+            kind,
+            source,
+            target: None,
+            accepts: Vec::new(),
+            highlights: Vec::new(),
+        }
+    }
+
+    /// 设置宿主目标文本，返回自身以便链式构造样例。
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+
+    /// 声明可处理的上下文种类，供样例搜索与真实宿主匹配共用同一份字段。
+    pub fn with_accepts(mut self, accepts: &[&str]) -> Self {
+        self.accepts = accepts.iter().map(|value| (*value).to_owned()).collect();
+        self
+    }
+
+    /// 清空搜索高亮；首页分组复用同一批量条目时避免把上一次命中颜色带进网格。
+    pub fn without_highlights(mut self) -> Self {
+        self.highlights.clear();
+        self
+    }
+
+    /// 从 P03 v1 契约的搜索结果条目转换。
+    ///
+    /// 契约不含宿主私有路径；`target` 只从受控动作里取可展示的目标标识，
+    /// 应用图标若为 `app` 类型则先落到中性文件图标，由 P10 用真实图标缓存覆盖 `icon`。
+    /// 命中范围按标题字符下标映射，副标题/关键词命中不参与标题染色。
+    pub fn from_contract(item: &runba_contracts::ResultItem) -> Self {
+        let icon = match &item.icon {
+            Some(icon) => match icon.kind {
+                runba_contracts::IconKind::Builtin => IconSpec::Named(
+                    icon.name
+                        .as_ref()
+                        .map(|name| name.as_str().to_owned())
+                        .unwrap_or_else(|| "file".to_owned()),
+                ),
+                runba_contracts::IconKind::Resource => IconSpec::Named("file".to_owned()),
+                runba_contracts::IconKind::App => IconSpec::Named("file".to_owned()),
+            },
+            None => IconSpec::Named("file".to_owned()),
+        };
+        let mut highlights = Vec::new();
+        if let Some(result_match) = &item.r#match
+            && result_match.field == runba_contracts::MatchField::Title
+        {
+            highlights.extend(result_match.ranges.iter().filter_map(|range| {
+                let length = range.end.checked_sub(range.start)? as usize;
+                (length > 0).then_some(TextHighlight::new(range.start as usize, length))
+            }));
+        }
+        let source = ItemSource::from_contract(item.source);
+        let kind = ItemKind::from_contract(item.kind);
+        // 插件命令约定 accepts 含 text 时进入“匹配结果”；真实匹配由 P08/P10 决定，
+        // 这里只保留可由宿主覆盖的默认可处理类型。
+        let accepts = match kind {
+            ItemKind::Command => vec!["text".to_owned(), "json".to_owned(), "url".to_owned()],
+            _ => Vec::new(),
+        };
+        Self {
+            id: item.id.as_str().to_owned(),
+            title: item.title.clone(),
+            subtitle: item.subtitle.clone(),
+            icon,
+            kind,
+            source,
+            target: action_target(&item.primary_action),
+            accepts,
+            highlights,
+        }
+    }
+}
+
+/// 从主操作提取稳定的目标标识文本；仅用于菜单展示与宿主回传，不执行任何动作。
+fn action_target(action: &runba_contracts::Action) -> Option<String> {
+    match action.kind {
+        runba_contracts::ActionKind::LaunchApp | runba_contracts::ActionKind::RevealApp => {
+            action.app_id.as_ref().map(|id| id.as_str().to_owned())
+        }
+        runba_contracts::ActionKind::OpenUrl => action.url.as_ref().map(|url| url.0.clone()),
+        runba_contracts::ActionKind::OpenPath | runba_contracts::ActionKind::RevealPath => {
+            action.path.as_ref().map(|path| path.0.clone())
+        }
+        runba_contracts::ActionKind::InvokeCommand => {
+            match (&action.plugin_id, &action.command_id) {
+                (Some(plugin_id), Some(command_id)) => {
+                    Some(format!("{}:{}", plugin_id.as_str(), command_id.as_str()))
+                }
+                _ => None,
+            }
+        }
+        runba_contracts::ActionKind::CopyText => None,
+    }
+}
+
+/// 带命中范围的搜索结果条目。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub item: LauncherItem,
+    pub highlights: Vec<TextHighlight>,
+}
+
+impl SearchHit {
+    /// 以条目自带的高亮构造命中项；P08 的命中位置已写入 `LauncherItem::highlights`。
+    pub fn new(item: LauncherItem) -> Self {
+        let highlights = item.highlights.clone();
+        Self { item, highlights }
+    }
+}
+
+/// 即时计算结果行：原型只显示一行表达式与答案，明确触发后才打开计算稿纸。
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstantResult {
+    pub expression: String,
+    pub result: String,
+    /// 回车后要打开的目标条目（一般是计算稿纸命令）。
+    pub open: LauncherItem,
+}
+
+/// 一次搜索的完整结果；`query` 与当前输入不一致时视图会丢弃，防止过期回复覆盖新查询。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchOutcome {
+    pub query: String,
+    pub results: Vec<SearchHit>,
+    pub matches: Vec<LauncherItem>,
+    pub instant: Option<InstantResult>,
+}
+
+impl SearchOutcome {
+    /// 构造空结果；宿主搜索中或没有命中时可用，视图据此展示对应空态。
+    pub fn empty(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            results: Vec::new(),
+            matches: Vec::new(),
+            instant: None,
+        }
+    }
+}
+
+/// 拖入或粘贴内容的种类；与契约上下文 kind 的常用子集对应。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextKind {
+    Text,
+    Json,
+    Url,
+    Image,
+    File,
+    Files,
+}
+
+impl ContextKind {
+    /// 界面标签中文名，显示在上下文标签尾部。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "文本",
+            Self::Json => "JSON",
+            Self::Url => "链接",
+            Self::Image => "图片",
+            Self::File => "文件",
+            Self::Files => "文件",
+        }
+    }
+
+    /// 对应的契约 accepts 名称；样例按它筛选可处理插件。
+    pub fn accepts_key(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Url => "url",
+            Self::Image => "image",
+            Self::File => "file",
+            Self::Files => "files",
+        }
+    }
+}
+
+/// 当前输入上下文（可移除标签）；视图只保存展示与转发所需字段。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LauncherContext {
+    pub kind: ContextKind,
+    /// 标签显示文本：文本摘录、网址或纯文件名；不显示完整磁盘路径。
+    pub label: String,
+    /// 交由宿主/插件处理的内容；文件与图片时为空或文件名，实际内容走句柄。
+    pub input: String,
+    /// 宿主拥有的句柄标识，例如剪贴板图片或文件选择器产生的资源句柄。
+    pub handle: Option<String>,
+    /// 拖入来源路径，只回传给宿主解析资源句柄；界面不显示、不写日志。
+    pub origin_paths: Vec<String>,
+    /// 标签前的小图标名（界面内部使用）。
+    pub icon: &'static str,
+}
+
+impl LauncherContext {
+    /// 识别文本中的 JSON 或网址并给出对应上下文；其余按普通文本处理。
+    ///
+    /// 识别失败不会报错，也不会把剪贴板内容自动发给插件或市场；这里只构造可移除标签。
+    pub fn from_text(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let trimmed = text.trim();
+        let (kind, icon) = if looks_like_json(trimmed) {
+            (ContextKind::Json, "braces")
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            (ContextKind::Url, "globe")
+        } else {
+            (ContextKind::Text, "notes")
+        };
+        Self {
+            kind,
+            label: single_line_preview(&text, 96),
+            input: text,
+            handle: None,
+            origin_paths: Vec::new(),
+            icon,
+        }
+    }
+
+    /// 构造显式 JSON 上下文，供宿主已确认类型时避免重复判断。
+    pub fn json(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            kind: ContextKind::Json,
+            label: single_line_preview(&text, 96),
+            input: text,
+            handle: None,
+            origin_paths: Vec::new(),
+            icon: "braces",
+        }
+    }
+
+    /// 构造网址上下文；标签显示完整网址的截断形式。
+    pub fn url(url: impl Into<String>) -> Self {
+        let url = url.into();
+        Self {
+            kind: ContextKind::Url,
+            label: single_line_preview(&url, 96),
+            input: url,
+            handle: None,
+            origin_paths: Vec::new(),
+            icon: "globe",
+        }
+    }
+
+    /// 从拖入或选择的路径构造文件上下文。
+    ///
+    /// 标签只保留纯文件名；完整路径放在 `origin_paths` 回传宿主，避免界面或诊断泄露目录结构。
+    /// 单张常见图片扩展名归为图片上下文，多个路径为文件集合。
+    pub fn from_paths<P: AsRef<Path>>(paths: &[P]) -> Option<Self> {
+        let mut names = Vec::new();
+        let mut origins = Vec::new();
+        let mut all_images = true;
+        for path in paths {
+            let path = path.as_ref();
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "未命名文件".to_owned());
+            all_images &= is_image_name(&name);
+            names.push(name);
+            origins.push(path.to_string_lossy().into_owned());
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let (kind, icon) = if names.len() == 1 {
+            if all_images {
+                (ContextKind::Image, "photos")
+            } else {
+                (ContextKind::File, "file")
+            }
+        } else {
+            (ContextKind::Files, "folder")
+        };
+        let label = if names.len() == 1 {
+            names[0].clone()
+        } else {
+            format!("{} 等 {} 个文件", names[0], names.len())
+        };
+        Some(Self {
+            kind,
+            label,
+            input: names.join("\n"),
+            handle: None,
+            origin_paths: origins,
+            icon,
+        })
+    }
+
+    /// 为宿主已上传句柄的图片构造上下文；标签使用纯文件名或默认“图片”。
+    pub fn image_handle(handle: impl Into<String>, name: Option<&str>) -> Self {
+        let label = name
+            .map(single_line_preview_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "图片".to_owned());
+        Self {
+            kind: ContextKind::Image,
+            label,
+            input: String::new(),
+            handle: Some(handle.into()),
+            origin_paths: Vec::new(),
+            icon: "photos",
+        }
+    }
+}
+
+/// 把任意用户文本压成单行并截断到上限字符数；显示前不保留控制字符。
+fn single_line_preview(text: &str, limit: usize) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, limit)
+}
+
+/// 仅对纯文件名做单行清洗与截断；不压缩文件名中的空格语义变化以外不保留路径。
+fn single_line_preview_str(text: &str) -> String {
+    single_line_preview(text, 64)
+}
+
+/// 按字符数截断并追加省略号，避免多字节字符被截断在中间。
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut result: String = text.chars().take(limit.saturating_sub(1)).collect();
+    result.push('…');
+    result
+}
+
+/// 仅把能解析的 JSON 对象/数组识别为 JSON 上下文；普通文本不冒充结构化数据。
+fn looks_like_json(trimmed: &str) -> bool {
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+}
+
+/// 按扩展名判断常见图片，避免在绘制线程读取文件或嗅探内容。
+fn is_image_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+/// 宿主传给视图的完整数据快照。
+///
+/// `search` 由宿主在收到 `QueryChanged` 后调用 `set_search_outcome` 填入；
+/// 视图不自行搜索真实索引。`first_run` 为真且首页为空时显示“全新安装”说明。
+#[derive(Clone, Debug, Default)]
+pub struct LauncherData {
+    pub recent: Vec<LauncherItem>,
+    pub pinned: Vec<LauncherItem>,
+    pub suggested: Vec<LauncherItem>,
+    pub discovered_tools: Vec<LauncherItem>,
+    pub first_run: bool,
+    pub search: Option<SearchOutcome>,
+    pub context_matches: Vec<LauncherItem>,
+}
+
+/// 启动失败提示：原因、实际失败项与恢复入口放在同一张卡上，不弹二级错误页。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchError {
+    pub item_id: String,
+    pub title: String,
+    pub reason: String,
+}
+
+/// 品牌菜单（右上角 Runba 入口）的动作集合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrandMenuAction {
+    PluginCenter,
+    Settings,
+    CheckUpdates,
+    Hide,
+    Quit,
+}
+
+/// 当前项操作菜单的动作集合；与原型 `openActionMenu` 的六项一致。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemMenuAction {
+    Open,
+    CopyTarget,
+    TogglePin,
+    SetShortcut,
+    Reveal,
+    RemoveRecent,
+}
+
+/// 视图向宿主发出的事件与意图；视图本身不启动应用、不读剪贴板、不写文件。
+#[derive(Clone, Debug, PartialEq)]
+pub enum LauncherEvent {
+    /// 输入文本变化（含输入法提交与清空）；宿主据此调用搜索并回填 `SearchOutcome`。
+    QueryChanged {
+        query: String,
+    },
+    /// 上下文标签被设置、移除或替换；`origin_paths` 可交给 P10 解析资源句柄。
+    ContextChanged {
+        context: Option<LauncherContext>,
+    },
+    /// 回车或点击执行某条目主操作；由宿主决定启动、打开插件面板或报错。
+    Execute {
+        item: LauncherItem,
+    },
+    /// 执行即时结果；`open` 是宿主应当打开的计算稿纸入口，表达式/结果随事件回传。
+    ExecuteInstant {
+        expression: String,
+        result: String,
+        open: LauncherItem,
+    },
+    /// 复制文本请求；P09 不写系统剪贴板，由宿主执行受控复制。
+    CopyText {
+        text: String,
+        label: String,
+    },
+    /// 固定状态变化；视图已本地更新列表以便即时反馈，宿主应以权威数据覆盖或确认。
+    PinChanged {
+        item: LauncherItem,
+        pinned: bool,
+    },
+    /// 从最近使用移除；视图已本地移除，宿主同步更新历史。
+    RemoveRecent {
+        item_id: String,
+    },
+    /// 在文件管理器中定位条目目标。
+    Reveal {
+        item_id: String,
+    },
+    /// 打开独立快捷键设置入口（设置面板在后续任务提供）。
+    ShortcutRequested {
+        item_id: String,
+    },
+    /// 启动失败后用户点击“重试”。
+    RetryLaunch {
+        item_id: String,
+    },
+    /// 启动失败后用户点击“重新扫描”；宿主持久化索引并移除失效入口。
+    RescanRequested {
+        failed_item_id: Option<String>,
+    },
+    /// 查看诊断信息请求。
+    Diagnose {
+        item_id: Option<String>,
+    },
+    /// 在插件中心按关键词搜索或打开插件中心。
+    OpenPluginCenter {
+        query: Option<String>,
+    },
+    OpenSettings,
+    CheckUpdates,
+    /// 用户按下 Ctrl+V：宿主负责受控读取剪贴板并调用 `set_context`，视图不接触系统剪贴板。
+    PasteRequested,
+    /// 空首页按 Esc 或菜单选择隐藏窗口；由 P05 适配器执行真实隐藏并恢复焦点。
+    HideRequested,
+    /// 菜单选择退出 Runba。
+    QuitRequested,
+}
+
+/// 宿主查询结果项在视图内的可见信息；用于测试与场景断言，不暴露内部状态机。
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisibleItem {
+    pub key: String,
+    pub group: String,
+    pub item_id: String,
+    pub title: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 字符级高亮到字节范围的映射要能处理中文标题，越界输入返回 None 而不 panic。
+    #[test]
+    fn highlight_byte_ranges_handle_cjk_and_bounds() {
+        let text = "控制面板";
+        let highlight = TextHighlight::new(0, 1);
+        assert_eq!(highlight.byte_range(text), Some(0..3));
+        let second = TextHighlight::new(1, 1);
+        assert_eq!(second.byte_range(text), Some(3..6));
+        assert_eq!(TextHighlight::new(9, 1).byte_range(text), None);
+        assert_eq!(TextHighlight::new(0, 0).byte_range(text), None);
+        let latin = "Kerminal";
+        assert_eq!(TextHighlight::new(0, 1).byte_range(latin), Some(0..1));
+    }
+
+    /// 文本上下文识别 JSON/网址/普通文本，文件上下文只暴露纯文件名并把原路径留给宿主。
+    #[test]
+    fn contexts_detect_kind_and_keep_file_names_only() {
+        assert_eq!(
+            LauncherContext::from_text("{\"a\":1}").kind,
+            ContextKind::Json
+        );
+        assert_eq!(
+            LauncherContext::from_text("https://example.com/x").kind,
+            ContextKind::Url
+        );
+        let plain = LauncherContext::from_text("  hello \n world  ");
+        assert_eq!(plain.kind, ContextKind::Text);
+        assert_eq!(plain.label, "hello world");
+
+        let file = LauncherContext::from_paths(&["C:\\demo\\文档\\报告.pdf"]).expect("文件上下文");
+        assert_eq!(file.kind, ContextKind::File);
+        assert_eq!(file.label, "报告.pdf");
+        assert_eq!(file.origin_paths, vec!["C:\\demo\\文档\\报告.pdf"]);
+        assert!(!file.label.contains("C:"));
+        let image = LauncherContext::from_paths(&["C:\\demo\\图片\\截图.PNG"]).expect("图片上下文");
+        assert_eq!(image.kind, ContextKind::Image);
+        let files =
+            LauncherContext::from_paths(&["C:\\a.txt", "C:\\b.txt"]).expect("文件集合上下文");
+        assert_eq!(files.kind, ContextKind::Files);
+        assert_eq!(files.label, "a.txt 等 2 个文件");
+    }
+}

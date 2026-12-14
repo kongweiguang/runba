@@ -1,0 +1,49 @@
+# @author kongweiguang
+
+[package]
+name = "runba-launcher-view"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+description = "Runba P09 主窗口视图：GPUI 图标网格首页、搜索、菜单、上下文、返回与错误回退"
+build = "build.rs"
+
+[lib]
+name = "runba_launcher_view"
+path = "src/lib.rs"
+
+[[bin]]
+name = "runba-launcher-demo"
+path = "src/bin/launcher_demo.rs"
+
+[[example]]
+name = "p09_acceptance"
+path = "examples/p09_acceptance.rs"
+
+[dependencies]
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast"] }
+runba-contracts = { path = "../contracts" }
+runba-platform = { path = "../platform" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# 仅测试与验收示例启用 test-support：使用真实 Windows D3D 后端的离屏读回截图，
+# 不需要显示窗口、不操作真实桌面，也不会在正式宿主构建中开启测试特性。
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "test-support"] }
+# 验收示例把真实窗口渲染帧保存为 PNG；与 gpui-fast 依赖树使用同一 image 0.25 版本。
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# 验收示例用私有桌面隔离真实窗口，不切换、不接触用户当前桌面。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+embed-resource = "3"

@@ -1,0 +1,2648 @@
+// @author kongweiguang
+
+//! 启动器状态机：纯 Rust、无 GPUI 依赖，便于在不创建窗口的情况下穷举交互。
+//!
+//! 视图把按键、输入法文本、鼠标与拖放事件翻译成这里的方法调用，再把产生的
+//! `LauncherEvent` 交给宿主（P10）。这里不启动应用、不搜索真实索引、不访问系统剪贴板；
+//! 搜索由宿主在收到 `QueryChanged` 后通过 `set_search_outcome` 回填，迟到或旧查询的
+//! 结果会被丢弃。布局几何在同一模块计算，绘制和方向键导航共用同一份矩形。
+
+use std::collections::HashSet;
+
+use crate::model::{
+    BrandMenuAction, ItemKind, ItemMenuAction, ItemSource, LaunchError, LauncherContext,
+    LauncherData, LauncherEvent, LauncherItem, SearchOutcome, TextHighlight,
+};
+use crate::theme::{
+    CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, EMPTY_STATE_HEIGHT,
+    FIRST_NOTE_HEIGHT, GROUP_GAP, GROUP_HEAD_HEIGHT, INSTANT_ROW_HEIGHT, MAX_WINDOW_HEIGHT,
+    MIN_WINDOW_HEIGHT, NOTICE_GAP, NOTICE_HEIGHT, TOPBAR_HEIGHT, ThemeKind, columns_for_width,
+    two_line_capacity,
+};
+
+/// 分组语义类别；同时决定选中键前缀、截断容量与绘制方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GroupKind {
+    First,
+    Tools,
+    Recent,
+    Pinned,
+    Results,
+    Matches,
+    Context,
+    Instant,
+}
+
+impl GroupKind {
+    /// 选中键前缀与展开状态使用的稳定短名；不能包含冒号，因为键格式为 `组:条目 ID`。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Tools => "tools",
+            Self::Recent => "recent",
+            Self::Pinned => "pinned",
+            Self::Results => "results",
+            Self::Matches => "matches",
+            Self::Context => "context",
+            Self::Instant => "instant",
+        }
+    }
+
+    /// 分组中文标题，与已验收原型一致。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::First => "开始使用",
+            Self::Tools => "系统工具",
+            Self::Recent => "最近使用",
+            Self::Pinned => "已固定",
+            Self::Results => "搜索结果",
+            Self::Matches => "匹配结果",
+            Self::Context => "可处理此内容",
+            Self::Instant => "即时结果",
+        }
+    }
+}
+
+/// 带稳定键的渲染条目；`instant` 非空时按即时结果整行绘制，其余按图标网格绘制。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderedItem {
+    pub key: String,
+    pub group: GroupKind,
+    pub item: LauncherItem,
+    pub highlights: Vec<TextHighlight>,
+    pub instant: Option<crate::model::InstantResult>,
+}
+
+/// 分组右侧操作（展开/收起/全部）的展示信息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupActionView {
+    pub label: String,
+    pub expanded: bool,
+}
+
+/// 一个可绘制分组：标题、副标题、右侧动作与截断后的条目。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupRender {
+    pub kind: GroupKind,
+    pub key: &'static str,
+    pub title: &'static str,
+    pub subtitle: Option<&'static str>,
+    pub action: Option<GroupActionView>,
+    pub items: Vec<RenderedItem>,
+    pub total: usize,
+}
+
+/// 逻辑像素矩形，原点位于窗口左上角；内容坐标的 y 以滚动内容顶部为 0。
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl RectF {
+    /// 构造矩形；调用方保证宽高非负。
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// 右边界。
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    /// 下边界。
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    /// 水平中心。
+    pub fn center_x(&self) -> f32 {
+        self.x + self.width / 2.0
+    }
+
+    /// 垂直中心。
+    pub fn center_y(&self) -> f32 {
+        self.y + self.height / 2.0
+    }
+}
+
+/// 条目在内容坐标系中的矩形。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemRect {
+    pub key: String,
+    pub rect: RectF,
+}
+
+/// 分组在内容坐标系中的位置。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupLayout {
+    pub kind: GroupKind,
+    /// 分组头区域（含上下间距的起始 y，与内容流一致）。
+    pub head: RectF,
+    pub items: Vec<ItemRect>,
+}
+
+/// 空态/加载态类型；决定文案、高度与主操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyKind {
+    SearchPending,
+    NoResults,
+    NoContextMatch,
+    HomeEmpty,
+}
+
+/// 整窗布局结果；绘制与键盘滚动共用，不依赖实际字体度量。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LauncherLayout {
+    pub width: f32,
+    pub height: f32,
+    pub columns: usize,
+    pub content_width: f32,
+    pub content_height: f32,
+    pub chips_height: f32,
+    pub viewport_y: f32,
+    pub viewport_height: f32,
+    pub scroll_top: f32,
+    pub first_note: bool,
+    pub notice: Option<RectF>,
+    pub empty_kind: Option<EmptyKind>,
+    pub empty_rect: Option<RectF>,
+    pub groups: Vec<GroupLayout>,
+}
+
+impl LauncherLayout {
+    /// 按稳定键查找条目在内容坐标系中的矩形；不存在时返回 `None`。
+    pub fn item_rect(&self, key: &str) -> Option<RectF> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.items.iter())
+            .find(|item| item.key == key)
+            .map(|item| item.rect)
+    }
+
+    /// 条目在窗口坐标系中的矩形（已扣除滚动偏移），供操作菜单定位。
+    pub fn item_window_rect(&self, key: &str) -> Option<RectF> {
+        self.item_rect(key).map(|rect| RectF {
+            y: rect.y - self.scroll_top + self.viewport_y,
+            ..rect
+        })
+    }
+}
+
+/// 方向键导航方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// 与平台无关的按键描述；视图把 GPUI `Keystroke` 规范化后传入。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyChord {
+    pub key: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub platform: bool,
+}
+
+impl KeyChord {
+    /// 构造普通按键（无修饰键）；测试与视图共用，避免修饰键状态分散。
+    pub fn plain(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+            platform: false,
+        }
+    }
+
+    /// 追加 Ctrl 修饰键标记。
+    pub fn ctrl(mut self) -> Self {
+        self.ctrl = true;
+        self
+    }
+
+    /// 追加 Alt 修饰键标记。
+    pub fn alt(mut self) -> Self {
+        self.alt = true;
+        self
+    }
+
+    /// 追加平台修饰键（macOS Command）标记，与 Ctrl 组合同等对待。
+    pub fn platform(mut self) -> Self {
+        self.platform = true;
+        self
+    }
+
+    /// 追加 Shift 修饰键标记。
+    pub fn shift(mut self) -> Self {
+        self.shift = true;
+        self
+    }
+
+    /// Ctrl/⌘ 合并判断：Windows 用 Ctrl，macOS 用 Command。
+    fn primary_modifier(&self) -> bool {
+        (self.ctrl || self.platform) && !self.alt
+    }
+
+    /// 规范化键名：统一小写并兼容空格键的不同表示。
+    pub fn normalized_key(&self) -> String {
+        let key = self.key.to_ascii_lowercase();
+        if key == " " { "space".to_owned() } else { key }
+    }
+}
+
+/// 菜单项通用展示模型；品牌菜单与当前项菜单共用绘制逻辑。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuEntryView<A> {
+    pub action: A,
+    pub label: String,
+    pub icon: &'static str,
+    pub shortcut: Option<String>,
+    pub danger: bool,
+    pub dot: bool,
+    pub separator_before: bool,
+    pub enabled: bool,
+}
+
+/// 品牌菜单当前态：记录键盘高亮项索引。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrandMenuState {
+    pub active: usize,
+}
+
+/// 弹出菜单的窗口坐标（逻辑像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuPlacement {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// 当前项操作菜单状态：绑定目标条目键与锚点计算出的位置。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionMenuState {
+    pub target_key: String,
+    pub active: usize,
+    pub placement: MenuPlacement,
+}
+
+/// 菜单固定尺寸：宽度 248、上下内距 6、标签 24、每项 33（与原型 `.action-pop` 对齐）。
+pub const ACTION_MENU_WIDTH: f32 = 248.0;
+/// 品牌菜单宽度（原型 `.menu-pop` 238）。
+pub const BRAND_MENU_WIDTH: f32 = 238.0;
+const ACTION_MENU_PAD: f32 = 6.0;
+const ACTION_MENU_LABEL_H: f32 = 24.0;
+const ACTION_MENU_ITEM_H: f32 = 33.0;
+const BRAND_MENU_PAD: f32 = 6.0;
+const BRAND_MENU_LABEL_H: f32 = 24.0;
+const BRAND_MENU_ITEM_H: f32 = 34.0;
+const BRAND_MENU_SEP_H: f32 = 11.0;
+const BRAND_MENU_TOP: f32 = 60.0;
+const BRAND_MENU_RIGHT: f32 = 16.0;
+
+/// 选中保持策略：不同触发源对“原目标消失”的处理不同，集中在一处避免误启动。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconcileMode {
+    /// 数据变化、展开/收起、固定：尽量保留原键或同 ID，最后回落首项。
+    Keep,
+    /// 同一查询的迟到结果：用户已主动导航且目标消失时清空选择，防止回车误启动。
+    LateUpdate,
+    /// 列数变化：原格不可达时回落到同组最后一个仍可见的格子。
+    ColumnChange,
+    /// 清空查询回首页：优先恢复离开首页前记住的选择。
+    RestoreHome,
+}
+
+/// 启动器纯状态机；视图通过公开方法驱动并读取事件与几何。
+pub struct LauncherController {
+    data: LauncherData,
+    text: TextField,
+    theme: ThemeKind,
+    width: f32,
+    max_window_height: f32,
+    update_available: bool,
+    hide_shortcut: String,
+    expanded_recent: bool,
+    expanded_pinned: bool,
+    expanded_search: bool,
+    expanded_first: bool,
+    expanded_tools: bool,
+    selected: Option<String>,
+    home_selected: Option<String>,
+    user_navigated: bool,
+    hover_key: Option<String>,
+    context: Option<LauncherContext>,
+    launch_error: Option<LaunchError>,
+    brand_menu: Option<BrandMenuState>,
+    action_menu: Option<ActionMenuState>,
+    scroll_top: f32,
+    drag_hover: bool,
+    outbox: Vec<LauncherEvent>,
+}
+
+/// 启动器初始选项；默认 800 逻辑宽、暗色、最大高 640。
+#[derive(Clone, Debug)]
+pub struct LauncherOptions {
+    pub theme: ThemeKind,
+    pub width: f32,
+    pub max_window_height: f32,
+    pub update_available: bool,
+    pub hide_shortcut: String,
+}
+
+impl Default for LauncherOptions {
+    /// 使用与界面设计文档一致的默认值，演示与 P10 只需覆盖差异项。
+    fn default() -> Self {
+        Self {
+            theme: ThemeKind::Dark,
+            width: crate::theme::DEFAULT_WINDOW_WIDTH,
+            max_window_height: MAX_WINDOW_HEIGHT,
+            update_available: false,
+            hide_shortcut: "Alt+Space".to_owned(),
+        }
+    }
+}
+
+impl LauncherController {
+    /// 以宿主数据创建控制器并选中首个可见条目；状态机不发起任何搜索。
+    pub fn new(data: LauncherData, options: LauncherOptions) -> Self {
+        let mut controller = Self {
+            data,
+            text: TextField::default(),
+            theme: options.theme,
+            width: options.width.clamp(320.0, 2400.0),
+            max_window_height: options.max_window_height.max(MIN_WINDOW_HEIGHT),
+            update_available: options.update_available,
+            hide_shortcut: options.hide_shortcut,
+            expanded_recent: false,
+            expanded_pinned: false,
+            expanded_search: false,
+            expanded_first: false,
+            expanded_tools: false,
+            selected: None,
+            home_selected: None,
+            user_navigated: false,
+            hover_key: None,
+            context: None,
+            launch_error: None,
+            brand_menu: None,
+            action_menu: None,
+            scroll_top: 0.0,
+            drag_hover: false,
+            outbox: Vec::new(),
+        };
+        let groups = controller.build_groups();
+        let first = first_key(&groups);
+        controller.selected = first.clone();
+        controller.home_selected = first;
+        controller
+    }
+
+    /// 当前主题。
+    pub fn theme(&self) -> ThemeKind {
+        self.theme
+    }
+
+    /// 更新主题；仅改调色板，不改变选择与滚动位置。
+    pub fn set_theme(&mut self, theme: ThemeKind) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.close_menus();
+        }
+    }
+
+    /// 当前逻辑宽度。
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// 同步窗口宽度；列数变化时按原型规则重新截断分组并回落选择。
+    ///
+    /// 返回是否发生了变化（宽度或列数），视图据此安排一次高度同步。
+    pub fn set_width(&mut self, width: f32) -> bool {
+        let width = width.clamp(320.0, 2400.0);
+        if (width - self.width).abs() < 0.01 {
+            return false;
+        }
+        let previous_columns = columns_for_width(self.width);
+        let previous = self.selected_snapshot();
+        self.width = width;
+        let new_columns = columns_for_width(self.width);
+        if new_columns != previous_columns {
+            self.reconcile(previous.0, previous.1, ReconcileMode::ColumnChange);
+        }
+        true
+    }
+
+    /// 当前最大窗口高度（逻辑像素），适配器按工作区可用高度设置。
+    pub fn max_window_height(&self) -> f32 {
+        self.max_window_height
+    }
+
+    /// 设置最大窗口高度；内容超过时只滚动内容区。
+    pub fn set_max_window_height(&mut self, height: f32) {
+        self.max_window_height = height.max(MIN_WINDOW_HEIGHT);
+        self.clamp_scroll_to_layout();
+    }
+
+    /// 当前列数。
+    pub fn columns(&self) -> usize {
+        columns_for_width(self.width)
+    }
+
+    /// 隐藏窗口快捷键文案，显示在品牌菜单中。
+    pub fn hide_shortcut(&self) -> &str {
+        &self.hide_shortcut
+    }
+
+    /// 宿主热键配置变化时同步菜单文案；视图不自行注册快捷键。
+    pub fn set_hide_shortcut(&mut self, label: impl Into<String>) {
+        self.hide_shortcut = label.into();
+    }
+
+    /// 是否有可用更新；为真时品牌菜单“检查更新”显示提示圆点。
+    pub fn update_available(&self) -> bool {
+        self.update_available
+    }
+
+    /// 设置可用更新状态，供 P21 更新检查结果回填。
+    pub fn set_update_available(&mut self, available: bool) {
+        self.update_available = available;
+    }
+
+    /// 只读访问宿主数据。
+    pub fn data(&self) -> &LauncherData {
+        &self.data
+    }
+
+    /// 输入框文本（含输入法组合中的中间文本）。
+    pub fn query(&self) -> &str {
+        self.text.text()
+    }
+
+    /// 是否有输入法组合未提交。
+    pub fn is_composing(&self) -> bool {
+        self.text.is_composing()
+    }
+
+    /// 输入框字节选择范围；供输入法查询与绘制选区。
+    pub fn text_selection(&self) -> std::ops::Range<usize> {
+        self.text.selection()
+    }
+
+    /// 输入法组合区间（字节）；绘制时加下划线。
+    pub fn text_marked(&self) -> Option<std::ops::Range<usize>> {
+        self.text.marked()
+    }
+
+    /// 宿主数据更新：保留已有搜索回复（新数据未带搜索时），并按稳定 ID 保持选择。
+    pub fn set_data(&mut self, mut data: LauncherData) {
+        if data.search.is_none() {
+            data.search = self.data.search.take();
+        }
+        self.data = data;
+        let (key, id) = self.selected_snapshot();
+        self.reconcile(key, id, ReconcileMode::Keep);
+    }
+
+    /// 仅更新上下文可处理命令列表；宿主收到 `ContextChanged` 后调用。
+    pub fn set_context_matches(&mut self, matches: Vec<LauncherItem>) {
+        self.data.context_matches = matches;
+        let (key, id) = self.selected_snapshot();
+        self.reconcile(key, id, ReconcileMode::Keep);
+    }
+
+    /// 取走待发送给宿主的事件；视图与测试都在每次操作后调用，避免事件堆积。
+    pub fn take_events(&mut self) -> Vec<LauncherEvent> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// 当前选中条目的稳定键（`组:条目 ID`）。
+    pub fn selected_key(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// 鼠标悬停条目键；只由真实鼠标移动更新，方向键不会改动它。
+    pub fn hovered_key(&self) -> Option<&str> {
+        self.hover_key.as_deref()
+    }
+
+    /// 用户是否已用方向键/鼠标主动移动过选择；迟到结果依赖它判断能否清空选择。
+    pub fn has_user_navigated(&self) -> bool {
+        self.user_navigated
+    }
+
+    /// 当前滚动偏移（内容坐标，向下为正）。
+    pub fn scroll_top(&self) -> f32 {
+        self.scroll_top
+    }
+
+    /// 拖放悬停高亮状态；由视图文件拖入事件与超时清理维护。
+    pub fn is_drag_hover(&self) -> bool {
+        self.drag_hover
+    }
+
+    /// 设置拖放悬停高亮。
+    pub fn set_drag_hover(&mut self, hover: bool) {
+        self.drag_hover = hover;
+    }
+
+    /// 当前上下文标签。
+    pub fn context(&self) -> Option<&LauncherContext> {
+        self.context.as_ref()
+    }
+
+    /// 当前启动失败提示。
+    pub fn launch_error(&self) -> Option<&LaunchError> {
+        self.launch_error.as_ref()
+    }
+
+    /// 当前是否处于首页模式（无查询内容、无上下文）。
+    pub fn is_home_mode(&self) -> bool {
+        self.context.is_none() && self.text.text().trim().is_empty()
+    }
+
+    /// 正在等待宿主回填搜索结果（查询非空且没有对应结果）。
+    pub fn awaiting_search(&self) -> bool {
+        !self.is_home_mode() && self.context.is_none() && self.data.search.is_none()
+    }
+
+    /// 品牌菜单状态。
+    pub fn brand_menu(&self) -> Option<&BrandMenuState> {
+        self.brand_menu.as_ref()
+    }
+
+    /// 当前项操作菜单状态。
+    pub fn action_menu(&self) -> Option<&ActionMenuState> {
+        self.action_menu.as_ref()
+    }
+
+    /// 当前展开状态：最近使用。
+    pub fn expanded_recent(&self) -> bool {
+        self.expanded_recent
+    }
+
+    /// 当前展开状态：已固定。
+    pub fn expanded_pinned(&self) -> bool {
+        self.expanded_pinned
+    }
+
+    /// 当前展开状态：搜索结果。
+    pub fn expanded_search(&self) -> bool {
+        self.expanded_search
+    }
+
+    // ---------------------------------------------------------------------
+    // 分组构建
+    // ---------------------------------------------------------------------
+
+    /// 按当前查询、上下文与展开状态构建可见分组；这是列表与布局的唯一数据来源。
+    pub fn build_groups(&self) -> Vec<GroupRender> {
+        let mut groups = Vec::new();
+        if self.context.is_some() {
+            let rows = dedupe_rows(
+                self.data
+                    .context_matches
+                    .iter()
+                    .map(|item| (item.clone(), Vec::new())),
+            );
+            add_group(
+                &mut groups,
+                GroupKind::Context,
+                Some("本地处理"),
+                rows,
+                None,
+                false,
+                false,
+            );
+            return groups;
+        }
+        let query = self.text.text().trim();
+        if !query.is_empty() {
+            let Some(outcome) = self
+                .data
+                .search
+                .as_ref()
+                .filter(|outcome| outcome.query == query)
+            else {
+                return groups;
+            };
+            if let Some(instant) = &outcome.instant {
+                let key = format!("{}:instant", GroupKind::Instant.key());
+                groups.push(GroupRender {
+                    kind: GroupKind::Instant,
+                    key: GroupKind::Instant.key(),
+                    title: GroupKind::Instant.title(),
+                    subtitle: None,
+                    action: None,
+                    items: vec![RenderedItem {
+                        key,
+                        group: GroupKind::Instant,
+                        item: instant.open.clone(),
+                        highlights: Vec::new(),
+                        instant: Some(instant.clone()),
+                    }],
+                    total: 1,
+                });
+            }
+            let results: Vec<(LauncherItem, Vec<TextHighlight>)> = outcome
+                .results
+                .iter()
+                .map(|hit| {
+                    let highlights = if hit.highlights.is_empty() {
+                        hit.item.highlights.clone()
+                    } else {
+                        hit.highlights.clone()
+                    };
+                    (hit.item.clone(), highlights)
+                })
+                .collect();
+            let columns = self.columns();
+            let multiple = dedupe_count(&results) > 1;
+            add_group(
+                &mut groups,
+                GroupKind::Results,
+                multiple.then_some("应用与系统入口"),
+                results,
+                Some(two_line_capacity(columns)),
+                self.expanded_search,
+                false,
+            );
+            let matches = dedupe_rows(
+                outcome
+                    .matches
+                    .iter()
+                    .map(|item| (item.clone(), Vec::new())),
+            );
+            add_group(
+                &mut groups,
+                GroupKind::Matches,
+                Some("可直接处理当前输入"),
+                matches,
+                None,
+                false,
+                false,
+            );
+            return groups;
+        }
+        // 首页
+        let columns = self.columns();
+        if self.data.first_run {
+            let suggested = dedupe_rows(
+                self.data
+                    .suggested
+                    .iter()
+                    .map(|item| (item.clone(), Vec::new())),
+            );
+            add_group(
+                &mut groups,
+                GroupKind::First,
+                Some("推荐入口"),
+                suggested,
+                Some(columns),
+                self.expanded_first,
+                false,
+            );
+            let tools = dedupe_rows(
+                self.data
+                    .discovered_tools
+                    .iter()
+                    .map(|item| (item.clone(), Vec::new())),
+            );
+            add_group(
+                &mut groups,
+                GroupKind::Tools,
+                Some("已在本机发现"),
+                tools,
+                Some(columns),
+                self.expanded_tools,
+                false,
+            );
+            return groups;
+        }
+        let recent = dedupe_rows(
+            self.data
+                .recent
+                .iter()
+                .map(|item| (item.clone(), Vec::new())),
+        );
+        add_group(
+            &mut groups,
+            GroupKind::Recent,
+            None,
+            recent,
+            Some(two_line_capacity(columns)),
+            self.expanded_recent,
+            false,
+        );
+        let pinned = dedupe_rows(
+            self.data
+                .pinned
+                .iter()
+                .map(|item| (item.clone(), Vec::new())),
+        );
+        add_group(
+            &mut groups,
+            GroupKind::Pinned,
+            None,
+            pinned,
+            Some(columns),
+            self.expanded_pinned,
+            true,
+        );
+        groups
+    }
+
+    /// 当前可见条目快照（键、分组、ID、标题），供测试与验收报告核对渲染数据源。
+    pub fn visible_items(&self) -> Vec<crate::model::VisibleItem> {
+        self.build_groups()
+            .into_iter()
+            .flat_map(|group| {
+                group
+                    .items
+                    .into_iter()
+                    .map(move |item| crate::model::VisibleItem {
+                        key: item.key,
+                        group: group.key.to_owned(),
+                        item_id: item.item.id,
+                        title: item.item.title,
+                    })
+            })
+            .collect()
+    }
+
+    /// 按当前状态计算整窗与内容布局。
+    pub fn layout(&self) -> LauncherLayout {
+        let groups = self.build_groups();
+        self.layout_for(&groups)
+    }
+
+    /// 使用已构建的分组计算布局，避免视图在同一次渲染中重复构建分组。
+    pub fn layout_for(&self, groups: &[GroupRender]) -> LauncherLayout {
+        let width = self.width.max(320.0);
+        let columns = columns_for_width(width);
+        let content_width = (width - 2.0 * CONTENT_PAD_X).max(120.0);
+        let cell_width = content_width / columns as f32;
+        let mut y = 0.0f32;
+        let notice = if self.launch_error.is_some() {
+            let rect = RectF::new(CONTENT_PAD_X, y, content_width, NOTICE_HEIGHT);
+            y += NOTICE_HEIGHT + NOTICE_GAP;
+            Some(rect)
+        } else {
+            None
+        };
+        let first_note = self.data.first_run && self.is_home_mode() && !groups.is_empty();
+        if first_note {
+            y += FIRST_NOTE_HEIGHT;
+        }
+        let empty_kind = self.empty_kind(groups);
+        let mut empty_rect = None;
+        if let Some(kind) = empty_kind {
+            let height = if kind == EmptyKind::SearchPending {
+                96.0
+            } else {
+                EMPTY_STATE_HEIGHT
+            };
+            empty_rect = Some(RectF::new(CONTENT_PAD_X, y, content_width, height));
+            y += height;
+        }
+        let mut laid_groups = Vec::with_capacity(groups.len());
+        for (index, group) in groups.iter().enumerate() {
+            if index > 0 {
+                y += GROUP_GAP;
+            }
+            let head = RectF::new(CONTENT_PAD_X + 2.0, y + 3.0, content_width - 4.0, 24.0);
+            y += GROUP_HEAD_HEIGHT;
+            let mut items = Vec::with_capacity(group.items.len());
+            if group.kind == GroupKind::Instant {
+                for item in &group.items {
+                    items.push(ItemRect {
+                        key: item.key.clone(),
+                        rect: RectF::new(CONTENT_PAD_X, y, content_width, INSTANT_ROW_HEIGHT),
+                    });
+                    y += INSTANT_ROW_HEIGHT;
+                }
+            } else {
+                let rows = group.items.len().div_ceil(columns);
+                for (item_index, item) in group.items.iter().enumerate() {
+                    let row = item_index / columns;
+                    let column = item_index % columns;
+                    items.push(ItemRect {
+                        key: item.key.clone(),
+                        rect: RectF::new(
+                            CONTENT_PAD_X + column as f32 * cell_width,
+                            y + row as f32 * CELL_HEIGHT,
+                            cell_width,
+                            CELL_HEIGHT,
+                        ),
+                    });
+                }
+                y += rows as f32 * CELL_HEIGHT;
+            }
+            laid_groups.push(GroupLayout {
+                kind: group.kind,
+                head,
+                items,
+            });
+        }
+        y += CONTENT_PAD_BOTTOM;
+        let content_height = y.max(1.0);
+        let chips_height = if self.context.is_some() {
+            CHIPS_HEIGHT
+        } else {
+            0.0
+        };
+        let viewport_y = TOPBAR_HEIGHT + chips_height;
+        let max_viewport = (self.max_window_height - viewport_y).max(140.0);
+        let viewport_height = content_height.min(max_viewport);
+        let max_scroll = (content_height - viewport_height).max(0.0);
+        let scroll_top = self.scroll_top.clamp(0.0, max_scroll);
+        let height = (viewport_y + viewport_height).max(MIN_WINDOW_HEIGHT);
+        LauncherLayout {
+            width,
+            height,
+            columns,
+            content_width,
+            content_height,
+            chips_height,
+            viewport_y,
+            viewport_height,
+            scroll_top,
+            first_note,
+            notice,
+            empty_kind,
+            empty_rect,
+            groups: laid_groups,
+        }
+    }
+
+    /// 计算空态类型；有分组时为空。查询非空且没有对应结果时为搜索中。
+    fn empty_kind(&self, groups: &[GroupRender]) -> Option<EmptyKind> {
+        if !groups.is_empty() {
+            return None;
+        }
+        if self.context.is_some() {
+            return Some(EmptyKind::NoContextMatch);
+        }
+        let query = self.text.text().trim();
+        if !query.is_empty() {
+            return Some(match &self.data.search {
+                Some(outcome) if outcome.query == query => EmptyKind::NoResults,
+                _ => EmptyKind::SearchPending,
+            });
+        }
+        Some(EmptyKind::HomeEmpty)
+    }
+
+    // ---------------------------------------------------------------------
+    // 选择与滚动
+    // ---------------------------------------------------------------------
+
+    /// 记录当前选择键与条目 ID，供重建分组后的保持策略使用。
+    fn selected_snapshot(&self) -> (Option<String>, Option<String>) {
+        let key = self.selected.clone();
+        let id = key
+            .as_ref()
+            .and_then(|key| key_item_id(key).map(str::to_owned));
+        (key, id)
+    }
+
+    /// 按策略重建分组并恢复/清空选择；首页模式下同步记住首页选择。
+    fn reconcile(
+        &mut self,
+        prev_key: Option<String>,
+        prev_id: Option<String>,
+        mode: ReconcileMode,
+    ) {
+        let groups = self.build_groups();
+        let keys: Vec<String> = groups
+            .iter()
+            .flat_map(|group| group.items.iter().map(|item| item.key.clone()))
+            .collect();
+        let chosen = match mode {
+            ReconcileMode::Keep | ReconcileMode::LateUpdate => {
+                if let Some(key) = prev_key.as_ref().filter(|key| keys.contains(key)) {
+                    Some(key.clone())
+                } else if let Some(id) = prev_id.as_ref()
+                    && let Some(key) = keys
+                        .iter()
+                        .find(|key| key_item_id(key).is_some_and(|candidate| candidate == id))
+                {
+                    Some(key.clone())
+                } else if mode == ReconcileMode::LateUpdate && self.user_navigated {
+                    None
+                } else {
+                    keys.first().cloned()
+                }
+            }
+            ReconcileMode::ColumnChange => {
+                if let Some(key) = prev_key.as_ref().filter(|key| keys.contains(key)) {
+                    Some(key.clone())
+                } else if let Some(prefix) = prev_key
+                    .as_ref()
+                    .and_then(|key| key.split_once(':').map(|(prefix, _)| prefix))
+                {
+                    let prefix_colon = format!("{prefix}:");
+                    keys.iter()
+                        .rev()
+                        .find(|key| key.starts_with(&prefix_colon))
+                        .cloned()
+                        .or_else(|| keys.first().cloned())
+                } else {
+                    keys.first().cloned()
+                }
+            }
+            ReconcileMode::RestoreHome => {
+                if let Some(home) = self.home_selected.as_ref().filter(|key| keys.contains(key)) {
+                    Some(home.clone())
+                } else {
+                    keys.first().cloned()
+                }
+            }
+        };
+        self.selected = chosen;
+        if self.is_home_mode() {
+            self.home_selected = self.selected.clone();
+        }
+        if let Some(hover) = &self.hover_key
+            && !keys.contains(hover)
+        {
+            self.hover_key = None;
+        }
+        self.clamp_scroll_to_layout();
+        // 展开/收起、列数变化或迟到结果可能让选中项移出视口：保持选中可见，
+        // 但滚动只影响内容区，顶部输入区与窗口上缘不动。
+        let selected = self.selected.clone();
+        self.ensure_visible(selected.as_deref());
+    }
+
+    /// 选中指定键；不存在时返回 false。首页模式下同步更新记住的首页选择。
+    pub fn select_key(&mut self, key: &str) -> bool {
+        let groups = self.build_groups();
+        let exists = groups
+            .iter()
+            .any(|group| group.items.iter().any(|item| item.key == key));
+        if !exists {
+            return false;
+        }
+        self.selected = Some(key.to_owned());
+        if self.is_home_mode() {
+            self.home_selected = self.selected.clone();
+        }
+        self.ensure_visible(Some(key));
+        true
+    }
+
+    /// 鼠标悬停到条目（真实指针移动）；`None` 清除悬停。
+    pub fn set_hover(&mut self, key: Option<String>) {
+        self.hover_key = key;
+    }
+
+    /// 方向键二维导航：按当前布局矩形寻找最接近的有效格，支持跨组与末行不足。
+    ///
+    /// 返回是否移动了选择；没有当前选择时选中首项（与原型一致），便于迟到结果
+    /// 清空选择后重新进入网格。
+    pub fn move_selection(&mut self, direction: MoveDirection) -> bool {
+        let groups = self.build_groups();
+        let layout = self.layout_for(&groups);
+        let items: Vec<&ItemRect> = layout
+            .groups
+            .iter()
+            .flat_map(|group| group.items.iter())
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        let Some(current_key) = self.selected.as_deref() else {
+            self.select_key(&items[0].key);
+            self.user_navigated = true;
+            return true;
+        };
+        let Some(current) = layout.item_rect(current_key) else {
+            self.select_key(&items[0].key);
+            self.user_navigated = true;
+            return true;
+        };
+        let current_x = current.center_x();
+        let current_y = current.center_y();
+        let mut best: Option<(&str, f32)> = None;
+        for item in items {
+            if item.key == current_key {
+                continue;
+            }
+            let rect = item.rect;
+            let x = rect.center_x();
+            let y = rect.center_y();
+            let score = match direction {
+                MoveDirection::Right
+                    if x > current.right() - 2.0
+                        && (y - current_y).abs() < current.height / 2.0 + 2.0 =>
+                {
+                    Some(x - current.right())
+                }
+                MoveDirection::Left
+                    if x < current.x + 2.0
+                        && (y - current_y).abs() < current.height / 2.0 + 2.0 =>
+                {
+                    Some(current.x - x)
+                }
+                MoveDirection::Down if rect.y >= current.bottom() - 2.0 => {
+                    Some((y - current_y) * 10.0 + (x - current_x).abs())
+                }
+                MoveDirection::Up if rect.bottom() <= current.y + 2.0 => {
+                    Some((current_y - y) * 10.0 + (x - current_x).abs())
+                }
+                _ => None,
+            };
+            if let Some(score) = score
+                && best.is_none_or(|(_, best_score)| score < best_score)
+            {
+                best = Some((&item.key, score));
+            }
+        }
+        if let Some((key, _)) = best {
+            self.selected = Some(key.to_owned());
+            self.user_navigated = true;
+            if self.is_home_mode() {
+                self.home_selected = self.selected.clone();
+            }
+            self.ensure_visible(Some(key));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 把选中项滚动到可视区，保留 6px 余量；没有选择时不动滚动位置。
+    fn ensure_visible(&mut self, key: Option<&str>) {
+        let Some(key) = key else {
+            return;
+        };
+        let layout = self.layout();
+        let Some(rect) = layout.item_rect(key) else {
+            return;
+        };
+        let viewport = layout.viewport_height;
+        let max_scroll = (layout.content_height - viewport).max(0.0);
+        let mut scroll = layout.scroll_top;
+        if rect.y < scroll + 4.0 {
+            scroll = rect.y - 6.0;
+        } else if rect.bottom() > scroll + viewport - 4.0 {
+            scroll = rect.bottom() - viewport + 6.0;
+        }
+        self.scroll_top = scroll.clamp(0.0, max_scroll);
+    }
+
+    /// 将滚动偏移夹紧到当前内容允许范围，内容缩短或窗口变高后不回落到空白。
+    fn clamp_scroll_to_layout(&mut self) {
+        let layout = self.layout();
+        let max_scroll = (layout.content_height - layout.viewport_height).max(0.0);
+        self.scroll_top = self.scroll_top.clamp(0.0, max_scroll);
+    }
+
+    /// 鼠标滚轮滚动：`delta_y` 为正向下滚，返回是否实际变化。
+    pub fn scroll_by(&mut self, delta_y: f32) -> bool {
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return false;
+        }
+        let layout = self.layout();
+        let max_scroll = (layout.content_height - layout.viewport_height).max(0.0);
+        let next = (self.scroll_top + delta_y).clamp(0.0, max_scroll);
+        if (next - self.scroll_top).abs() > 0.01 {
+            self.scroll_top = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 滚动到顶部（内容切换、错误提示出现时使用）。
+    fn reset_scroll(&mut self) {
+        self.scroll_top = 0.0;
+    }
+
+    // ---------------------------------------------------------------------
+    // 文本输入与输入法
+    // ---------------------------------------------------------------------
+
+    /// 直接替换输入文本（宿主预填、演示场景与测试）；等价于一次完整提交。
+    pub fn set_query_text(&mut self, query: &str) -> bool {
+        if self.text.text() == query {
+            return false;
+        }
+        let changed = self.text.set_text(query);
+        if changed {
+            self.after_text_changed();
+        }
+        changed
+    }
+
+    /// 清空按钮与空首页 Esc 共用：清空文本、上下文、错误与搜索展开，恢复首页选择。
+    pub fn clear_input(&mut self) {
+        let had_text = !self.text.text().is_empty();
+        let had_context = self.context.is_some();
+        if !had_text && !had_context {
+            return;
+        }
+        self.text.clear();
+        self.context = None;
+        self.data.search = None;
+        self.launch_error = None;
+        self.expanded_search = false;
+        self.user_navigated = false;
+        self.hover_key = None;
+        self.action_menu = None;
+        self.brand_menu = None;
+        self.reset_scroll();
+        if had_context {
+            self.outbox
+                .push(LauncherEvent::ContextChanged { context: None });
+        }
+        if had_text {
+            self.outbox.push(LauncherEvent::QueryChanged {
+                query: String::new(),
+            });
+        }
+        self.reconcile(None, None, ReconcileMode::RestoreHome);
+    }
+
+    /// 文本变化后的统一状态迁移：清空旧搜索、上下文与错误，重置展开与滚动。
+    fn after_text_changed(&mut self) {
+        if self.context.take().is_some() {
+            self.outbox
+                .push(LauncherEvent::ContextChanged { context: None });
+        }
+        self.data.search = None;
+        self.launch_error = None;
+        self.expanded_search = false;
+        self.user_navigated = false;
+        self.hover_key = None;
+        self.brand_menu = None;
+        self.action_menu = None;
+        self.reset_scroll();
+        let query = self.text.text().trim().to_owned();
+        if query.is_empty() {
+            self.reconcile(None, None, ReconcileMode::RestoreHome);
+        } else {
+            // 结果未回填前不保留旧选择，避免回车误执行旧条目。
+            self.selected = None;
+        }
+        self.outbox.push(LauncherEvent::QueryChanged {
+            query: self.text.text().to_owned(),
+        });
+    }
+
+    /// 文本提交（WM_CHAR 或合成测试按键）：`range_utf16` 为空时替换选区或组合区。
+    ///
+    /// 组合结束（`was_composing`）或文本实际变化都会触发一次查询变更；
+    /// 菜单打开时返回 `false` 表示忽略该次输入，避免真实 Windows 上菜单期间
+    /// 仍到达的 WM_CHAR 改写查询。
+    pub fn ime_replace_text(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+    ) -> bool {
+        if self.brand_menu.is_some() || self.action_menu.is_some() {
+            return false;
+        }
+        let outcome = self.text.replace_text_in_range(range_utf16, new_text);
+        if outcome.text_changed || outcome.composition_ended {
+            self.after_text_changed();
+            true
+        } else {
+            outcome.caret_moved
+        }
+    }
+
+    /// 输入法组合更新：只更新显示文本与组合区间，不触发搜索，直到提交或取消。
+    pub fn ime_replace_and_mark(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        selected_range_utf16: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        if self.brand_menu.is_some() || self.action_menu.is_some() {
+            return false;
+        }
+        let was_composing = self.text.is_composing();
+        let outcome =
+            self.text
+                .replace_and_mark_text_in_range(range_utf16, new_text, selected_range_utf16);
+        if new_text.is_empty() && was_composing {
+            // IME 取消组合：移除预编辑文本；若文本因此变化则按普通变更处理。
+            if outcome.text_changed {
+                self.after_text_changed();
+            }
+            return true;
+        }
+        true
+    }
+
+    /// 输入法结束组合但保留预编辑文本（某些平台只调用 unmark）。
+    pub fn ime_unmark(&mut self) -> bool {
+        if self.brand_menu.is_some() || self.action_menu.is_some() {
+            return false;
+        }
+        if self.text.unmark_text() {
+            self.after_text_changed();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 平台文本范围查询（UTF-16）；由视图的 `EntityInputHandler` 转发。
+    pub fn ime_text_for_range(
+        &self,
+        range_utf16: std::ops::Range<usize>,
+    ) -> (String, std::ops::Range<usize>) {
+        self.text.text_for_range(range_utf16)
+    }
+
+    /// 平台选区查询（UTF-16）。
+    pub fn ime_selected_range(&self) -> std::ops::Range<usize> {
+        self.text.selection_utf16()
+    }
+
+    /// 平台组合区查询（UTF-16）。
+    pub fn ime_marked_range(&self) -> Option<std::ops::Range<usize>> {
+        self.text.marked_range_utf16()
+    }
+
+    /// 平台文本总长（UTF-16）。
+    pub fn ime_text_length(&self) -> usize {
+        self.text.text_utf16_len()
+    }
+
+    // ---------------------------------------------------------------------
+    // 搜索、上下文与展开
+    // ---------------------------------------------------------------------
+
+    /// 回填宿主搜索结果；查询不匹配（旧查询迟到回复）直接丢弃并返回 false。
+    ///
+    /// 同一查询的结果更新按稳定 ID 保持选中；用户已主动导航且原目标消失时清空选择，
+    /// 防止迟到重排导致回车误启动。不会抢走输入焦点或改动输入文本。
+    pub fn set_search_outcome(&mut self, outcome: SearchOutcome) -> bool {
+        let query = self.text.text().trim();
+        if query.is_empty() || outcome.query != query {
+            return false;
+        }
+        self.data.search = Some(outcome);
+        let (key, id) = self.selected_snapshot();
+        self.reconcile(key, id, ReconcileMode::LateUpdate);
+        true
+    }
+
+    /// 设置上下文标签：清空查询、搜索与错误，选中项待宿主回填可处理命令后落到首项。
+    pub fn set_context(&mut self, context: LauncherContext) {
+        let had_text = !self.text.text().is_empty();
+        self.text.clear();
+        self.context = Some(context);
+        self.data.search = None;
+        self.launch_error = None;
+        self.expanded_search = false;
+        self.user_navigated = false;
+        self.hover_key = None;
+        self.brand_menu = None;
+        self.action_menu = None;
+        self.selected = None;
+        self.reset_scroll();
+        if had_text {
+            self.outbox.push(LauncherEvent::QueryChanged {
+                query: String::new(),
+            });
+        }
+        self.outbox.push(LauncherEvent::ContextChanged {
+            context: self.context.clone(),
+        });
+    }
+
+    /// 移除上下文标签并回到首页；选中项恢复为记住的首页选择。
+    pub fn clear_context(&mut self) {
+        if self.context.take().is_some() {
+            self.action_menu = None;
+            self.brand_menu = None;
+            self.reset_scroll();
+            self.outbox
+                .push(LauncherEvent::ContextChanged { context: None });
+            self.reconcile(None, None, ReconcileMode::RestoreHome);
+        }
+    }
+
+    /// 切换分组展开/收起（最近使用、已固定、搜索结果、首次启动两组）。
+    pub fn toggle_group(&mut self, kind: GroupKind) -> bool {
+        match kind {
+            GroupKind::Recent => self.expanded_recent = !self.expanded_recent,
+            GroupKind::Pinned => self.expanded_pinned = !self.expanded_pinned,
+            GroupKind::Results => self.expanded_search = !self.expanded_search,
+            GroupKind::First => self.expanded_first = !self.expanded_first,
+            GroupKind::Tools => self.expanded_tools = !self.expanded_tools,
+            _ => return false,
+        }
+        let (key, id) = self.selected_snapshot();
+        self.reconcile(key, id, ReconcileMode::Keep);
+        true
+    }
+
+    // ---------------------------------------------------------------------
+    // 错误回退
+    // ---------------------------------------------------------------------
+
+    /// 宿主启动条目失败时调用：保留当前界面并在内容顶部显示可恢复错误卡。
+    pub fn show_launch_error(&mut self, item_id: impl Into<String>, reason: impl Into<String>) {
+        let item_id = item_id.into();
+        let title = self
+            .build_groups()
+            .into_iter()
+            .flat_map(|group| group.items)
+            .find(|item| item.item.id == item_id)
+            .map(|item| item.item.title)
+            .or_else(|| {
+                self.data
+                    .recent
+                    .iter()
+                    .chain(self.data.pinned.iter())
+                    .find(|item| item.id == item_id)
+                    .map(|item| item.title.clone())
+            })
+            .unwrap_or_else(|| item_id.clone());
+        self.launch_error = Some(LaunchError {
+            item_id,
+            title,
+            reason: reason.into(),
+        });
+        self.action_menu = None;
+        self.brand_menu = None;
+        self.reset_scroll();
+    }
+
+    /// 清除启动失败提示（下一次输入、执行成功或宿主确认后调用）。
+    pub fn clear_launch_error(&mut self) {
+        self.launch_error = None;
+        self.clamp_scroll_to_layout();
+    }
+
+    /// 点击错误卡“重试”：发出重试意图，保留错误提示直到宿主回填新结果。
+    pub fn retry_launch(&mut self) {
+        if let Some(error) = &self.launch_error {
+            self.outbox.push(LauncherEvent::RetryLaunch {
+                item_id: error.item_id.clone(),
+            });
+        }
+    }
+
+    /// 点击错误卡“重新扫描”：乐观清除提示并通知宿主清理失效入口。
+    pub fn rescan_after_failure(&mut self) {
+        if let Some(error) = self.launch_error.take() {
+            self.outbox.push(LauncherEvent::RescanRequested {
+                failed_item_id: Some(error.item_id),
+            });
+            self.clamp_scroll_to_layout();
+        }
+    }
+
+    /// 点击错误卡“查看诊断”：把诊断请求交给宿主/桌面层，不在视图内收集系统信息。
+    pub fn diagnose(&mut self) {
+        self.outbox.push(LauncherEvent::Diagnose {
+            item_id: self
+                .launch_error
+                .as_ref()
+                .map(|error| error.item_id.clone()),
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // 菜单
+    // ---------------------------------------------------------------------
+
+    /// 打开右上角品牌菜单并高亮第一项；同时关闭当前项操作菜单。
+    pub fn open_brand_menu(&mut self) -> bool {
+        self.action_menu = None;
+        self.brand_menu = Some(BrandMenuState { active: 0 });
+        true
+    }
+
+    /// 关闭品牌菜单。
+    pub fn close_brand_menu(&mut self) {
+        self.brand_menu = None;
+    }
+
+    /// 关闭两个菜单（重置或执行动作前调用）。
+    fn close_menus(&mut self) {
+        self.brand_menu = None;
+        self.action_menu = None;
+    }
+
+    /// 品牌菜单项列表；顺序与原型一致（插件中心、设置、检查更新、隐藏、退出）。
+    pub fn brand_menu_entries(&self) -> Vec<MenuEntryView<BrandMenuAction>> {
+        vec![
+            MenuEntryView {
+                action: BrandMenuAction::PluginCenter,
+                label: "插件中心".to_owned(),
+                icon: "sparkle",
+                shortcut: None,
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: true,
+            },
+            MenuEntryView {
+                action: BrandMenuAction::Settings,
+                label: "设置".to_owned(),
+                icon: "gear",
+                shortcut: Some("Ctrl ,".to_owned()),
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: true,
+            },
+            MenuEntryView {
+                action: BrandMenuAction::CheckUpdates,
+                label: "检查更新".to_owned(),
+                icon: "update",
+                shortcut: (!self.update_available).then(|| "最新".to_owned()),
+                danger: false,
+                dot: self.update_available,
+                separator_before: false,
+                enabled: true,
+            },
+            MenuEntryView {
+                action: BrandMenuAction::Hide,
+                label: "隐藏窗口".to_owned(),
+                icon: "eye-off",
+                shortcut: Some(self.hide_shortcut.clone()),
+                danger: false,
+                dot: false,
+                separator_before: true,
+                enabled: true,
+            },
+            MenuEntryView {
+                action: BrandMenuAction::Quit,
+                label: "退出 Runba".to_owned(),
+                icon: "power",
+                shortcut: None,
+                danger: true,
+                dot: false,
+                separator_before: false,
+                enabled: true,
+            },
+        ]
+    }
+
+    /// 品牌菜单浮层在窗口中的逻辑矩形；固定在右上角，与原型 `.menu-pop` 一致。
+    pub fn brand_menu_placement(&self) -> MenuPlacement {
+        let entries = self.brand_menu_entries();
+        let height = BRAND_MENU_PAD * 2.0
+            + BRAND_MENU_LABEL_H
+            + entries.len() as f32 * BRAND_MENU_ITEM_H
+            + BRAND_MENU_SEP_H;
+        let width = BRAND_MENU_WIDTH;
+        MenuPlacement {
+            left: (self.width - BRAND_MENU_RIGHT - width).max(12.0),
+            top: BRAND_MENU_TOP,
+            width,
+            height,
+        }
+    }
+
+    /// 在品牌菜单内上下移动高亮项（循环）。
+    pub fn brand_menu_move(&mut self, delta: i32) -> bool {
+        let count = self.brand_menu_entries().len();
+        let Some(menu) = self.brand_menu.as_mut() else {
+            return false;
+        };
+        if count == 0 {
+            return false;
+        }
+        menu.active = wrap_index(menu.active, delta, count);
+        true
+    }
+
+    /// 激活品牌菜单当前高亮项。
+    pub fn brand_menu_activate_active(&mut self) -> bool {
+        let Some(active) = self.brand_menu.as_ref().map(|menu| menu.active) else {
+            return false;
+        };
+        let entries = self.brand_menu_entries();
+        let Some(entry) = entries.get(active).cloned() else {
+            return false;
+        };
+        self.activate_brand_action(entry.action)
+    }
+
+    /// 执行品牌菜单动作：先关闭菜单，再发出对应宿主事件。
+    pub fn activate_brand_action(&mut self, action: BrandMenuAction) -> bool {
+        let Some(active) = self.brand_menu.as_ref().map(|menu| menu.active) else {
+            return false;
+        };
+        let entries = self.brand_menu_entries();
+        if entries
+            .get(active)
+            .is_none_or(|entry| entry.action != action)
+        {
+            return false;
+        }
+        self.brand_menu = None;
+        match action {
+            BrandMenuAction::PluginCenter => self
+                .outbox
+                .push(LauncherEvent::OpenPluginCenter { query: None }),
+            BrandMenuAction::Settings => self.outbox.push(LauncherEvent::OpenSettings),
+            BrandMenuAction::CheckUpdates => self.outbox.push(LauncherEvent::CheckUpdates),
+            BrandMenuAction::Hide => self.outbox.push(LauncherEvent::HideRequested),
+            BrandMenuAction::Quit => self.outbox.push(LauncherEvent::QuitRequested),
+        }
+        true
+    }
+
+    /// 点击品牌菜单第 `index` 项；仅在一项被激活时保持与键盘一致的行为。
+    pub fn brand_menu_click(&mut self, index: usize) -> bool {
+        let entries = self.brand_menu_entries();
+        let Some(entry) = entries.get(index) else {
+            return false;
+        };
+        let Some(menu) = self.brand_menu.as_mut() else {
+            return false;
+        };
+        menu.active = index;
+        let action = entry.action;
+        self.activate_brand_action(action)
+    }
+
+    /// 为当前选中项打开操作菜单（Ctrl+K）；没有选择时返回 false。
+    pub fn open_item_menu_for_selected(&mut self) -> bool {
+        let Some(key) = self.selected.clone() else {
+            return false;
+        };
+        self.open_item_menu_at(&key)
+    }
+
+    /// 为指定条目打开操作菜单（右键点击）；锚定该条目所在格并夹紧在窗口内。
+    pub fn open_item_menu_at(&mut self, key: &str) -> bool {
+        let groups = self.build_groups();
+        let Some(item) = groups
+            .iter()
+            .flat_map(|group| group.items.iter())
+            .find(|item| item.key == key)
+        else {
+            return false;
+        };
+        let layout = self.layout_for(&groups);
+        let Some(anchor) = layout.item_window_rect(key) else {
+            return false;
+        };
+        let entries = self.item_menu_entries_for(&item.item);
+        let height =
+            ACTION_MENU_PAD * 2.0 + ACTION_MENU_LABEL_H + entries.len() as f32 * ACTION_MENU_ITEM_H;
+        let width = ACTION_MENU_WIDTH;
+        let window_height = layout.height.max(height + 24.0);
+        let left =
+            (anchor.center_x() - width / 2.0).clamp(12.0, (self.width - width - 12.0).max(12.0));
+        let below = anchor.bottom() + 8.0;
+        let top = if below + height > window_height - 12.0 {
+            (anchor.y - height - 8.0).max(12.0)
+        } else {
+            below
+        };
+        let top = top.min((window_height - height - 12.0).max(12.0));
+        self.brand_menu = None;
+        self.action_menu = Some(ActionMenuState {
+            target_key: key.to_owned(),
+            active: 0,
+            placement: MenuPlacement {
+                left,
+                top,
+                width,
+                height,
+            },
+        });
+        true
+    }
+
+    /// 关闭当前项操作菜单（不执行动作）。
+    pub fn close_item_menu(&mut self) {
+        self.action_menu = None;
+    }
+
+    /// 当前项操作菜单的条目（针对打开菜单时绑定的目标条目，而非之后移动的选择）。
+    pub fn item_menu_entries(&self) -> Vec<MenuEntryView<ItemMenuAction>> {
+        let Some(menu) = &self.action_menu else {
+            return Vec::new();
+        };
+        let Some(item) = self.find_item_by_key(&menu.target_key) else {
+            return Vec::new();
+        };
+        self.item_menu_entries_for(&item)
+    }
+
+    /// 为条目生成六项操作菜单；禁用项保留位置但不可执行，与原型一致。
+    fn item_menu_entries_for(&self, item: &LauncherItem) -> Vec<MenuEntryView<ItemMenuAction>> {
+        let pinned = self.data.pinned.iter().any(|pinned| pinned.id == item.id);
+        let in_recent = self.data.recent.iter().any(|recent| recent.id == item.id);
+        let is_plugin_like = item.source == ItemSource::Plugin || item.kind == ItemKind::Command;
+        let has_reveal = item.target.is_some() && !is_plugin_like;
+        vec![
+            MenuEntryView {
+                action: ItemMenuAction::Open,
+                label: "打开".to_owned(),
+                icon: "external",
+                shortcut: None,
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: true,
+            },
+            MenuEntryView {
+                action: ItemMenuAction::CopyTarget,
+                label: if is_plugin_like {
+                    "复制插件 ID".to_owned()
+                } else {
+                    "复制路径".to_owned()
+                },
+                icon: "copy",
+                shortcut: None,
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: item.target.is_some(),
+            },
+            MenuEntryView {
+                action: ItemMenuAction::TogglePin,
+                label: if pinned {
+                    "取消固定".to_owned()
+                } else {
+                    "固定到首页".to_owned()
+                },
+                icon: "pin",
+                shortcut: None,
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: true,
+            },
+            MenuEntryView {
+                action: ItemMenuAction::SetShortcut,
+                label: "设置独立快捷键…".to_owned(),
+                icon: "keyboard",
+                shortcut: None,
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: true,
+            },
+            MenuEntryView {
+                action: ItemMenuAction::Reveal,
+                label: "在文件夹中显示".to_owned(),
+                icon: "folder",
+                shortcut: None,
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: has_reveal,
+            },
+            MenuEntryView {
+                action: ItemMenuAction::RemoveRecent,
+                label: "从最近使用中移除".to_owned(),
+                icon: "trash",
+                shortcut: None,
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: in_recent,
+            },
+        ]
+    }
+
+    /// 在操作菜单内移动高亮项，跳过禁用项；返回是否移动到新项。
+    pub fn item_menu_move(&mut self, delta: i32) -> bool {
+        let entries = self.item_menu_entries();
+        if entries.is_empty() {
+            return false;
+        }
+        let Some(menu) = self.action_menu.as_mut() else {
+            return false;
+        };
+        let count = entries.len() as i32;
+        let mut index = menu.active as i32;
+        for _ in 0..count {
+            index = (index + delta).rem_euclid(count);
+            if entries[index as usize].enabled {
+                let changed = menu.active != index as usize;
+                menu.active = index as usize;
+                return changed;
+            }
+        }
+        false
+    }
+
+    /// 激活操作菜单当前高亮项；禁用项返回 false 并保留菜单。
+    pub fn item_menu_activate_active(&mut self) -> bool {
+        let Some(active) = self.action_menu.as_ref().map(|menu| menu.active) else {
+            return false;
+        };
+        self.item_menu_click(active)
+    }
+
+    /// 点击操作菜单第 `index` 项；禁用项不执行。
+    pub fn item_menu_click(&mut self, index: usize) -> bool {
+        let entries = self.item_menu_entries();
+        let Some(entry) = entries.get(index) else {
+            return false;
+        };
+        if !entry.enabled {
+            return false;
+        }
+        let Some(menu) = self.action_menu.as_mut() else {
+            return false;
+        };
+        menu.active = index;
+        let action = entry.action;
+        self.activate_item_action(action)
+    }
+
+    /// 鼠标悬停操作菜单项时仅更新高亮（禁用项不高亮）。
+    pub fn item_menu_hover(&mut self, index: usize) {
+        let entries = self.item_menu_entries();
+        let enabled = entries.get(index).is_some_and(|entry| entry.enabled);
+        if enabled && let Some(menu) = self.action_menu.as_mut() {
+            menu.active = index;
+        }
+    }
+
+    /// 执行当前项操作菜单动作。
+    ///
+    /// 所有动作都先关闭菜单再读取目标条目（打开/复制/固定/快捷键/定位/移除最近）。
+    pub fn activate_item_action(&mut self, action: ItemMenuAction) -> bool {
+        let Some(menu) = self.action_menu.take() else {
+            return false;
+        };
+        let Some(item) = self.find_item_by_key(&menu.target_key) else {
+            return false;
+        };
+        match action {
+            ItemMenuAction::Open => {
+                self.outbox.push(LauncherEvent::Execute { item });
+            }
+            ItemMenuAction::CopyTarget => {
+                let Some(target) = item.target.clone() else {
+                    return false;
+                };
+                let (text, label) =
+                    if item.source == ItemSource::Plugin || item.kind == ItemKind::Command {
+                        (target, "插件 ID 已复制")
+                    } else {
+                        (target, "路径已复制")
+                    };
+                self.outbox.push(LauncherEvent::CopyText {
+                    text,
+                    label: label.to_owned(),
+                });
+            }
+            ItemMenuAction::TogglePin => {
+                self.toggle_pinned(&item);
+            }
+            ItemMenuAction::SetShortcut => {
+                let _ = &item;
+                self.outbox.push(LauncherEvent::ShortcutRequested {
+                    item_id: item.id.clone(),
+                });
+            }
+            ItemMenuAction::Reveal => {
+                self.outbox.push(LauncherEvent::Reveal {
+                    item_id: item.id.clone(),
+                });
+            }
+            ItemMenuAction::RemoveRecent => {
+                self.data.recent.retain(|recent| recent.id != item.id);
+                let (key, id) = self.selected_snapshot();
+                self.reconcile(key, id, ReconcileMode::Keep);
+                self.outbox
+                    .push(LauncherEvent::RemoveRecent { item_id: item.id });
+            }
+        }
+        true
+    }
+
+    /// 按稳定键查找当前分组里的条目（含即时结果的目标条目）。
+    fn find_item_by_key(&self, key: &str) -> Option<LauncherItem> {
+        self.build_groups()
+            .into_iter()
+            .flat_map(|group| group.items)
+            .find(|item| item.key == key)
+            .map(|item| item.item)
+    }
+
+    // ---------------------------------------------------------------------
+    // 固定与执行
+    // ---------------------------------------------------------------------
+
+    /// 切换条目固定状态：本地数据立即更新以便即时反馈，同时发出 `PinChanged`。
+    ///
+    /// 新固定项追加到末尾并裁剪到 24 项上限，与原型 `togglePinned` 一致；
+    /// 固定项副本清除搜索命中高亮，避免首页复用条目时带出橙色染色。
+    pub fn toggle_pinned_item(&mut self, item: &LauncherItem) -> bool {
+        let pinned = self.data.pinned.iter().any(|entry| entry.id == item.id);
+        if pinned {
+            self.data.pinned.retain(|entry| entry.id != item.id);
+        } else {
+            let copy = item.clone().without_highlights();
+            self.data.pinned.push(copy);
+            if self.data.pinned.len() > 24 {
+                let overflow = self.data.pinned.len() - 24;
+                self.data.pinned.drain(0..overflow);
+            }
+        }
+        let (key, id) = self.selected_snapshot();
+        self.reconcile(key, id, ReconcileMode::Keep);
+        self.outbox.push(LauncherEvent::PinChanged {
+            item: item.clone(),
+            pinned: !pinned,
+        });
+        true
+    }
+
+    /// 切换当前选中项的固定状态（Ctrl+D 与菜单共用）。
+    fn toggle_pinned(&mut self, item: &LauncherItem) -> bool {
+        self.toggle_pinned_item(item)
+    }
+
+    /// 切换当前选中项的固定状态（Ctrl+D）；无选中项返回 false。
+    pub fn toggle_pinned_selected(&mut self) -> bool {
+        let Some(key) = self.selected.clone() else {
+            return false;
+        };
+        let Some(item) = self.find_item_by_key(&key) else {
+            return false;
+        };
+        self.toggle_pinned(&item)
+    }
+
+    /// 鼠标点击条目：选中、标记用户已主动导航，并返回选中是否成功。
+    ///
+    /// 点击与键盘导航共用同一选中键与滚动可见逻辑，后续回车/点击都执行当前选中项；
+    /// 标记 `user_navigated` 让迟到结果在原目标消失时清空选择，而不是回车误启动。
+    pub fn click_select(&mut self, key: &str) -> bool {
+        if self.select_key(key) {
+            self.user_navigated = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 发送“打开插件中心”意图（空态按钮与搜索入口共用）；不自行打开外部窗口。
+    pub fn emit_open_plugin_center(&mut self, query: Option<String>) {
+        self.close_menus();
+        self.outbox.push(LauncherEvent::OpenPluginCenter { query });
+    }
+
+    /// 发送“打开设置”意图（空首页缺省态按钮使用）。
+    pub fn emit_open_settings(&mut self) {
+        self.close_menus();
+        self.outbox.push(LauncherEvent::OpenSettings);
+    }
+
+    /// 执行当前选中项（回车/点击共用）：即时结果发 `ExecuteInstant`，其余发 `Execute`。
+    pub fn execute_selected(&mut self) -> bool {
+        self.close_menus();
+        let Some(key) = self.selected.clone() else {
+            return false;
+        };
+        let Some(rendered) = self
+            .build_groups()
+            .into_iter()
+            .flat_map(|group| group.items)
+            .find(|item| item.key == key)
+        else {
+            return false;
+        };
+        if let Some(instant) = rendered.instant {
+            self.outbox.push(LauncherEvent::ExecuteInstant {
+                expression: instant.expression,
+                result: instant.result,
+                open: instant.open,
+            });
+        } else {
+            self.outbox.push(LauncherEvent::Execute {
+                item: rendered.item,
+            });
+        }
+        true
+    }
+
+    // ---------------------------------------------------------------------
+    // 键盘事件
+    // ---------------------------------------------------------------------
+
+    /// 统一的键盘处理入口；返回是否已消费（视图据此阻止继续传播）。
+    ///
+    /// 优先级：输入法组合（平台处理）> 菜单 > 全局快捷键 > 文本编辑与网格导航。
+    /// 文本字符不在这里插入，真实窗口由 `EntityInputHandler` 接收 WM_CHAR/IME，
+    /// 合成测试由 `TextField` 的 `ime_replace_text` 路径进入。
+    pub fn handle_key(&mut self, chord: &KeyChord) -> bool {
+        let key = chord.normalized_key();
+        if chord.alt && !chord.ctrl && !chord.platform && key == "space" {
+            self.outbox.push(LauncherEvent::HideRequested);
+            return true;
+        }
+        if self.brand_menu.is_some() {
+            return self.handle_brand_menu_key(&key);
+        }
+        if self.action_menu.is_some() {
+            return self.handle_item_menu_key(&key);
+        }
+        if self.text.is_composing() {
+            // 组合期间由系统输入法处理候选键、回车、方向键与退格；
+            // 不消费事件，让平台把按键交给 IME，绝不误启动或清空查询。
+            return false;
+        }
+        if chord.primary_modifier() {
+            match key.as_str() {
+                "," => {
+                    self.outbox.push(LauncherEvent::OpenSettings);
+                    return true;
+                }
+                "k" => {
+                    self.open_item_menu_for_selected();
+                    return true;
+                }
+                "d" => {
+                    self.toggle_pinned_selected();
+                    return true;
+                }
+                "v" => {
+                    self.outbox.push(LauncherEvent::PasteRequested);
+                    return true;
+                }
+                "a" => {
+                    self.text.select_all();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        match key.as_str() {
+            "escape" => {
+                self.handle_escape();
+                true
+            }
+            "enter" => {
+                self.execute_selected();
+                true
+            }
+            "up" | "down" | "left" | "right" => self.handle_arrow(&key, chord.shift),
+            "home" => {
+                self.text.move_home(chord.shift);
+                true
+            }
+            "end" => {
+                self.text.move_end(chord.shift);
+                true
+            }
+            "backspace" if !chord.alt && !chord.ctrl && !chord.platform => {
+                if self.text.backspace() {
+                    self.after_text_changed();
+                }
+                true
+            }
+            "delete" if !chord.alt && !chord.ctrl && !chord.platform => {
+                if self.text.delete_forward() {
+                    self.after_text_changed();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Esc 逐层返回：关闭菜单 → 移除上下文 → 清空查询 → 请求隐藏窗口。
+    fn handle_escape(&mut self) {
+        if self.action_menu.take().is_some() {
+            return;
+        }
+        if self.brand_menu.take().is_some() {
+            return;
+        }
+        if self.context.is_some() {
+            self.clear_context();
+            return;
+        }
+        if !self.text.text().is_empty() {
+            self.clear_input();
+            return;
+        }
+        self.outbox.push(LauncherEvent::HideRequested);
+    }
+
+    /// 左右键先服务文本编辑与网格导航；上下键始终在网格间移动。
+    fn handle_arrow(&mut self, key: &str, shift: bool) -> bool {
+        match key {
+            "up" => {
+                self.move_selection(MoveDirection::Up);
+                true
+            }
+            "down" => {
+                self.move_selection(MoveDirection::Down);
+                true
+            }
+            "left" => {
+                if shift {
+                    self.text.move_left(true);
+                    return true;
+                }
+                let selection = self.text.selection();
+                if !selection.is_empty() {
+                    self.text.move_left(false);
+                    return true;
+                }
+                if self.text.caret() > 0 {
+                    self.text.move_left(false);
+                    return true;
+                }
+                self.move_selection(MoveDirection::Left);
+                true
+            }
+            "right" => {
+                if shift {
+                    self.text.move_right(true);
+                    return true;
+                }
+                let selection = self.text.selection();
+                if !selection.is_empty() {
+                    self.text.move_right(false);
+                    return true;
+                }
+                if self.text.caret() < self.text.text().len() {
+                    self.text.move_right(false);
+                    return true;
+                }
+                self.move_selection(MoveDirection::Right);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 品牌菜单键盘：上下移动、回车执行、Esc 关闭并返回输入焦点。
+    fn handle_brand_menu_key(&mut self, key: &str) -> bool {
+        match key {
+            "escape" => {
+                self.brand_menu = None;
+                true
+            }
+            "up" => {
+                self.brand_menu_move(-1);
+                true
+            }
+            "down" | "tab" => {
+                self.brand_menu_move(1);
+                true
+            }
+            "enter" | "space" => {
+                self.brand_menu_activate_active();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// 当前项操作菜单键盘：上下跳过禁用项、回车执行、Esc 关闭并恢复输入态。
+    fn handle_item_menu_key(&mut self, key: &str) -> bool {
+        match key {
+            "escape" => {
+                self.action_menu = None;
+                true
+            }
+            "up" => {
+                self.item_menu_move(-1);
+                true
+            }
+            "down" | "tab" => {
+                self.item_menu_move(1);
+                true
+            }
+            "enter" | "space" => {
+                self.item_menu_activate_active();
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// 分组辅助
+// -------------------------------------------------------------------------
+
+/// 从稳定键切出条目 ID（去掉第一个 `组:` 前缀）；没有前缀时返回 None。
+fn key_item_id(key: &str) -> Option<&str> {
+    key.split_once(':').map(|(_, id)| id)
+}
+
+/// 取所有分组中的第一个条目键，没有条目时返回 None。
+fn first_key(groups: &[GroupRender]) -> Option<String> {
+    groups
+        .iter()
+        .find_map(|group| group.items.first().map(|item| item.key.clone()))
+}
+
+/// 组内按稳定 ID 去重并保留首次出现顺序；与原型 `addGroup` 的去重规则一致。
+fn dedupe_rows(
+    rows: impl IntoIterator<Item = (LauncherItem, Vec<TextHighlight>)>,
+) -> Vec<(LauncherItem, Vec<TextHighlight>)> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for (item, highlights) in rows {
+        if seen.insert(item.id.clone()) {
+            unique.push((item, highlights));
+        }
+    }
+    unique
+}
+
+/// 统计去重后的可见条目数，用于决定结果组副标题是否展示。
+fn dedupe_count(rows: &[(LauncherItem, Vec<TextHighlight>)]) -> usize {
+    let mut seen = HashSet::new();
+    rows.iter()
+        .filter(|(item, _)| seen.insert(item.id.clone()))
+        .count()
+}
+
+/// 统一去重、容量截断与右侧动作文案；`all_style` 为真时收起态显示“全部”（已固定组）。
+fn add_group(
+    groups: &mut Vec<GroupRender>,
+    kind: GroupKind,
+    subtitle: Option<&'static str>,
+    rows: Vec<(LauncherItem, Vec<TextHighlight>)>,
+    limit: Option<usize>,
+    expanded: bool,
+    all_style: bool,
+) {
+    let unique = dedupe_rows(rows);
+    if unique.is_empty() {
+        return;
+    }
+    let total = unique.len();
+    let limit = limit.unwrap_or(total);
+    let can_expand = limit < total;
+    let shown = if expanded {
+        unique
+    } else {
+        unique.into_iter().take(limit).collect()
+    };
+    let action = can_expand.then(|| {
+        let label = if expanded {
+            "收起".to_owned()
+        } else if all_style {
+            "全部".to_owned()
+        } else {
+            format!("展开（{total}）")
+        };
+        GroupActionView { label, expanded }
+    });
+    let items = shown
+        .into_iter()
+        .map(|(item, highlights)| RenderedItem {
+            key: format!("{}:{}", kind.key(), item.id),
+            group: kind,
+            item,
+            highlights,
+            instant: None,
+        })
+        .collect();
+    groups.push(GroupRender {
+        kind,
+        key: kind.key(),
+        title: kind.title(),
+        subtitle,
+        action,
+        items,
+        total,
+    });
+}
+
+/// 在菜单项索引内循环移动，保证越界时仍落到有效项。
+fn wrap_index(current: usize, delta: i32, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let count_i = count as i32;
+    ((current as i32 + delta).rem_euclid(count_i)) as usize
+}
+
+// -------------------------------------------------------------------------
+// 单行文本缓冲
+// -------------------------------------------------------------------------
+
+/// 文本编辑结果：区分实际文本变化、组合结束与仅光标移动，供视图决定是否重发搜索。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextEditOutcome {
+    pub text_changed: bool,
+    pub composition_ended: bool,
+    pub caret_moved: bool,
+}
+
+/// 单行查询文本缓冲：维护 UTF-8 文本、字节选区与输入法组合区。
+///
+/// 平台接口使用 UTF-16 索引，内部用字节索引方便与 Rust 字符串切片一致；
+/// 所有转换都夹紧到字符边界，避免输入法提交多字节字符时切坏 UTF-8。
+/// `reversed` 记录选区活动端：Shift+方向键扩展时锚点保持在另一端，
+/// 这样连续 Shift+左/右可以收放选区，绘制光标也能判断是否隐藏。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextField {
+    text: String,
+    selection: std::ops::Range<usize>,
+    reversed: bool,
+    marked: Option<std::ops::Range<usize>>,
+}
+
+impl TextField {
+    /// 当前文本。
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// 当前字节选区（start ≤ end）。
+    pub fn selection(&self) -> std::ops::Range<usize> {
+        self.selection.clone()
+    }
+
+    /// 当前组合区（字节）。
+    pub fn marked(&self) -> Option<std::ops::Range<usize>> {
+        self.marked.clone()
+    }
+
+    /// 是否正在输入法组合中。
+    pub fn is_composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
+    /// 当前活动光标所在的字节位置（无选区时为插入点，有选区时为活动端）。
+    pub fn caret(&self) -> usize {
+        if self.reversed {
+            self.selection.start
+        } else {
+            self.selection.end
+        }
+    }
+
+    /// 选区锚点：扩展选区时保持不动的一端。
+    fn anchor(&self) -> usize {
+        if self.reversed {
+            self.selection.end
+        } else {
+            self.selection.start
+        }
+    }
+
+    /// 把选区落到单个字节位置并清除方向标记。
+    fn collapse_to(&mut self, caret: usize) {
+        let caret = caret.min(self.text.len());
+        self.selection = caret..caret;
+        self.reversed = false;
+    }
+
+    /// 把选区两端设为 `anchor` 与 `caret`，并按方向记录活动端。
+    fn set_extended(&mut self, anchor: usize, caret: usize) {
+        let caret = caret.min(self.text.len());
+        if caret < anchor {
+            self.selection = caret..anchor;
+            self.reversed = true;
+        } else {
+            self.selection = anchor..caret;
+            self.reversed = false;
+        }
+    }
+
+    /// 整体替换文本并把光标放到末尾（宿主预填/测试）；返回是否发生变化。
+    pub fn set_text(&mut self, text: &str) -> bool {
+        let sanitized = sanitize_single_line(text);
+        let changed = sanitized != self.text;
+        self.text = sanitized;
+        let end = self.text.len();
+        self.selection = end..end;
+        self.reversed = false;
+        self.marked = None;
+        changed
+    }
+
+    /// 清空文本、选区与组合区。
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.selection = 0..0;
+        self.reversed = false;
+        self.marked = None;
+    }
+
+    /// 全选文本；输入法组合期间不执行。
+    pub fn select_all(&mut self) {
+        if self.marked.is_some() {
+            return;
+        }
+        self.selection = 0..self.text.len();
+        self.reversed = false;
+    }
+
+    /// 文本 UTF-16 长度。
+    pub fn text_utf16_len(&self) -> usize {
+        self.text.encode_utf16().count()
+    }
+
+    /// 当前选区换算为 UTF-16 范围。
+    pub fn selection_utf16(&self) -> std::ops::Range<usize> {
+        utf16_from_byte(&self.text, self.selection.start)
+            ..utf16_from_byte(&self.text, self.selection.end)
+    }
+
+    /// 当前组合区换算为 UTF-16 范围。
+    pub fn marked_range_utf16(&self) -> Option<std::ops::Range<usize>> {
+        self.marked.as_ref().map(|range| {
+            utf16_from_byte(&self.text, range.start)..utf16_from_byte(&self.text, range.end)
+        })
+    }
+
+    /// 按 UTF-16 范围读取文本，返回实际文本与夹紧后的 UTF-16 范围。
+    pub fn text_for_range(
+        &self,
+        range_utf16: std::ops::Range<usize>,
+    ) -> (String, std::ops::Range<usize>) {
+        let start = byte_from_utf16(&self.text, range_utf16.start.min(range_utf16.end));
+        let end = byte_from_utf16(&self.text, range_utf16.start.max(range_utf16.end));
+        let text = self.text[start..end].to_owned();
+        let adjusted = utf16_from_byte(&self.text, start)..utf16_from_byte(&self.text, end);
+        (text, adjusted)
+    }
+
+    /// 计算要替换的字节范围：显式范围优先，其次组合区，最后选区。
+    fn resolve_range(&self, range_utf16: Option<std::ops::Range<usize>>) -> std::ops::Range<usize> {
+        match range_utf16 {
+            Some(range) => {
+                let start = byte_from_utf16(&self.text, range.start.min(range.end));
+                let end = byte_from_utf16(&self.text, range.start.max(range.end));
+                start..end
+            }
+            None => self
+                .marked
+                .clone()
+                .unwrap_or_else(|| self.selection.clone()),
+        }
+    }
+
+    /// 替换指定范围文本（提交文本/输入法提交）。
+    ///
+    /// 无论是否标记组合区都会结束组合；用替换前后片段比较实际变化，避免相同文本
+    /// 触发无意义的查询事件。返回组合是否结束，供上层决定是否补发查询。
+    pub fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+    ) -> TextEditOutcome {
+        let range = self.resolve_range(range_utf16);
+        let was_composing = self.marked.is_some();
+        let sanitized = sanitize_single_line(new_text);
+        let text_changed = self.text.get(range.clone()) != Some(sanitized.as_str());
+        self.text.replace_range(range.clone(), &sanitized);
+        self.collapse_to(range.start + sanitized.len());
+        self.marked = None;
+        TextEditOutcome {
+            text_changed,
+            composition_ended: was_composing,
+            caret_moved: true,
+        }
+    }
+
+    /// 输入法组合更新：替换组合区/选区为临时文本并记录新的组合区间。
+    ///
+    /// `new_text` 为空表示取消组合：移除临时文本、清空组合区，并按普通文本变化处理。
+    pub fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        selected_range_utf16: Option<std::ops::Range<usize>>,
+    ) -> TextEditOutcome {
+        let range = self.resolve_range(range_utf16);
+        let sanitized = sanitize_single_line(new_text);
+        if sanitized.is_empty() {
+            let removed = range.end > range.start;
+            self.text.replace_range(range.clone(), "");
+            self.collapse_to(range.start);
+            self.marked = None;
+            return TextEditOutcome {
+                text_changed: removed,
+                composition_ended: true,
+                caret_moved: true,
+            };
+        }
+        self.text.replace_range(range.clone(), &sanitized);
+        let inserted = range.start..range.start + sanitized.len();
+        self.marked = Some(inserted.clone());
+        let caret = match selected_range_utf16 {
+            Some(selected) => {
+                inserted.start + byte_from_utf16(&sanitized, selected.start.max(selected.end))
+            }
+            None => inserted.end,
+        };
+        self.collapse_to(caret);
+        TextEditOutcome {
+            text_changed: false,
+            composition_ended: false,
+            caret_moved: true,
+        }
+    }
+
+    /// 结束组合但把预编辑文本作为已提交文本保留；返回是否原来处于组合中。
+    pub fn unmark_text(&mut self) -> bool {
+        self.marked.take().is_some()
+    }
+
+    /// 退格：有选区删除选区，否则删除光标前一个字符；组合期间不处理。
+    pub fn backspace(&mut self) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        if !self.selection.is_empty() {
+            let start = self.selection.start;
+            self.text.replace_range(self.selection.clone(), "");
+            self.collapse_to(start);
+            return true;
+        }
+        let caret = self.selection.start;
+        if caret == 0 {
+            return false;
+        }
+        let previous = previous_char_boundary(&self.text, caret);
+        self.text.replace_range(previous..caret, "");
+        self.collapse_to(previous);
+        true
+    }
+
+    /// 删除光标后一个字符（Delete 键）；组合期间不处理。
+    pub fn delete_forward(&mut self) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        if !self.selection.is_empty() {
+            let start = self.selection.start;
+            self.text.replace_range(self.selection.clone(), "");
+            self.collapse_to(start);
+            return true;
+        }
+        let caret = self.selection.start;
+        if caret >= self.text.len() {
+            return false;
+        }
+        let next = next_char_boundary(&self.text, caret);
+        self.text.replace_range(caret..next, "");
+        self.collapse_to(caret);
+        true
+    }
+
+    /// 向左移动光标或取消选区；`extend` 为真时扩展选区。
+    ///
+    /// 无选区且已在开头时返回 false（不移动），供上层判断是否接管为网格导航。
+    pub fn move_left(&mut self, extend: bool) -> bool {
+        if self.marked.is_some() {
+            return true;
+        }
+        if !extend {
+            if !self.selection.is_empty() {
+                self.collapse_to(self.selection.start);
+                return true;
+            }
+            let caret = self.selection.start;
+            if caret == 0 {
+                return false;
+            }
+            let previous = previous_char_boundary(&self.text, caret);
+            self.collapse_to(previous);
+            return true;
+        }
+        let anchor = self.anchor();
+        let caret = self.selection.start;
+        if caret == 0 {
+            return false;
+        }
+        let previous = previous_char_boundary(&self.text, caret);
+        self.set_extended(anchor, previous);
+        true
+    }
+
+    /// 向右移动光标或取消选区；`extend` 为真时扩展选区。
+    pub fn move_right(&mut self, extend: bool) -> bool {
+        if self.marked.is_some() {
+            return true;
+        }
+        if !extend {
+            if !self.selection.is_empty() {
+                self.collapse_to(self.selection.end);
+                return true;
+            }
+            let caret = self.selection.end;
+            if caret >= self.text.len() {
+                return false;
+            }
+            let next = next_char_boundary(&self.text, caret);
+            self.collapse_to(next);
+            return true;
+        }
+        let anchor = self.anchor();
+        let caret = self.selection.end;
+        if caret >= self.text.len() {
+            return false;
+        }
+        let next = next_char_boundary(&self.text, caret);
+        self.set_extended(anchor, next);
+        true
+    }
+
+    /// 光标移到文本开头；`extend` 为真时扩展选区到开头。
+    pub fn move_home(&mut self, extend: bool) {
+        if self.marked.is_some() {
+            return;
+        }
+        if extend {
+            let anchor = self.anchor();
+            self.set_extended(anchor, 0);
+        } else {
+            self.collapse_to(0);
+        }
+    }
+
+    /// 光标移到文本末尾；`extend` 为真时扩展选区到末尾。
+    pub fn move_end(&mut self, extend: bool) {
+        if self.marked.is_some() {
+            return;
+        }
+        if extend {
+            let anchor = self.anchor();
+            let end = self.text.len();
+            self.set_extended(anchor, end);
+        } else {
+            let end = self.text.len();
+            self.collapse_to(end);
+        }
+    }
+}
+
+/// 单行清洗：把换行、制表符与其他控制字符替换为空格，防止查询被换行破坏。
+fn sanitize_single_line(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+/// 返回 `text` 中 `byte` 之后的下一个字符边界。
+fn next_char_boundary(text: &str, byte: usize) -> usize {
+    if byte >= text.len() {
+        return text.len();
+    }
+    byte + text[byte..].chars().next().map(char::len_utf8).unwrap_or(1)
+}
+
+/// 返回 `text` 中 `byte` 之前的上一个字符边界。
+fn previous_char_boundary(text: &str, byte: usize) -> usize {
+    let byte = byte.min(text.len());
+    text[..byte]
+        .char_indices()
+        .next_back()
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+/// UTF-16 偏移转 UTF-8 字节偏移；落在代理对中间时夹到该字符之后，保证切片安全。
+pub fn byte_from_utf16(text: &str, offset: usize) -> usize {
+    let mut utf16 = 0;
+    for (byte, ch) in text.char_indices() {
+        if utf16 >= offset {
+            return byte;
+        }
+        utf16 += ch.len_utf16();
+        if utf16 > offset {
+            return byte + ch.len_utf8();
+        }
+    }
+    text.len()
+}
+
+/// UTF-8 字节偏移转 UTF-16 偏移；字节偏移会先夹紧到字符边界。
+pub fn utf16_from_byte(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    text[..byte].encode_utf16().count()
+}
