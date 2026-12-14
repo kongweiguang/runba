@@ -6,7 +6,51 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Runba 平台适配层：系统信息探测与后续平台能力入口"
+description = "Runba 平台适配层：系统信息、单实例、托盘、全局唤起、屏幕定位与平台协调"
 
 [dependencies]
 runba-application.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "=0.13.2"
+ksni = { version = "=0.3.6", default-features = false, features = ["blocking", "async-io"] }
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
+async-io = "=2.6.0"
+futures.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = { version = "=0.26.1", default-features = false }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+    "NSEvent",
+    "NSRunningApplication",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "NSDate",
+    "NSRunLoop",
+    "NSObjCRuntime",
+    "NSString",
+    "NSThread",
+] }

@@ -2,12 +2,55 @@
 
 //! Runba 平台适配层。
 //!
-//! P04 只实现可验证的平台信息探测端口；单实例、托盘、全局唤起、快捷键冲突
-//! 和屏幕定位属于 P05，将在本 crate 内按平台能力扩展，不改动应用层端口边界。
+//! P04 的平台信息探测继续保留；P05 新增跨平台快捷键/定位/会话契约以及 Windows
+//! 真实单实例、托盘、全局热键冲突改键、焦点恢复、屏幕定位和 IPC `runba toggle`。
+//! Unix 实现位于 `unix` 子模块（由独立任务提供同一 `run_session` 签名）。
+//! 平台层不读取正式配置、不写用户数据、不安装全局钩子或提升权限。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod placement;
+pub mod session;
+pub mod shortcut;
+
+#[cfg(unix)]
+pub mod unix;
+
+#[cfg(windows)]
+pub mod windows;
 
 use runba_application::{HostError, PlatformDescriptor, PlatformInfo};
+
+pub use placement::{
+    DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH, DisplayInfo, Rect, WindowPlacement,
+    clamp_rect_to_work_area, compute_placement, ensure_visible_on_work_area,
+};
+pub use session::{
+    CleanupReport, DEFAULT_PROFILE, DEFAULT_SHORTCUT, FocusRestoreRecord, HotkeyState,
+    HotkeyStatus, LauncherUi, RequestError, SessionConfig, SessionNotice, SessionRequest,
+    SessionResponse, SessionStatus, StartOutcome, TrayStatus, profile_key, validate_profile,
+};
+pub use shortcut::{Shortcut, ShortcutKey, conflict_suggestions};
+
+/// 统一平台会话入口：`command` 为 start/toggle/quit，`profile` 隔离实例，`shortcut`
+/// 为默认全局唤起键。Unix 与 Windows 各自实现，桌面 CLI 与外部脚本只依赖此入口。
+///
+/// 平台不在此函数中写配置或安装登录项；返回错误文本说明原因和可恢复操作。
+pub fn run_session(command: &str, profile: &str, shortcut: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::run_session(command, profile, shortcut)
+    }
+    #[cfg(unix)]
+    {
+        unix::run_session(command, profile, shortcut)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (command, profile, shortcut);
+        Err("当前目标平台尚未实现平台会话能力".to_owned())
+    }
+}
 
 /// 基于标准库常量报告当前编译目标平台；不读取用户目录或系统设置。
 pub struct SystemPlatform;
@@ -52,5 +95,12 @@ mod tests {
         assert!(!descriptor.os.is_empty());
         assert!(!descriptor.arch.is_empty());
         assert!(!descriptor.family.is_empty());
+    }
+
+    /// 非法命令和 profile 必须在平台入口立即拒绝，不能悄悄落入启动路径。
+    #[test]
+    fn run_session_rejects_invalid_arguments() {
+        assert!(run_session("bogus", "default", "Alt+Space").is_err());
+        assert!(run_session("toggle", "bad profile", "Alt+Space").is_err());
     }
 }

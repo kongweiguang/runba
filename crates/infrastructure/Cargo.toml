@@ -6,8 +6,11 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Runba 基础设施适配器：共享 Tokio 执行器、计时器和隔离工作目录"
+description = "Runba 基础设施适配器：共享执行器、SQLite 持久化、配置日志、备份与隔离目录"
 
 [dependencies]
 runba-application.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

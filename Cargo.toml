@@ -34,6 +34,7 @@ nsh-core = "=0.9.0"
 nsh-engine = "=0.9.0"
 nsh-platform-gpui = { version = "=0.9.0", default-features = false, features = ["js"] }
 regex = "1"
+rusqlite = { version = "0.38", features = ["bundled", "backup"] }
 runba-application = { path = "crates/application" }
 runba-domain = { path = "crates/domain" }
 runba-infrastructure = { path = "crates/infrastructure" }
@@ -45,6 +46,7 @@ serde_json = "1"
 sha2 = "=0.11.3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
 url = "2"
+windows-sys = "0.61"
 
 [profile.dev]
 # 依赖很多且只验证一次；关闭增量可避免 C: 上堆积大量中间文件。

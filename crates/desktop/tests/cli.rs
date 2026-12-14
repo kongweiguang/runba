@@ -25,13 +25,22 @@ fn version_prints_product_version() {
     );
 }
 
-/// `--help` 列出 P04 入口且返回成功，避免无参数或误用无法发现能力。
+/// `--help` 列出 P04 入口与 P05 平台命令且返回成功，避免误用无法发现能力。
 #[test]
-fn help_lists_p04_commands() {
+fn help_lists_commands() {
     let output = run_runba(&["--help"]);
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("帮助输出应为 UTF-8");
-    for needle in ["--version", "--smoke", "--help"] {
+    for needle in [
+        "--version",
+        "--smoke",
+        "--help",
+        "start",
+        "toggle",
+        "quit",
+        "status",
+        "rebind",
+    ] {
         assert!(stdout.contains(needle), "帮助缺少 {needle}");
     }
 }
@@ -46,18 +55,36 @@ fn unknown_argument_fails_with_usage_code() {
     assert!(stderr.contains("--smoke"));
 }
 
-/// 默认无参数路径执行真实启动和有序退出，不创建窗口也不读写用户数据目录。
+/// 非法 profile/快捷键必须在启动桌面宿主和登记任何平台资源之前失败，避免半初始化。
 #[test]
-fn default_boot_exits_cleanly() {
-    let output = run_runba(&[]);
-    assert!(
-        output.status.success(),
-        "默认启动失败: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stderr.is_empty());
-    let stdout = String::from_utf8(output.stdout).expect("默认输出应为 UTF-8");
-    assert!(stdout.contains("有序退出"));
+fn invalid_start_arguments_fail_before_platform_init() {
+    let output = run_runba(&["start", "--profile", "bad profile"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).expect("错误输出应为 UTF-8");
+    assert!(stderr.contains("profile"), "{stderr}");
+    assert!(stderr.contains("恢复操作"), "{stderr}");
+
+    let output = run_runba(&[
+        "start",
+        "--shortcut",
+        "Win+L",
+        "--profile",
+        "cli-invalid-shortcut",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).expect("错误输出应为 UTF-8");
+    assert!(stderr.contains("保留"), "{stderr}");
+}
+
+/// 没有运行实例时 toggle 必须明确失败并给出启动恢复操作，不能假装切换成功。
+#[test]
+fn toggle_without_instance_reports_recovery() {
+    let profile = format!("cli-no-instance-{}", std::process::id());
+    let output = run_runba(&["toggle", "--profile", &profile]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).expect("错误输出应为 UTF-8");
+    assert!(stderr.contains("没有找到运行中的 Runba 实例"), "{stderr}");
+    assert!(stderr.contains("runba start"), "{stderr}");
 }
 
 /// `--smoke` 以退出码 0 输出结构化 JSON，所有检查均来自真实运行且重复退出幂等。
