@@ -1,0 +1,24 @@
+# @author kongweiguang
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Runba
+GenericName=Desktop Launcher
+GenericName[zh_CN]=桌面启动器
+Comment=Keyboard-driven desktop launcher and plugin host
+Comment[zh_CN]=键盘优先的桌面启动器与插件宿主
+Exec=runba
+TryExec=runba
+Icon=runba
+Terminal=false
+Categories=Utility;
+Keywords=launcher;search;plugin;
+Keywords[zh_CN]=启动器;搜索;插件;
+StartupNotify=false
+StartupWMClass=runba
+Actions=Toggle;
+
+[Desktop Action Toggle]
+Name=Show or Hide Runba
+Name[zh_CN]=显示或隐藏 Runba
+Exec=runba toggle

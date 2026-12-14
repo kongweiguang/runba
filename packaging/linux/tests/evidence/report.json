@@ -1,0 +1,168 @@
+{
+  "task": "P24g Linux packaging isolated flow test",
+  "fixtureOnly": true,
+  "realReleasePackaged": false,
+  "rustCompiled": false,
+  "environment": {
+    "os": "WSL Ubuntu-22.04",
+    "arch": "x86_64"
+  },
+  "tools": {
+    "cacheDir": "/var/tmp/runba-p24g-tools",
+    "appimagetoolImage": {
+      "path": "/var/tmp/runba-p24g-tools/appimagetool-x86_64.AppImage",
+      "bytes": 15133176,
+      "sha256": "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03"
+    },
+    "freshExtractPerBuild": true,
+    "type2Runtime": {
+      "path": "/var/tmp/runba-p24g-tools/type2-runtime-x86_64",
+      "bytes": 944632,
+      "sha256": "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"
+    }
+  },
+  "fixtureArtifacts": {
+    "v1_0_0": {
+      "appimageSha256": "8f0af4d1bb2b034ca007e9c35bd522c333d5abb0a79000e2b2d1051d328690a0",
+      "debSha256": "33a032110007a700091ed810ca849dd69581564f8475942e6dc91c7d7421b9ba"
+    },
+    "v1_0_1": {
+      "appimageSha256": "de0ec0880098b3f6de3175c839488d79666000abbe2e15f2dc8a195c2c91d71a",
+      "debSha256": "e6fa0e2910384678c0b858fbe78216a77ec12357f453b35f03f4d6fcb5c1f9fe"
+    }
+  },
+  "checks": [
+    {
+      "id": "source_syntax",
+      "status": "PASS",
+      "detail": "package/fetch/AppRun/maintainer scripts 语法通过，desktop 资源校验通过"
+    },
+    {
+      "id": "fixture_v100",
+      "status": "PASS",
+      "detail": "合成 C ELF 夹具 x86-64： runba=b41c382c6e4f66d328329184cfb0598cfcf554ff3c166c6c99c10e01841bcf6c runba-plugin-host=a93b91d13e19d813fc9d4d13b57c13f4ed9ae484f24512653a15fa95243748ff runba-script-worker=a93b91d13e19d813fc9d4d13b57c13f4ed9ae484f24512653a15fa95243748ff"
+    },
+    {
+      "id": "tool_cache",
+      "status": "PASS",
+      "detail": "固定摘要缓存镜像 sha256=e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03、runtime sha256=617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46，全新解包 AppRun 可运行：appimagetool, continuous build (git version 11d54c9), build 370 built on 2026-11-06 00:47:16 UTC"
+    },
+    {
+      "id": "tool_no_bypass",
+      "status": "PASS",
+      "detail": "PATH 伪造 appimagetool 与旧缓存提取目录均未被执行，固定摘要镜像全新解包完成打包"
+    },
+    {
+      "id": "tool_override",
+      "status": "PASS",
+      "detail": "RUNBA_APPIMAGETOOL 覆盖被明确拒绝且未产生输出"
+    },
+    {
+      "id": "tool_tampered",
+      "status": "PASS",
+      "detail": "被篡改 appimagetool 缓存镜像因摘要不符被拒绝且未产生输出"
+    },
+    {
+      "id": "package_v1_ok",
+      "status": "PASS",
+      "detail": "Exit 0，日志 /tmp/runba-p24g-test-M11EWY/logs/package_v1_ok.log，打包临时目录已清理"
+    },
+    {
+      "id": "artifacts_v1",
+      "status": "PASS",
+      "detail": "5 个文件齐全且 sha256sum -c 通过：AppImage=8f0af4d1bb2b034ca007e9c35bd522c333d5abb0a79000e2b2d1051d328690a0 DEB=33a032110007a700091ed810ca849dd69581564f8475942e6dc91c7d7421b9ba"
+    },
+    {
+      "id": "appimage_v1",
+      "status": "PASS",
+      "detail": "AppImage offset=944632，解包布局/图标/desktop/零插件通过，AppRun 与 extract-and-run 输出 'runba 1.0.0'"
+    },
+    {
+      "id": "deb_v1",
+      "status": "PASS",
+      "detail": "DEB 元数据 Arch=amd64 Depends='libc6 (>= 2.34)'，三件同目录、软链、desktop/图标/零插件与版本检查通过"
+    },
+    {
+      "id": "maintainer_scripts",
+      "status": "PASS",
+      "detail": "postinst configure / postrm remove 在 DPKG_ROOT=/tmp/runba-p24g-test-M11EWY/deb-v1-root 下退出 0，隔离 HOME 无文件写入"
+    },
+    {
+      "id": "publish_cleanup",
+      "status": "PASS",
+      "detail": "OutDir 无 .runba-p24g-out-*/.runba-p24g-txn-* 残留，校验文件与成品一一对应"
+    },
+    {
+      "id": "package_v2_ok",
+      "status": "PASS",
+      "detail": "Exit 0，日志 /tmp/runba-p24g-test-M11EWY/logs/package_v2_ok.log，打包临时目录已清理"
+    },
+    {
+      "id": "artifacts_v2",
+      "status": "PASS",
+      "detail": "5 个文件齐全且 sha256sum -c 通过：AppImage=de0ec0880098b3f6de3175c839488d79666000abbe2e15f2dc8a195c2c91d71a DEB=e6fa0e2910384678c0b858fbe78216a77ec12357f453b35f03f4d6fcb5c1f9fe"
+    },
+    {
+      "id": "appimage_v2",
+      "status": "PASS",
+      "detail": "AppImage offset=944632，解包布局/图标/desktop/零插件通过，AppRun 与 extract-and-run 输出 'runba 1.0.1'"
+    },
+    {
+      "id": "upgrade_preserve_data",
+      "status": "PASS",
+      "detail": "v1→v2 覆盖解包后 /usr/bin/runba 报告 1.0.1，4 个用户/插件数据哨兵 SHA-256 不变"
+    },
+    {
+      "id": "publish_rollback",
+      "status": "PASS",
+      "detail": "替换第三个目标失败后整组回滚成功：旧五件逐字节恢复且无隐藏事务目录残留"
+    },
+    {
+      "id": "publish_recovery",
+      "status": "PASS",
+      "detail": "启动先恢复半替换旧事务、随后新发布中途失败再回滚，最终旧五件逐字节不变且无隐藏事务目录"
+    },
+    {
+      "id": "reject_missing_sidecar",
+      "status": "PASS",
+      "detail": "按预期拒绝（rc=1，原因含 '缺少必需二进制 runba-script-worker'），未发布任何成品"
+    },
+    {
+      "id": "reject_non_elf",
+      "status": "PASS",
+      "detail": "按预期拒绝（rc=1，原因含 '不是 ELF64'），未发布任何成品"
+    },
+    {
+      "id": "reject_version_mismatch",
+      "status": "PASS",
+      "detail": "按预期拒绝（rc=1，原因含 '版本核对失败'），未发布任何成品"
+    },
+    {
+      "id": "reject_missing_lib",
+      "status": "PASS",
+      "detail": "按预期拒绝（rc=1，原因含 '动态依赖检查失败'），未发布任何成品"
+    },
+    {
+      "id": "reject_wrong_arch",
+      "status": "PASS",
+      "detail": "按预期拒绝（rc=1，原因含 '架构不符'），未发布任何成品"
+    },
+    {
+      "id": "reject_invalid_arch",
+      "status": "PASS",
+      "detail": "非法架构 riscv64 返回 rc=2，未发布产物"
+    },
+    {
+      "id": "reject_relative_path",
+      "status": "PASS",
+      "detail": "相对 BinDir 返回 rc=2，未发布产物"
+    },
+    {
+      "id": "isolated_home_untouched",
+      "status": "PASS",
+      "detail": "整个测试期间隔离 HOME/XDG 无意外文件，打包与维护脚本未写用户数据"
+    }
+  ],
+  "passed": 26,
+  "failed": 0
+}

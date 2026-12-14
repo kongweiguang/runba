@@ -1,0 +1,12 @@
+#!/bin/sh
+# @author kongweiguang
+# AppImage 入口：优先使用运行时注入的 APPDIR，否则按 AppRun 自身目录定位；
+# 三件原生二进制保持在 usr/bin 同目录，满足宿主按当前可执行文件祖先目录查找
+# runba-plugin-host / runba-script-worker sidecar 的正式布局，不解析或改写参数。
+set -eu
+if [ -n "${APPDIR:-}" ] && [ -x "${APPDIR}/usr/bin/runba" ]; then
+  appdir="$APPDIR"
+else
+  appdir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+fi
+exec "$appdir/usr/bin/runba" "$@"

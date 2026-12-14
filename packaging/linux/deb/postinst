@@ -1,0 +1,15 @@
+#!/bin/sh
+# @author kongweiguang
+# DEB configure 阶段只刷新系统级桌面与图标缓存，并在隔离测试的 DPKG_ROOT 下
+# 把写入限制在临时根内；绝不创建或修改用户配置/数据目录，也不启动或终止 Runba。
+set -e
+root="${DPKG_ROOT:-}"
+if [ "$1" = "configure" ]; then
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q "${root}/usr/share/applications" >/dev/null 2>&1 || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "${root}/usr/share/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+fi
+exit 0

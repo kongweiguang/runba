@@ -1,0 +1,985 @@
+{
+  "task": "P24g3 Linux real package verification (WSL Ubuntu-22.04 x64)",
+  "rework": [
+    "P24r-6 grouped publish rollback",
+    "P24r-7 strict tool digest validation",
+    "P24r-8 mid-upgrade failure and recovery"
+  ],
+  "baselineWarning": "Built from P23l2 baseline Release binaries; repackage from final validated binaries before release.",
+  "fixtureOnly": false,
+  "realReleasePackaged": true,
+  "publishTransaction": "packaging/linux/publish-release.sh backs up old five files, verifies manifest hashes, rolls back on mid-publish failure, and recovers interrupted uncommitted transactions on next run; SIGKILL/power-loss consistency is only restored on next invocation, not filesystem-atomic.",
+  "rustCompiled": false,
+  "version": "1.0.0",
+  "arch": "x64",
+  "distDir": "/mnt/c/kong/personal-projects/runba/code/runba/dist/linux-x64",
+  "artifacts": [
+    {
+      "name": "Runba-1.0.0-linux-x64.AppImage",
+      "sha256": "c85b89392d41fd9081adb9f71ae2ba7bfd6a718a84e260e6062887f2a9acea6a",
+      "bytes": 49531384
+    },
+    {
+      "name": "Runba-1.0.0-linux-x64.deb",
+      "sha256": "d76d5b456ff552eaa7620886bffe0412c1523f8be545c80c30c7cf0362ced9bd",
+      "bytes": 40316882
+    }
+  ],
+  "baselineBinaries": [
+    {
+      "name": "runba",
+      "sha256": "579e086f728b7bb83066ced071b02e7cd499aa40f35f9daa5d74b7f2e610936a",
+      "bytes": 140010768
+    },
+    {
+      "name": "runba-plugin-host",
+      "sha256": "19239c2aa2bdbcf054293e06908a0cd9b80cd0dad34cfdb220e9c98e82f37ab5",
+      "bytes": 17904056
+    },
+    {
+      "name": "runba-script-worker",
+      "sha256": "c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed",
+      "bytes": 2460632
+    }
+  ],
+  "debMetadata": {
+    "Package": "runba",
+    "Version": "1.0.0",
+    "Architecture": "amd64",
+    "Depends": "libc6 (>= 2.35), libgcc-s1 (>= 4.2), libxcb1 (>= 1.12), libxkbcommon-x11-0 (>= 0.5.0), libxkbcommon0 (>= 0.5.0)",
+    "Recommends": "libgl1, libegl1, libwayland-client0, libx11-6, xdg-utils, fonts-noto-cjk"
+  },
+  "dynamicDeps": {
+    "deb": {
+      "runba": {
+        "sha256": "579e086f728b7bb83066ced071b02e7cd499aa40f35f9daa5d74b7f2e610936a",
+        "libs": [
+          "libXau.so.6",
+          "libXdmcp.so.6",
+          "libbsd.so.0",
+          "libc.so.6",
+          "libgcc_s.so.1",
+          "libm.so.6",
+          "libmd.so.0",
+          "libxcb-xkb.so.1",
+          "libxcb.so.1",
+          "libxkbcommon-x11.so.0",
+          "libxkbcommon.so.0"
+        ]
+      },
+      "runba-plugin-host": {
+        "sha256": "19239c2aa2bdbcf054293e06908a0cd9b80cd0dad34cfdb220e9c98e82f37ab5",
+        "libs": [
+          "libc.so.6",
+          "libgcc_s.so.1"
+        ]
+      },
+      "runba-script-worker": {
+        "sha256": "c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed",
+        "libs": [
+          "libc.so.6",
+          "libgcc_s.so.1",
+          "libm.so.6"
+        ]
+      }
+    },
+    "appimage": {
+      "runba": {
+        "sha256": "579e086f728b7bb83066ced071b02e7cd499aa40f35f9daa5d74b7f2e610936a",
+        "libs": [
+          "libXau.so.6",
+          "libXdmcp.so.6",
+          "libbsd.so.0",
+          "libc.so.6",
+          "libgcc_s.so.1",
+          "libm.so.6",
+          "libmd.so.0",
+          "libxcb-xkb.so.1",
+          "libxcb.so.1",
+          "libxkbcommon-x11.so.0",
+          "libxkbcommon.so.0"
+        ]
+      },
+      "runba-plugin-host": {
+        "sha256": "19239c2aa2bdbcf054293e06908a0cd9b80cd0dad34cfdb220e9c98e82f37ab5",
+        "libs": [
+          "libc.so.6",
+          "libgcc_s.so.1"
+        ]
+      },
+      "runba-script-worker": {
+        "sha256": "c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed",
+        "libs": [
+          "libc.so.6",
+          "libgcc_s.so.1",
+          "libm.so.6"
+        ]
+      }
+    }
+  },
+  "smoke": {
+    "deb": {
+      "exitCode": 0,
+      "stderrBytes": 0,
+      "status": "ok",
+      "mode": "headless-smoke",
+      "dataScope": "isolated-temp",
+      "platform": {
+        "os": "linux",
+        "arch": "x86_64",
+        "family": "unix"
+      },
+      "version": "1.0.0",
+      "checksPassed": 14,
+      "checksTotal": 14,
+      "checks": [
+        {
+          "name": "startup",
+          "passed": true,
+          "detail": "phase=running; os=linux; arch=x86_64; pluginGeneration=1"
+        },
+        {
+          "name": "isolated-workspace-probe",
+          "passed": true,
+          "detail": "write/read roundtrip ok"
+        },
+        {
+          "name": "isolated-workspace-root",
+          "passed": true,
+          "detail": "underSystemTemp=true"
+        },
+        {
+          "name": "task-success",
+          "passed": true,
+          "detail": "onWorker=true; hasTokioContext=true; thread=Some(\"runba-worker\")"
+        },
+        {
+          "name": "task-error-propagation",
+          "passed": true,
+          "detail": "kind=Some(TaskFailed); message=Some(\"预期的任务故障\")"
+        },
+        {
+          "name": "task-timeout",
+          "passed": true,
+          "detail": "kind=Some(TaskTimedOut)"
+        },
+        {
+          "name": "task-cancel",
+          "passed": true,
+          "detail": "started=true; kind=Some(TaskCancelled)"
+        },
+        {
+          "name": "task-stale-generation",
+          "passed": true,
+          "detail": "generationAdvanced=true; kind=Some(StaleTask)"
+        },
+        {
+          "name": "plugin-callback-before-shutdown",
+          "passed": true,
+          "detail": "accepted=true"
+        },
+        {
+          "name": "shutdown-cleanup",
+          "passed": true,
+          "detail": "firstError=None; cleanup=[\"plugin-runtime\", \"isolated-workspace\"]; phase=Stopped"
+        },
+        {
+          "name": "workspace-removed",
+          "passed": true,
+          "detail": "removedAfterFirst=true; removedAfterRepeat=true"
+        },
+        {
+          "name": "plugin-callback-rejected-after-shutdown",
+          "passed": true,
+          "detail": "before=true; after=false"
+        },
+        {
+          "name": "submit-rejected-after-shutdown",
+          "passed": true,
+          "detail": "kind=Some(Lifecycle)"
+        },
+        {
+          "name": "repeat-shutdown",
+          "passed": true,
+          "detail": "alreadyStopped=true; cleanup=[]"
+        }
+      ],
+      "shutdown": {
+        "firstCleanup": [
+          "plugin-runtime",
+          "isolated-workspace"
+        ],
+        "alreadyStoppedOnRepeat": true,
+        "repeatCleanup": [],
+        "workspaceRemoved": true,
+        "callbackRejectedAfterShutdown": true,
+        "submitRejectedAfterShutdown": true
+      }
+    },
+    "appimage": {
+      "exitCode": 0,
+      "stderrBytes": 0,
+      "status": "ok",
+      "mode": "headless-smoke",
+      "dataScope": "isolated-temp",
+      "platform": {
+        "os": "linux",
+        "arch": "x86_64",
+        "family": "unix"
+      },
+      "version": "1.0.0",
+      "checksPassed": 14,
+      "checksTotal": 14,
+      "checks": [
+        {
+          "name": "startup",
+          "passed": true,
+          "detail": "phase=running; os=linux; arch=x86_64; pluginGeneration=1"
+        },
+        {
+          "name": "isolated-workspace-probe",
+          "passed": true,
+          "detail": "write/read roundtrip ok"
+        },
+        {
+          "name": "isolated-workspace-root",
+          "passed": true,
+          "detail": "underSystemTemp=true"
+        },
+        {
+          "name": "task-success",
+          "passed": true,
+          "detail": "onWorker=true; hasTokioContext=true; thread=Some(\"runba-worker\")"
+        },
+        {
+          "name": "task-error-propagation",
+          "passed": true,
+          "detail": "kind=Some(TaskFailed); message=Some(\"预期的任务故障\")"
+        },
+        {
+          "name": "task-timeout",
+          "passed": true,
+          "detail": "kind=Some(TaskTimedOut)"
+        },
+        {
+          "name": "task-cancel",
+          "passed": true,
+          "detail": "started=true; kind=Some(TaskCancelled)"
+        },
+        {
+          "name": "task-stale-generation",
+          "passed": true,
+          "detail": "generationAdvanced=true; kind=Some(StaleTask)"
+        },
+        {
+          "name": "plugin-callback-before-shutdown",
+          "passed": true,
+          "detail": "accepted=true"
+        },
+        {
+          "name": "shutdown-cleanup",
+          "passed": true,
+          "detail": "firstError=None; cleanup=[\"plugin-runtime\", \"isolated-workspace\"]; phase=Stopped"
+        },
+        {
+          "name": "workspace-removed",
+          "passed": true,
+          "detail": "removedAfterFirst=true; removedAfterRepeat=true"
+        },
+        {
+          "name": "plugin-callback-rejected-after-shutdown",
+          "passed": true,
+          "detail": "before=true; after=false"
+        },
+        {
+          "name": "submit-rejected-after-shutdown",
+          "passed": true,
+          "detail": "kind=Some(Lifecycle)"
+        },
+        {
+          "name": "repeat-shutdown",
+          "passed": true,
+          "detail": "alreadyStopped=true; cleanup=[]"
+        }
+      ],
+      "shutdown": {
+        "firstCleanup": [
+          "plugin-runtime",
+          "isolated-workspace"
+        ],
+        "alreadyStoppedOnRepeat": true,
+        "repeatCleanup": [],
+        "workspaceRemoved": true,
+        "callbackRejectedAfterShutdown": true,
+        "submitRejectedAfterShutdown": true
+      }
+    },
+    "appimage-direct": {
+      "exitCode": 0,
+      "stderrBytes": 0,
+      "status": "ok",
+      "mode": "headless-smoke",
+      "dataScope": "isolated-temp",
+      "platform": {
+        "os": "linux",
+        "arch": "x86_64",
+        "family": "unix"
+      },
+      "version": "1.0.0",
+      "checksPassed": 14,
+      "checksTotal": 14,
+      "checks": [
+        {
+          "name": "startup",
+          "passed": true,
+          "detail": "phase=running; os=linux; arch=x86_64; pluginGeneration=1"
+        },
+        {
+          "name": "isolated-workspace-probe",
+          "passed": true,
+          "detail": "write/read roundtrip ok"
+        },
+        {
+          "name": "isolated-workspace-root",
+          "passed": true,
+          "detail": "underSystemTemp=true"
+        },
+        {
+          "name": "task-success",
+          "passed": true,
+          "detail": "onWorker=true; hasTokioContext=true; thread=Some(\"runba-worker\")"
+        },
+        {
+          "name": "task-error-propagation",
+          "passed": true,
+          "detail": "kind=Some(TaskFailed); message=Some(\"预期的任务故障\")"
+        },
+        {
+          "name": "task-timeout",
+          "passed": true,
+          "detail": "kind=Some(TaskTimedOut)"
+        },
+        {
+          "name": "task-cancel",
+          "passed": true,
+          "detail": "started=true; kind=Some(TaskCancelled)"
+        },
+        {
+          "name": "task-stale-generation",
+          "passed": true,
+          "detail": "generationAdvanced=true; kind=Some(StaleTask)"
+        },
+        {
+          "name": "plugin-callback-before-shutdown",
+          "passed": true,
+          "detail": "accepted=true"
+        },
+        {
+          "name": "shutdown-cleanup",
+          "passed": true,
+          "detail": "firstError=None; cleanup=[\"plugin-runtime\", \"isolated-workspace\"]; phase=Stopped"
+        },
+        {
+          "name": "workspace-removed",
+          "passed": true,
+          "detail": "removedAfterFirst=true; removedAfterRepeat=true"
+        },
+        {
+          "name": "plugin-callback-rejected-after-shutdown",
+          "passed": true,
+          "detail": "before=true; after=false"
+        },
+        {
+          "name": "submit-rejected-after-shutdown",
+          "passed": true,
+          "detail": "kind=Some(Lifecycle)"
+        },
+        {
+          "name": "repeat-shutdown",
+          "passed": true,
+          "detail": "alreadyStopped=true; cleanup=[]"
+        }
+      ],
+      "shutdown": {
+        "firstCleanup": [
+          "plugin-runtime",
+          "isolated-workspace"
+        ],
+        "alreadyStoppedOnRepeat": true,
+        "repeatCleanup": [],
+        "workspaceRemoved": true,
+        "callbackRejectedAfterShutdown": true,
+        "submitRejectedAfterShutdown": true
+      }
+    },
+    "dpkg-installed": {
+      "exitCode": 0,
+      "stderrBytes": 0,
+      "status": "ok",
+      "mode": "headless-smoke",
+      "dataScope": "isolated-temp",
+      "platform": {
+        "os": "linux",
+        "arch": "x86_64",
+        "family": "unix"
+      },
+      "version": "1.0.0",
+      "checksPassed": 14,
+      "checksTotal": 14,
+      "checks": [
+        {
+          "name": "startup",
+          "passed": true,
+          "detail": "phase=running; os=linux; arch=x86_64; pluginGeneration=1"
+        },
+        {
+          "name": "isolated-workspace-probe",
+          "passed": true,
+          "detail": "write/read roundtrip ok"
+        },
+        {
+          "name": "isolated-workspace-root",
+          "passed": true,
+          "detail": "underSystemTemp=true"
+        },
+        {
+          "name": "task-success",
+          "passed": true,
+          "detail": "onWorker=true; hasTokioContext=true; thread=Some(\"runba-worker\")"
+        },
+        {
+          "name": "task-error-propagation",
+          "passed": true,
+          "detail": "kind=Some(TaskFailed); message=Some(\"预期的任务故障\")"
+        },
+        {
+          "name": "task-timeout",
+          "passed": true,
+          "detail": "kind=Some(TaskTimedOut)"
+        },
+        {
+          "name": "task-cancel",
+          "passed": true,
+          "detail": "started=true; kind=Some(TaskCancelled)"
+        },
+        {
+          "name": "task-stale-generation",
+          "passed": true,
+          "detail": "generationAdvanced=true; kind=Some(StaleTask)"
+        },
+        {
+          "name": "plugin-callback-before-shutdown",
+          "passed": true,
+          "detail": "accepted=true"
+        },
+        {
+          "name": "shutdown-cleanup",
+          "passed": true,
+          "detail": "firstError=None; cleanup=[\"plugin-runtime\", \"isolated-workspace\"]; phase=Stopped"
+        },
+        {
+          "name": "workspace-removed",
+          "passed": true,
+          "detail": "removedAfterFirst=true; removedAfterRepeat=true"
+        },
+        {
+          "name": "plugin-callback-rejected-after-shutdown",
+          "passed": true,
+          "detail": "before=true; after=false"
+        },
+        {
+          "name": "submit-rejected-after-shutdown",
+          "passed": true,
+          "detail": "kind=Some(Lifecycle)"
+        },
+        {
+          "name": "repeat-shutdown",
+          "passed": true,
+          "detail": "alreadyStopped=true; cleanup=[]"
+        }
+      ],
+      "shutdown": {
+        "firstCleanup": [
+          "plugin-runtime",
+          "isolated-workspace"
+        ],
+        "alreadyStoppedOnRepeat": true,
+        "repeatCleanup": [],
+        "workspaceRemoved": true,
+        "callbackRejectedAfterShutdown": true,
+        "submitRejectedAfterShutdown": true
+      }
+    },
+    "dpkg-upgraded": {
+      "exitCode": 0,
+      "stderrBytes": 0,
+      "status": "ok",
+      "mode": "headless-smoke",
+      "dataScope": "isolated-temp",
+      "platform": {
+        "os": "linux",
+        "arch": "x86_64",
+        "family": "unix"
+      },
+      "version": "1.0.0",
+      "checksPassed": 14,
+      "checksTotal": 14,
+      "checks": [
+        {
+          "name": "startup",
+          "passed": true,
+          "detail": "phase=running; os=linux; arch=x86_64; pluginGeneration=1"
+        },
+        {
+          "name": "isolated-workspace-probe",
+          "passed": true,
+          "detail": "write/read roundtrip ok"
+        },
+        {
+          "name": "isolated-workspace-root",
+          "passed": true,
+          "detail": "underSystemTemp=true"
+        },
+        {
+          "name": "task-success",
+          "passed": true,
+          "detail": "onWorker=true; hasTokioContext=true; thread=Some(\"runba-worker\")"
+        },
+        {
+          "name": "task-error-propagation",
+          "passed": true,
+          "detail": "kind=Some(TaskFailed); message=Some(\"预期的任务故障\")"
+        },
+        {
+          "name": "task-timeout",
+          "passed": true,
+          "detail": "kind=Some(TaskTimedOut)"
+        },
+        {
+          "name": "task-cancel",
+          "passed": true,
+          "detail": "started=true; kind=Some(TaskCancelled)"
+        },
+        {
+          "name": "task-stale-generation",
+          "passed": true,
+          "detail": "generationAdvanced=true; kind=Some(StaleTask)"
+        },
+        {
+          "name": "plugin-callback-before-shutdown",
+          "passed": true,
+          "detail": "accepted=true"
+        },
+        {
+          "name": "shutdown-cleanup",
+          "passed": true,
+          "detail": "firstError=None; cleanup=[\"plugin-runtime\", \"isolated-workspace\"]; phase=Stopped"
+        },
+        {
+          "name": "workspace-removed",
+          "passed": true,
+          "detail": "removedAfterFirst=true; removedAfterRepeat=true"
+        },
+        {
+          "name": "plugin-callback-rejected-after-shutdown",
+          "passed": true,
+          "detail": "before=true; after=false"
+        },
+        {
+          "name": "submit-rejected-after-shutdown",
+          "passed": true,
+          "detail": "kind=Some(Lifecycle)"
+        },
+        {
+          "name": "repeat-shutdown",
+          "passed": true,
+          "detail": "alreadyStopped=true; cleanup=[]"
+        }
+      ],
+      "shutdown": {
+        "firstCleanup": [
+          "plugin-runtime",
+          "isolated-workspace"
+        ],
+        "alreadyStoppedOnRepeat": true,
+        "repeatCleanup": [],
+        "workspaceRemoved": true,
+        "callbackRejectedAfterShutdown": true,
+        "submitRejectedAfterShutdown": true
+      }
+    },
+    "dpkg-failed-configure": {
+      "exitCode": 0,
+      "stderrBytes": 0,
+      "status": "ok",
+      "mode": "headless-smoke",
+      "dataScope": "isolated-temp",
+      "platform": {
+        "os": "linux",
+        "arch": "x86_64",
+        "family": "unix"
+      },
+      "version": "1.0.0",
+      "checksPassed": 14,
+      "checksTotal": 14,
+      "checks": [
+        {
+          "name": "startup",
+          "passed": true,
+          "detail": "phase=running; os=linux; arch=x86_64; pluginGeneration=1"
+        },
+        {
+          "name": "isolated-workspace-probe",
+          "passed": true,
+          "detail": "write/read roundtrip ok"
+        },
+        {
+          "name": "isolated-workspace-root",
+          "passed": true,
+          "detail": "underSystemTemp=true"
+        },
+        {
+          "name": "task-success",
+          "passed": true,
+          "detail": "onWorker=true; hasTokioContext=true; thread=Some(\"runba-worker\")"
+        },
+        {
+          "name": "task-error-propagation",
+          "passed": true,
+          "detail": "kind=Some(TaskFailed); message=Some(\"预期的任务故障\")"
+        },
+        {
+          "name": "task-timeout",
+          "passed": true,
+          "detail": "kind=Some(TaskTimedOut)"
+        },
+        {
+          "name": "task-cancel",
+          "passed": true,
+          "detail": "started=true; kind=Some(TaskCancelled)"
+        },
+        {
+          "name": "task-stale-generation",
+          "passed": true,
+          "detail": "generationAdvanced=true; kind=Some(StaleTask)"
+        },
+        {
+          "name": "plugin-callback-before-shutdown",
+          "passed": true,
+          "detail": "accepted=true"
+        },
+        {
+          "name": "shutdown-cleanup",
+          "passed": true,
+          "detail": "firstError=None; cleanup=[\"plugin-runtime\", \"isolated-workspace\"]; phase=Stopped"
+        },
+        {
+          "name": "workspace-removed",
+          "passed": true,
+          "detail": "removedAfterFirst=true; removedAfterRepeat=true"
+        },
+        {
+          "name": "plugin-callback-rejected-after-shutdown",
+          "passed": true,
+          "detail": "before=true; after=false"
+        },
+        {
+          "name": "submit-rejected-after-shutdown",
+          "passed": true,
+          "detail": "kind=Some(Lifecycle)"
+        },
+        {
+          "name": "repeat-shutdown",
+          "passed": true,
+          "detail": "alreadyStopped=true; cleanup=[]"
+        }
+      ],
+      "shutdown": {
+        "firstCleanup": [
+          "plugin-runtime",
+          "isolated-workspace"
+        ],
+        "alreadyStoppedOnRepeat": true,
+        "repeatCleanup": [],
+        "workspaceRemoved": true,
+        "callbackRejectedAfterShutdown": true,
+        "submitRejectedAfterShutdown": true
+      }
+    }
+  },
+  "freshInstallZeroPlugins": {
+    "appimage": {
+      "env": "/tmp/runba-p24g2-verify-sQtCL8/fresh-appimage",
+      "binary": "/tmp/runba-p24g2-verify-sQtCL8/appimage-extract/squashfs-root/AppRun",
+      "profile": "p24g2-appimage",
+      "log_exit": "Runba 1.0.0 会话已有序退出（profile=p24g2-appimage，pid=2569，平台=linux，清理=true）。",
+      "plugin_dir_entries": "0",
+      "plugin_packages": "0",
+      "db_namespaces": "namespaces=app"
+    },
+    "deb-installed": {
+      "env": "/tmp/runba-p24g2-verify-sQtCL8/fresh-deb",
+      "binary": "/tmp/runba-p24g2-verify-sQtCL8/dpkg-root/usr/bin/runba",
+      "profile": "p24g2-deb-installed",
+      "log_exit": "Runba 1.0.0 会话已有序退出（profile=p24g2-deb-installed，pid=2712，平台=linux，清理=true）。",
+      "plugin_dir_entries": "0",
+      "plugin_packages": "0",
+      "db_namespaces": "namespaces=app"
+    }
+  },
+  "dpkgIsolatedLifecycle": {
+    "method": "dpkg --root/--admindir/--instdir in /tmp with --force-script-chrootless --force-depends --no-debsig and PATH shims for desktop/icon cache tools",
+    "installVersion": "1.0.0",
+    "upgradedVersion": "1.0.1 (test-only derived package with control version and marker; not in dist)",
+    "partialUnpackVersion": "1.0.2 (test-only derived package with truncated data.tar.gz after first tar member; not in dist)",
+    "midUpgradeFaultVersion": "1.0.2 (test-only derived package with postinst configure injected failure; not in dist)",
+    "recoveryVersion": "1.0.2 (test-only corrected same-version package; not in dist)",
+    "truncatedVersion": "1.0.3 truncated test-only package",
+    "purged": true,
+    "exitCodes": {
+      "install": 0,
+      "upgrade": 0,
+      "partialUnpack": 1,
+      "midUpgradeFault": 1,
+      "retryUpgrade": 0,
+      "truncatedUpgrade": 1,
+      "purge": 0
+    },
+    "partialUnpackFailure": {
+      "exit_code": "1",
+      "status": "install ok installed|1.0.1",
+      "old_binaries_intact": "1",
+      "partial_marker_absent": "1"
+    },
+    "faultInjection": {
+      "exit_code": "1",
+      "status": "install ok half-configured|1.0.2",
+      "new_marker_present": "1",
+      "dpkg_automatic_rollback": "0"
+    },
+    "recovery": {
+      "retry_exit_code": "0",
+      "status_after_retry": "install ok installed|1.0.2"
+    },
+    "dpkgGuarantees": {
+      "unpackedFilesAutoRollback": false,
+      "note": "dpkg replaces files during unpack before postinst configure; a configure failure leaves the package half-configured and does not roll back already-unpacked files. The package keeps user XDG data untouched; recovery is retry with a corrected package or explicit reinstall/remove. Do not claim transactional rollback beyond dpkg."
+    },
+    "userDataFiles": 9,
+    "userDataSnapshotSha256": {
+      "before": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
+      "afterUpgrade": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
+      "afterPartialUnpackReject": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
+      "afterMidUpgradeFault": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
+      "afterRecovery": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
+      "afterTruncatedReject": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
+      "afterPurge": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c"
+    },
+    "shimAudit": {
+      "lines": "10",
+      "update-desktop-database": "5",
+      "gtk-update-icon-cache": "5",
+      "shimLines": "10"
+    },
+    "shimLogLines": 10,
+    "systemTouchpointsUnchanged": true,
+    "systemBefore": [
+      "/var/lib/dpkg/status|present|1796521251|1274411|bb5f7f864545a0fc88244af74f45c79f20b1508338b451894a35e61b44a87ced",
+      "/var/log/dpkg.log|present|1796521251|61183|a865173e92fa3f28a30cb9cf85c9c2b50411509a49db7e53ff5fe0a1f17250d6",
+      "/usr/share/applications/mimeinfo.cache|present|1795937940|497|de4d2e22d58a81ae5959f047c395379a87d4c0a12ab24ced2fa18ecb4076db36",
+      "/usr/share/icons/hicolor/icon-theme.cache|present|1795937940|624|eeaafaa9903c3f9be86adab48b48b285806cb0eae65c4d35a877793ca3eb4a5e"
+    ],
+    "systemAfter": [
+      "/var/lib/dpkg/status|present|1796521251|1274411|bb5f7f864545a0fc88244af74f45c79f20b1508338b451894a35e61b44a87ced",
+      "/var/log/dpkg.log|present|1796521251|61183|a865173e92fa3f28a30cb9cf85c9c2b50411509a49db7e53ff5fe0a1f17250d6",
+      "/usr/share/applications/mimeinfo.cache|present|1795937940|497|de4d2e22d58a81ae5959f047c395379a87d4c0a12ab24ced2fa18ecb4076db36",
+      "/usr/share/icons/hicolor/icon-theme.cache|present|1795937940|624|eeaafaa9903c3f9be86adab48b48b285806cb0eae65c4d35a877793ca3eb4a5e"
+    ],
+    "systemRunbaBefore": [
+      "real_system_runba=not-installed-before"
+    ],
+    "systemRunbaAfter": [
+      "real_system_runba=not-installed-after"
+    ]
+  },
+  "toolCache": {
+    "path": "/var/tmp/runba-p24g-tools",
+    "freshExtractPerBuild": true,
+    "appimagetoolSha256": "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03",
+    "type2RuntimeSha256": "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"
+  },
+  "checks": [
+    {
+      "id": "artifacts_sha256",
+      "status": "PASS",
+      "detail": "DistDir 5 文件集合正确，sha256sum -c 全部通过：AppImage=c85b89392d41fd9081adb9f71ae2ba7bfd6a718a84e260e6062887f2a9acea6a (49531384B) DEB=d76d5b456ff552eaa7620886bffe0412c1523f8be545c80c30c7cf0362ced9bd (40316882B)"
+    },
+    {
+      "id": "baseline_binaries",
+      "status": "PASS",
+      "detail": "只读输入三件摘要已记录：runba 579e086f728b7bb83066ced071b02e7cd499aa40f35f9daa5d74b7f2e610936a runba-plugin-host 19239c2aa2bdbcf054293e06908a0cd9b80cd0dad34cfdb220e9c98e82f37ab5 runba-script-worker c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed "
+    },
+    {
+      "id": "checksum_tamper",
+      "status": "PASS",
+      "detail": "AppImage 与 DEB 篡改副本均被 sha256sum -c 拒绝（rc=1/1）"
+    },
+    {
+      "id": "package_guard",
+      "status": "PASS",
+      "detail": "无效输入打包返回 1，失败时已有 OutDir 文件字节不变且无隐藏暂存/事务目录"
+    },
+    {
+      "id": "publish_rollback",
+      "status": "PASS",
+      "detail": "真实产物组中途替换失败后整组回滚，旧五件逐字节恢复且无隐藏事务目录残留"
+    },
+    {
+      "id": "deb_metadata",
+      "status": "PASS",
+      "detail": "DEB 元数据/软链/desktop/7 尺寸图标通过；Depends='libc6 (>= 2.35), libgcc-s1 (>= 4.2), libxcb1 (>= 1.12), libxkbcommon-x11-0 (>= 0.5.0), libxkbcommon0 (>= 0.5.0)'"
+    },
+    {
+      "id": "deb_no_plugins",
+      "status": "PASS",
+      "detail": "DEB 解包载荷不含 .runba 或 plugins 目录"
+    },
+    {
+      "id": "appimage_layout",
+      "status": "PASS",
+      "detail": "AppImage 自解包 AppRun/desktop/根图标/7 尺寸图标/三件同目录布局通过"
+    },
+    {
+      "id": "appimage_no_plugins",
+      "status": "PASS",
+      "detail": "AppImage 解包载荷不含 .runba 或 plugins 目录"
+    },
+    {
+      "id": "appimage_runtime",
+      "status": "PASS",
+      "detail": "AppImage runtime 除 appimagetool 写入的 16 字节 .digest_md5=7e845cac1f05a7f5bb1f55165850ac2e 外与固定摘要 type2-runtime 逐字节一致（runtime sha256=617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 size=944632）"
+    },
+    {
+      "id": "deps_deb",
+      "status": "PASS",
+      "detail": "三件 ELF64/ldd 无缺失且关键依赖齐全（libc/libgcc/libm/xkbcommon/xcb），载荷摘要与输入 BinDir 记录一致"
+    },
+    {
+      "id": "deps_appimage",
+      "status": "PASS",
+      "detail": "三件 ELF64/ldd 无缺失且关键依赖齐全（libc/libgcc/libm/xkbcommon/xcb），载荷摘要与输入 BinDir 记录一致"
+    },
+    {
+      "id": "payload_cross_match",
+      "status": "PASS",
+      "detail": "DEB 与 AppImage 内 runba/runba-plugin-host/runba-script-worker 逐字节一致"
+    },
+    {
+      "id": "smoke_deb",
+      "status": "PASS",
+      "detail": "隔离 --smoke 退出 0/stderr 空，14/14 检查通过且 workspaceRemoved=true，隔离目录无残留"
+    },
+    {
+      "id": "smoke_appimage",
+      "status": "PASS",
+      "detail": "隔离 --smoke 退出 0/stderr 空，14/14 检查通过且 workspaceRemoved=true，隔离目录无残留"
+    },
+    {
+      "id": "smoke_appimage-direct",
+      "status": "PASS",
+      "detail": "隔离 --smoke 退出 0/stderr 空，14/14 检查通过且 workspaceRemoved=true，隔离目录无残留；AppImage 运行时提取目录（1 个）均位于隔离 TMPDIR 并已清理"
+    },
+    {
+      "id": "virtual_display",
+      "status": "PASS",
+      "detail": "隔离 Xvfb :100 + Openbox 就绪（独立 HOME/XDG，仅自有 PID）"
+    },
+    {
+      "id": "fresh_zero_plugins_appimage",
+      "status": "PASS",
+      "detail": "真实隔离生产启动/quit 有序退出（清理=true），plugins 目录为空、无 .runba、DB 无 plugin 命名空间（namespaces=app）"
+    },
+    {
+      "id": "dpkg_setup",
+      "status": "PASS",
+      "detail": "隔离 dpkg 根=/tmp/runba-p24g2-verify-sQtCL8/dpkg-root 初始化完成；系统 dpkg 未安装 runba，缓存工具 PATH shim 已就绪"
+    },
+    {
+      "id": "dpkg_install",
+      "status": "PASS",
+      "detail": "隔离 dpkg -i 安装真实 1.0.0 DEB 成功，状态=install ok installed|1.0.0，软链与三件安装布局正常"
+    },
+    {
+      "id": "smoke_dpkg-installed",
+      "status": "PASS",
+      "detail": "隔离 --smoke 退出 0/stderr 空，14/14 检查通过且 workspaceRemoved=true，隔离目录无残留"
+    },
+    {
+      "id": "fresh_zero_plugins_deb-installed",
+      "status": "PASS",
+      "detail": "真实隔离生产启动/quit 有序退出（清理=true），plugins 目录为空、无 .runba、DB 无 plugin 命名空间（namespaces=app）"
+    },
+    {
+      "id": "user_data_seeded",
+      "status": "PASS",
+      "detail": "隔离用户数据树已建立并记录 files=9 个文件摘要（含真实首装 DB/索引与插件哨兵）"
+    },
+    {
+      "id": "dpkg_upgrade",
+      "status": "PASS",
+      "detail": "隔离 dpkg 1.0.0→1.0.1 升级成功，状态=install ok installed|1.0.1，files=9 个用户数据文件摘要不变"
+    },
+    {
+      "id": "smoke_dpkg-upgraded",
+      "status": "PASS",
+      "detail": "隔离 --smoke 退出 0/stderr 空，14/14 检查通过且 workspaceRemoved=true，隔离目录无残留"
+    },
+    {
+      "id": "dpkg_partial_unpack_failure",
+      "status": "PASS",
+      "detail": "截断数据流在解包阶段被拒（rc=1），旧 1.0.1 状态、三件二进制、标记与用户数据完整保留"
+    },
+    {
+      "id": "smoke_dpkg-failed-configure",
+      "status": "PASS",
+      "detail": "隔离 --smoke 退出 0/stderr 空，14/14 检查通过且 workspaceRemoved=true，隔离目录无残留"
+    },
+    {
+      "id": "dpkg_mid_upgrade_failure",
+      "status": "PASS",
+      "detail": "postinst configure 注入失败被执行（rc=1，状态=install ok half-configured|1.0.2），新文件已解包写入但用户数据树摘要不变；dpkg 不自动回滚已解包文件"
+    },
+    {
+      "id": "dpkg_upgrade_recovery",
+      "status": "PASS",
+      "detail": "同版本修正 1.0.2 重试安装成功（rc=0，状态=install ok installed|1.0.2），用户数据不变"
+    },
+    {
+      "id": "dpkg_failed_upgrade",
+      "status": "PASS",
+      "detail": "截断 1.0.3 DEB 在解包前被隔离 dpkg 拒绝（rc=1），已装 1.0.2 与数据保持稳定"
+    },
+    {
+      "id": "dpkg_purge",
+      "status": "PASS",
+      "detail": "隔离 dpkg purge 成功（rc=0），包文件删除，files=9 个用户/插件数据文件摘要不变"
+    },
+    {
+      "id": "dpkg_script_audit",
+      "status": "PASS",
+      "detail": "维护脚本缓存调用全部指向隔离 DPKG_ROOT（lines=10 update-desktop-database=5 gtk-update-icon-cache=5 ）"
+    },
+    {
+      "id": "dpkg_system_unchanged",
+      "status": "PASS",
+      "detail": "真实系统 dpkg/缓存触摸点摘要前后一致，系统 dpkg 仍无 runba"
+    },
+    {
+      "id": "virtual_display_stopped",
+      "status": "PASS",
+      "detail": "已回收自有 Openbox/Xvfb（:100）"
+    }
+  ],
+  "passed": 34,
+  "failed": 0
+}
