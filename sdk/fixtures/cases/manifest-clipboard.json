@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "runba.clipboard",
+  "name": "剪贴板历史",
+  "version": "1.0.0",
+  "description": "受控剪贴板历史与搜索",
+  "author": "Runba",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "runtime": "script",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "search",
+      "title": "搜索剪贴板",
+      "accepts": [
+        "text"
+      ],
+      "mode": "action"
+    },
+    {
+      "id": "pause",
+      "title": "暂停记录",
+      "accepts": [
+        "text"
+      ],
+      "mode": "instant"
+    }
+  ],
+  "permissions": [
+    "clipboard.read",
+    "clipboard.watch",
+    "storage",
+    "network:api.example.com",
+    "command.invoke:runba.json-editor",
+    "settings",
+    "window",
+    "dialog",
+    "notification",
+    "files.open"
+  ]
+}

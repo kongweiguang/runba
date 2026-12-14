@@ -1,7 +1,7 @@
 # @author kongweiguang
 
 [workspace]
-members = ["crates/p01-prototype"]
+members = ["crates/contracts", "crates/market-signature", "crates/p01-prototype"]
 resolver = "3"
 
 [workspace.package]
@@ -11,14 +11,20 @@ rust-version = "1.100.0"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.22"
+ed25519-dalek = "=3.0.0"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast"] }
 log = "0.4"
+minisign-verify = "=0.3.0"
 nsh-base = "=0.9.0"
 nsh-core = "=0.9.0"
 nsh-engine = "=0.9.0"
 nsh-platform-gpui = { version = "=0.9.0", default-features = false, features = ["js"] }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "=0.11.3"
+url = "2"
 
 [profile.dev]
 # 依赖很多且只验证一次；关闭增量可避免 C: 上堆积大量中间文件。

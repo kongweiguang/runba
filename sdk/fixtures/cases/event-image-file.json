@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "type": "event",
+  "instanceId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+  "generation": 3,
+  "subscriptionId": "018f0c1e-7a2b-7c3d-8e4f-1234567890c1",
+  "kind": "clipboard.changed",
+  "entryKind": "image",
+  "handle": {
+    "id": "018f0c1e-7a2b-7c3d-8e4f-1234567890b2",
+    "kind": "file",
+    "name": "notes.txt",
+    "mime": "text/plain",
+    "size": 128,
+    "origin": "drop"
+  },
+  "sensitive": true
+}

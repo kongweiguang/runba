@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "runba.nsh-instant",
+  "name": "即时与界面",
+  "version": "1.0.0",
+  "description": "nsh 视图与隔离即时入口",
+  "author": "Runba",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "runtime": "nsh",
+  "entry": "dist/main.js",
+  "instantEntry": "dist/instant.js",
+  "commands": [
+    {
+      "id": "open",
+      "title": "打开",
+      "accepts": [
+        "empty",
+        "text"
+      ],
+      "mode": "view",
+      "permissions": [
+        "clipboard.write"
+      ]
+    },
+    {
+      "id": "calc",
+      "title": "即时计算",
+      "accepts": [
+        "empty"
+      ],
+      "mode": "instant",
+      "permissions": [
+        "storage"
+      ]
+    }
+  ],
+  "permissions": [
+    "clipboard.write",
+    "storage"
+  ]
+}

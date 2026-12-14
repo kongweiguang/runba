@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "runba.command-permissions",
+  "name": "命令权限收窄",
+  "version": "1.0.0",
+  "description": "命令级权限只收窄清单",
+  "author": "Runba",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "runtime": "script",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "paste",
+      "title": "粘贴",
+      "accepts": [
+        "text"
+      ],
+      "mode": "action",
+      "permissions": [
+        "clipboard.read"
+      ]
+    },
+    {
+      "id": "copy",
+      "title": "复制",
+      "accepts": [
+        "text"
+      ],
+      "mode": "action",
+      "permissions": [
+        "clipboard.write"
+      ]
+    },
+    {
+      "id": "inherit",
+      "title": "继承",
+      "accepts": [
+        "empty"
+      ],
+      "mode": "action"
+    }
+  ],
+  "permissions": [
+    "clipboard.read",
+    "clipboard.write",
+    "storage"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "type": "response",
+  "status": "ok",
+  "requestId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ab",
+  "instanceId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+  "generation": 3,
+  "output": {
+    "kind": "items",
+    "items": [
+      {
+        "title": "结果",
+        "actions": [
+          {
+            "kind": "invoke-command",
+            "pluginId": "runba.calculator",
+            "commandId": "evaluate"
+          }
+        ]
+      }
+    ]
+  }
+}

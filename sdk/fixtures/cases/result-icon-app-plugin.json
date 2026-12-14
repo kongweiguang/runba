@@ -1,0 +1,23 @@
+{
+  "items": [
+    {
+      "id": "plugin:runba.json-editor:format",
+      "kind": "command",
+      "title": "格式化结果",
+      "subtitle": "1 个键",
+      "source": "plugin",
+      "plugin": {
+        "pluginId": "runba.json-editor",
+        "commandId": "format"
+      },
+      "primaryAction": {
+        "kind": "copy-text",
+        "text": "{\n  \"a\": 1\n}"
+      },
+      "icon": {
+        "kind": "app",
+        "appId": "vscode"
+      }
+    }
+  ]
+}

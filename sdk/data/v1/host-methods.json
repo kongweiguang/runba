@@ -1,0 +1,336 @@
+{
+  "schemaVersion": 1,
+  "methods": [
+    {
+      "method": "app.info",
+      "permission": null,
+      "args": {},
+      "optional": [],
+      "result": {
+        "version": "string",
+        "platform": "string"
+      }
+    },
+    {
+      "method": "platform.info",
+      "permission": null,
+      "args": {},
+      "optional": [],
+      "result": {
+        "platform": "string",
+        "arch": "string",
+        "locales": "string[]"
+      }
+    },
+    {
+      "method": "context.current",
+      "permission": null,
+      "args": {},
+      "optional": [],
+      "result": {
+        "context": "context"
+      }
+    },
+    {
+      "method": "command.invoke",
+      "permission": "command.invoke",
+      "args": {
+        "pluginId": "string",
+        "commandId": "string"
+      },
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "clipboard.readText",
+      "permission": "clipboard.read",
+      "args": {},
+      "optional": [],
+      "result": {
+        "text": "string|null"
+      }
+    },
+    {
+      "method": "clipboard.writeText",
+      "permission": "clipboard.write",
+      "args": {
+        "text": "text",
+        "sensitive": "boolean"
+      },
+      "optional": ["sensitive"],
+      "result": {}
+    },
+    {
+      "method": "clipboard.writeImage",
+      "permission": "clipboard.write",
+      "args": {
+        "handleId": "uuid",
+        "sensitive": "boolean"
+      },
+      "optional": ["sensitive"],
+      "result": {}
+    },
+    {
+      "method": "clipboard.subscribe",
+      "permission": "clipboard.watch",
+      "args": {},
+      "optional": [],
+      "result": {
+        "subscriptionId": "uuid"
+      }
+    },
+    {
+      "method": "clipboard.unsubscribe",
+      "permission": "clipboard.watch",
+      "args": {
+        "subscriptionId": "uuid"
+      },
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "storage.get",
+      "permission": "storage",
+      "args": {
+        "key": "string"
+      },
+      "optional": [],
+      "result": {
+        "value": "string|null"
+      }
+    },
+    {
+      "method": "storage.set",
+      "permission": "storage",
+      "args": {
+        "key": "string",
+        "value": "text"
+      },
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "storage.delete",
+      "permission": "storage",
+      "args": {
+        "key": "string"
+      },
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "storage.list",
+      "permission": "storage",
+      "args": {
+        "prefix": "string"
+      },
+      "optional": ["prefix"],
+      "result": {
+        "keys": "string[]"
+      }
+    },
+    {
+      "method": "files.pick",
+      "permission": "files.open",
+      "args": {
+        "extensions": "string[]"
+      },
+      "optional": ["extensions"],
+      "result": {
+        "handles": "resource-handles"
+      }
+    },
+    {
+      "method": "files.save",
+      "permission": "files.save",
+      "args": {
+        "suggestedName": "string",
+        "mime": "string"
+      },
+      "optional": ["mime"],
+      "result": {
+        "handle": "resource-handle"
+      }
+    },
+    {
+      "method": "files.readText",
+      "permission": "files.open",
+      "args": {
+        "handleId": "uuid",
+        "maxBytes": "integer"
+      },
+      "optional": ["maxBytes"],
+      "result": {
+        "text": "text",
+        "truncated": "boolean",
+        "size": "integer"
+      }
+    },
+    {
+      "method": "files.readBytes",
+      "permission": "files.open",
+      "args": {
+        "handleId": "uuid",
+        "offset": "integer",
+        "maxBytes": "integer"
+      },
+      "optional": ["offset", "maxBytes"],
+      "result": {
+        "base64": "base64",
+        "truncated": "boolean",
+        "size": "integer"
+      }
+    },
+    {
+      "method": "files.writeText",
+      "permission": "files.save",
+      "args": {
+        "handleId": "uuid",
+        "text": "text",
+        "append": "boolean"
+      },
+      "optional": ["append"],
+      "result": {
+        "written": "integer",
+        "sha256": "sha256"
+      }
+    },
+    {
+      "method": "files.writeBytes",
+      "permission": "files.save",
+      "args": {
+        "handleId": "uuid",
+        "base64": "base64",
+        "append": "boolean"
+      },
+      "optional": ["append"],
+      "result": {
+        "written": "integer",
+        "sha256": "sha256"
+      }
+    },
+    {
+      "method": "network.fetch",
+      "permission": "network",
+      "args": {
+        "url": "string",
+        "method": "string"
+      },
+      "optional": ["method"],
+      "result": {
+        "status": "integer",
+        "mime": "string",
+        "text": "text",
+        "truncated": "boolean"
+      }
+    },
+    {
+      "method": "random.bytes",
+      "permission": "random",
+      "args": {
+        "length": "integer"
+      },
+      "optional": [],
+      "result": {
+        "base64": "base64",
+        "length": "integer"
+      }
+    },
+    {
+      "method": "settings.get",
+      "permission": "settings",
+      "args": {
+        "key": "string"
+      },
+      "optional": [],
+      "result": {
+        "value": "string|null"
+      }
+    },
+    {
+      "method": "settings.set",
+      "permission": "settings",
+      "args": {
+        "key": "string",
+        "value": "text"
+      },
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "window.hide",
+      "permission": "window",
+      "args": {},
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "window.detach",
+      "permission": "window",
+      "args": {},
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "theme.current",
+      "permission": null,
+      "args": {},
+      "optional": [],
+      "result": {
+        "dark": "boolean"
+      }
+    },
+    {
+      "method": "theme.subscribe",
+      "permission": null,
+      "args": {},
+      "optional": [],
+      "result": {
+        "subscriptionId": "uuid"
+      }
+    },
+    {
+      "method": "theme.unsubscribe",
+      "permission": null,
+      "args": {
+        "subscriptionId": "uuid"
+      },
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "dialog.confirm",
+      "permission": "dialog",
+      "args": {
+        "title": "string",
+        "message": "text",
+        "confirmLabel": "string",
+        "cancelLabel": "string"
+      },
+      "optional": ["confirmLabel", "cancelLabel"],
+      "result": {
+        "confirmed": "boolean"
+      }
+    },
+    {
+      "method": "notification.show",
+      "permission": "notification",
+      "args": {
+        "title": "string",
+        "body": "text"
+      },
+      "optional": [],
+      "result": {}
+    },
+    {
+      "method": "logger.log",
+      "permission": null,
+      "args": {
+        "level": "string",
+        "message": "text"
+      },
+      "optional": [],
+      "result": {}
+    }
+  ]
+}

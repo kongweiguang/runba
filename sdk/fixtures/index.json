@@ -1,0 +1,2027 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "manifest.json-editor",
+      "validator": "manifest",
+      "file": "cases/manifest-json-editor.json",
+      "valid": true
+    },
+    {
+      "name": "manifest.calculator",
+      "validator": "manifest",
+      "file": "cases/manifest-calculator.json",
+      "valid": true
+    },
+    {
+      "name": "manifest.quick-link",
+      "validator": "manifest",
+      "file": "cases/manifest-quick-link.json",
+      "valid": true
+    },
+    {
+      "name": "manifest.qrcode",
+      "validator": "manifest",
+      "file": "cases/manifest-qrcode.json",
+      "valid": true
+    },
+    {
+      "name": "manifest.clipboard",
+      "validator": "manifest",
+      "file": "cases/manifest-clipboard.json",
+      "valid": true
+    },
+    {
+      "name": "manifest.macos",
+      "validator": "manifest",
+      "file": "cases/manifest-macos.json",
+      "valid": true
+    },
+    {
+      "name": "manifest.nsh-instant",
+      "validator": "manifest",
+      "file": "cases/manifest-nsh-instant.json",
+      "valid": true
+    },
+    {
+      "name": "manifest.command-permissions",
+      "validator": "manifest",
+      "file": "cases/manifest-command-permissions.json",
+      "valid": true
+    },
+    {
+      "name": "manifest.accepts-empty",
+      "validator": "manifest",
+      "file": "cases/manifest-accepts-empty.json",
+      "valid": true
+    },
+    {
+      "name": "catalog",
+      "validator": "catalog",
+      "file": "cases/catalog.json",
+      "valid": true
+    },
+    {
+      "name": "catalog.empty",
+      "validator": "catalog",
+      "file": "cases/catalog-empty.json",
+      "valid": true
+    },
+    {
+      "name": "context.empty",
+      "validator": "context",
+      "file": "cases/context-empty.json",
+      "valid": true
+    },
+    {
+      "name": "context.text",
+      "validator": "context",
+      "file": "cases/context-text.json",
+      "valid": true
+    },
+    {
+      "name": "context.json",
+      "validator": "context",
+      "file": "cases/context-json.json",
+      "valid": true
+    },
+    {
+      "name": "context.number",
+      "validator": "context",
+      "file": "cases/context-number.json",
+      "valid": true
+    },
+    {
+      "name": "context.date",
+      "validator": "context",
+      "file": "cases/context-date.json",
+      "valid": true
+    },
+    {
+      "name": "context.expression",
+      "validator": "context",
+      "file": "cases/context-expression.json",
+      "valid": true
+    },
+    {
+      "name": "context.color",
+      "validator": "context",
+      "file": "cases/context-color.json",
+      "valid": true
+    },
+    {
+      "name": "context.url",
+      "validator": "context",
+      "file": "cases/context-url.json",
+      "valid": true
+    },
+    {
+      "name": "context.image",
+      "validator": "context",
+      "file": "cases/context-image.json",
+      "valid": true
+    },
+    {
+      "name": "context.file",
+      "validator": "context",
+      "file": "cases/context-file.json",
+      "valid": true
+    },
+    {
+      "name": "context.files",
+      "validator": "context",
+      "file": "cases/context-files.json",
+      "valid": true
+    },
+    {
+      "name": "request.text",
+      "validator": "request",
+      "file": "cases/request-text.json",
+      "valid": true
+    },
+    {
+      "name": "request.json",
+      "validator": "request",
+      "file": "cases/request-json.json",
+      "valid": true
+    },
+    {
+      "name": "request.image",
+      "validator": "request",
+      "file": "cases/request-image.json",
+      "valid": true
+    },
+    {
+      "name": "request.files",
+      "validator": "request",
+      "file": "cases/request-files.json",
+      "valid": true
+    },
+    {
+      "name": "response.ok-text",
+      "validator": "response",
+      "file": "cases/response-ok-text.json",
+      "valid": true
+    },
+    {
+      "name": "response.ok-items",
+      "validator": "response",
+      "file": "cases/response-ok-items.json",
+      "valid": true
+    },
+    {
+      "name": "response.error",
+      "validator": "response",
+      "file": "cases/response-error.json",
+      "valid": true
+    },
+    {
+      "name": "response.cancelled",
+      "validator": "response",
+      "file": "cases/response-cancelled.json",
+      "valid": true
+    },
+    {
+      "name": "response.cancelled-timeout",
+      "validator": "response",
+      "file": "cases/response-cancelled-timeout.json",
+      "valid": true
+    },
+    {
+      "name": "cancel.user",
+      "validator": "cancel",
+      "file": "cases/cancel-user.json",
+      "valid": true
+    },
+    {
+      "name": "cancel.timeout",
+      "validator": "cancel",
+      "file": "cases/cancel-timeout.json",
+      "valid": true
+    },
+    {
+      "name": "result.set",
+      "validator": "result-set",
+      "file": "cases/result-set.json",
+      "valid": true
+    },
+    {
+      "name": "result.set-path",
+      "validator": "result-set",
+      "file": "cases/result-set-path.json",
+      "valid": true
+    },
+    {
+      "name": "result.set-empty",
+      "validator": "result-set",
+      "file": "cases/result-set-empty.json",
+      "valid": true
+    },
+    {
+      "name": "host-call.app-info",
+      "validator": "host-call",
+      "file": "cases/host-call-app-info.json",
+      "valid": true,
+      "grants": []
+    },
+    {
+      "name": "host-call.storage-set",
+      "validator": "host-call",
+      "file": "cases/host-call-storage-set.json",
+      "valid": true,
+      "grants": [
+        "storage"
+      ]
+    },
+    {
+      "name": "host-call.network",
+      "validator": "host-call",
+      "file": "cases/host-call-network.json",
+      "valid": true,
+      "grants": [
+        "network:api.example.com"
+      ]
+    },
+    {
+      "name": "host-call.network-wildcard",
+      "validator": "host-call",
+      "file": "cases/host-call-network.json",
+      "valid": true,
+      "grants": [
+        "network:*.example.com"
+      ]
+    },
+    {
+      "name": "host-call.files-pick",
+      "validator": "host-call",
+      "file": "cases/host-call-files-pick.json",
+      "valid": true,
+      "grants": [
+        "files.open"
+      ]
+    },
+    {
+      "name": "host-call.context-current",
+      "validator": "host-call",
+      "file": "cases/host-call-context.json",
+      "valid": true,
+      "grants": [],
+      "request": "cases/request-text.json"
+    },
+    {
+      "name": "host-call.files-read-text",
+      "validator": "host-call",
+      "file": "cases/host-call-files-read-text.json",
+      "valid": true,
+      "grants": [
+        "files.open"
+      ]
+    },
+    {
+      "name": "host-call.files-read-bytes",
+      "validator": "host-call",
+      "file": "cases/host-call-files-read-bytes.json",
+      "valid": true,
+      "grants": [
+        "files.open"
+      ]
+    },
+    {
+      "name": "host-call.files-write-text",
+      "validator": "host-call",
+      "file": "cases/host-call-files-write-text.json",
+      "valid": true,
+      "grants": [
+        "files.save"
+      ]
+    },
+    {
+      "name": "host-call.files-write-bytes",
+      "validator": "host-call",
+      "file": "cases/host-call-files-write-bytes.json",
+      "valid": true,
+      "grants": [
+        "files.save"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-image",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-image.json",
+      "valid": true,
+      "grants": [
+        "clipboard.write"
+      ]
+    },
+    {
+      "name": "host-call.random",
+      "validator": "host-call",
+      "file": "cases/host-call-random.json",
+      "valid": true,
+      "grants": [
+        "random"
+      ]
+    },
+    {
+      "name": "host-call.theme-subscribe",
+      "validator": "host-call",
+      "file": "cases/host-call-theme-subscribe.json",
+      "valid": true,
+      "grants": []
+    },
+    {
+      "name": "host-call.clipboard-subscribe",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-subscribe.json",
+      "valid": true,
+      "grants": [
+        "clipboard.watch"
+      ]
+    },
+    {
+      "name": "host-call.theme-unsubscribe",
+      "validator": "host-call",
+      "file": "cases/host-call-theme-unsubscribe.json",
+      "valid": true,
+      "grants": []
+    },
+    {
+      "name": "host-call.clipboard-unsubscribe",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-unsubscribe.json",
+      "valid": true,
+      "grants": [
+        "clipboard.watch"
+      ]
+    },
+    {
+      "name": "host-call-result.storage-get",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-storage-get.json",
+      "valid": true,
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "host-call-result.error",
+      "validator": "host-call-result",
+      "file": "cases/host-result-error.json",
+      "valid": true,
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "host-call-result.network",
+      "validator": "host-call-result",
+      "file": "cases/host-call-network-result.json",
+      "valid": true,
+      "call": "cases/host-call-network.json"
+    },
+    {
+      "name": "host-call-result.context-current",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-context.json",
+      "valid": true,
+      "call": "cases/host-call-context.json",
+      "request": "cases/request-text.json"
+    },
+    {
+      "name": "host-call-result.read-text",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-read-text.json",
+      "valid": true,
+      "call": "cases/host-call-files-read-text.json"
+    },
+    {
+      "name": "host-call-result.read-bytes",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-read-bytes.json",
+      "valid": true,
+      "call": "cases/host-call-files-read-bytes.json"
+    },
+    {
+      "name": "host-call-result.write",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-write.json",
+      "valid": true,
+      "call": "cases/host-call-files-write-text.json"
+    },
+    {
+      "name": "host-call-result.random",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-random.json",
+      "valid": true,
+      "call": "cases/host-call-random.json"
+    },
+    {
+      "name": "host-call-result.theme-subscribe",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-subscription.json",
+      "valid": true,
+      "call": "cases/host-call-theme-subscribe.json"
+    },
+    {
+      "name": "host-call-result.clipboard-subscribe",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-subscription.json",
+      "valid": true,
+      "call": "cases/host-call-clipboard-subscribe.json"
+    },
+    {
+      "name": "host-call-result.clipboard-image",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-empty.json",
+      "valid": true,
+      "call": "cases/host-call-clipboard-image.json"
+    },
+    {
+      "name": "host-call-result.theme-unsubscribe",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-empty.json",
+      "valid": true,
+      "call": "cases/host-call-theme-unsubscribe.json"
+    },
+    {
+      "name": "host-call-result.clipboard-unsubscribe",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-empty.json",
+      "valid": true,
+      "call": "cases/host-call-clipboard-unsubscribe.json"
+    },
+    {
+      "name": "event.theme",
+      "validator": "event",
+      "file": "cases/event-theme.json",
+      "valid": true
+    },
+    {
+      "name": "event.clipboard-text",
+      "validator": "event",
+      "file": "cases/event-clipboard-text.json",
+      "valid": true
+    },
+    {
+      "name": "event.clipboard-image",
+      "validator": "event",
+      "file": "cases/event-clipboard-image.json",
+      "valid": true
+    },
+    {
+      "name": "event.clipboard-files",
+      "validator": "event",
+      "file": "cases/event-clipboard-files.json",
+      "valid": true
+    },
+    {
+      "name": "event.instance",
+      "validator": "event-instance",
+      "file": "cases/event-theme.json",
+      "valid": true,
+      "instanceId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+      "generation": 3
+    },
+    {
+      "name": "catalog-manifest.valid",
+      "validator": "catalog-manifest",
+      "file": "cases/catalog.json",
+      "valid": true,
+      "manifest": "cases/manifest-json-editor.json",
+      "pluginId": "runba.json-editor",
+      "version": "1.0.0"
+    },
+    {
+      "name": "exchange.ok-text",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": true,
+      "response": "cases/response-ok-text.json"
+    },
+    {
+      "name": "exchange.ok-items",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": true,
+      "response": "cases/response-ok-items.json"
+    },
+    {
+      "name": "exchange.error",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": true,
+      "response": "cases/response-error.json"
+    },
+    {
+      "name": "exchange.cancelled",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": true,
+      "response": "cases/response-cancelled.json"
+    },
+    {
+      "name": "exchange.cancelled-timeout",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": true,
+      "response": "cases/response-cancelled-timeout.json"
+    },
+    {
+      "name": "exchange.cancel-user",
+      "validator": "cancel-exchange",
+      "file": "cases/request-text.json",
+      "valid": true,
+      "response": "cases/cancel-user.json"
+    },
+    {
+      "name": "exchange.cancel-timeout",
+      "validator": "cancel-exchange",
+      "file": "cases/request-text.json",
+      "valid": true,
+      "response": "cases/cancel-timeout.json"
+    },
+    {
+      "name": "host-call.host-unknown-method",
+      "validator": "host-call",
+      "file": "cases/host-unknown-method.json",
+      "valid": false,
+      "code": "unknown-method",
+      "grants": []
+    },
+    {
+      "name": "host-call.host-permission-denied",
+      "validator": "host-call",
+      "file": "cases/host-permission-denied.json",
+      "valid": false,
+      "code": "permission-denied",
+      "grants": []
+    },
+    {
+      "name": "host-call.host-network-grant-mismatch",
+      "validator": "host-call",
+      "file": "cases/host-network-grant-mismatch.json",
+      "valid": false,
+      "code": "permission-denied",
+      "grants": [
+        "network:other.example.com"
+      ]
+    },
+    {
+      "name": "host-call.host-arg-missing",
+      "validator": "host-call",
+      "file": "cases/host-arg-missing.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "storage"
+      ]
+    },
+    {
+      "name": "host-call.host-arg-unexpected",
+      "validator": "host-call",
+      "file": "cases/host-arg-unexpected.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "storage"
+      ]
+    },
+    {
+      "name": "host-call.host-arg-type",
+      "validator": "host-call",
+      "file": "cases/host-arg-type.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "storage"
+      ]
+    },
+    {
+      "name": "host-call.host-arg-key",
+      "validator": "host-call",
+      "file": "cases/host-arg-key.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "storage"
+      ]
+    },
+    {
+      "name": "host-call.host-network-http",
+      "validator": "host-call",
+      "file": "cases/host-network-http.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "network:api.example.com"
+      ]
+    },
+    {
+      "name": "host-call.host-network-method",
+      "validator": "host-call",
+      "file": "cases/host-network-method.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "network:api.example.com"
+      ]
+    },
+    {
+      "name": "host-call.host-logger-level",
+      "validator": "host-call",
+      "file": "cases/host-logger-level.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": []
+    },
+    {
+      "name": "host-call.host-command-invoke-target",
+      "validator": "host-call",
+      "file": "cases/host-command-invoke-target.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "command.invoke:runba.json-editor"
+      ]
+    },
+    {
+      "name": "host-call.host-files-extensions",
+      "validator": "host-call",
+      "file": "cases/host-files-extensions.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "files.open"
+      ]
+    },
+    {
+      "name": "host-call.host-method-missing",
+      "validator": "host-call",
+      "file": "cases/host-method-missing.json",
+      "valid": false,
+      "code": "missing-field",
+      "grants": []
+    },
+    {
+      "name": "host-call.host-args-missing",
+      "validator": "host-call",
+      "file": "cases/host-args-missing.json",
+      "valid": false,
+      "code": "missing-field",
+      "grants": []
+    },
+    {
+      "name": "host-call-result.host-result-missing-field",
+      "validator": "host-call-result",
+      "file": "cases/host-result-missing-field.json",
+      "valid": false,
+      "code": "invalid-result",
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "host-call-result.host-result-type",
+      "validator": "host-call-result",
+      "file": "cases/host-result-type.json",
+      "valid": false,
+      "code": "invalid-result",
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "host-call-result.host-result-correlation",
+      "validator": "host-call-result",
+      "file": "cases/host-result-correlation.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "host-call-result.host-result-instance",
+      "validator": "host-call-result",
+      "file": "cases/host-result-instance.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "host-call-result.host-result-generation",
+      "validator": "host-call-result",
+      "file": "cases/host-result-generation.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "host-call-result.host-result-status-payload",
+      "validator": "host-call-result",
+      "file": "cases/host-result-status-payload.json",
+      "valid": false,
+      "code": "unknown-field",
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "host-call-result.host-result-error-code",
+      "validator": "host-call-result",
+      "file": "cases/host-result-error-code.json",
+      "valid": false,
+      "code": "invalid-enum",
+      "call": "cases/host-call-storage-get.json"
+    },
+    {
+      "name": "manifest.id-uppercase",
+      "validator": "manifest",
+      "file": "cases/manifest-id-uppercase.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "manifest.id-single-segment",
+      "validator": "manifest",
+      "file": "cases/manifest-id-single-segment.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "manifest.version-leading-zero",
+      "validator": "manifest",
+      "file": "cases/manifest-version-leading-zero.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "manifest.version-build",
+      "validator": "manifest",
+      "file": "cases/manifest-version-build.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "manifest.name-space",
+      "validator": "manifest",
+      "file": "cases/manifest-name-space.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "manifest.name-control",
+      "validator": "manifest",
+      "file": "cases/manifest-name-control.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "manifest.platform-duplicate",
+      "validator": "manifest",
+      "file": "cases/manifest-platform-duplicate.json",
+      "valid": false,
+      "code": "duplicate-value"
+    },
+    {
+      "name": "manifest.platform-empty",
+      "validator": "manifest",
+      "file": "cases/manifest-platform-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "manifest.platform-invalid",
+      "validator": "manifest",
+      "file": "cases/manifest-platform-invalid.json",
+      "valid": false,
+      "code": "invalid-enum"
+    },
+    {
+      "name": "manifest.platform-four",
+      "validator": "manifest",
+      "file": "cases/manifest-platform-four.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "manifest.action-entry",
+      "validator": "manifest",
+      "file": "cases/manifest-action-entry.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.nsh-missing-entry",
+      "validator": "manifest",
+      "file": "cases/manifest-nsh-missing-entry.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.entry-traversal",
+      "validator": "manifest",
+      "file": "cases/manifest-entry-traversal.json",
+      "valid": false,
+      "code": "invalid-path"
+    },
+    {
+      "name": "manifest.entry-bytecode",
+      "validator": "manifest",
+      "file": "cases/manifest-entry-bytecode.json",
+      "valid": false,
+      "code": "invalid-path"
+    },
+    {
+      "name": "manifest.entry-wrong-dir",
+      "validator": "manifest",
+      "file": "cases/manifest-entry-wrong-dir.json",
+      "valid": false,
+      "code": "invalid-path"
+    },
+    {
+      "name": "manifest.nsh-mode-action",
+      "validator": "manifest",
+      "file": "cases/manifest-nsh-mode-action.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.action-missing-actions",
+      "validator": "manifest",
+      "file": "cases/manifest-action-missing-actions.json",
+      "valid": false,
+      "code": "missing-field"
+    },
+    {
+      "name": "manifest.action-permissions",
+      "validator": "manifest",
+      "file": "cases/manifest-action-permissions.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.duplicate-command-id",
+      "validator": "manifest",
+      "file": "cases/manifest-duplicate-command-id.json",
+      "valid": false,
+      "code": "duplicate-id"
+    },
+    {
+      "name": "manifest.keyword-case-duplicate",
+      "validator": "manifest",
+      "file": "cases/manifest-keyword-case-duplicate.json",
+      "valid": false,
+      "code": "duplicate-value"
+    },
+    {
+      "name": "manifest.accepts-duplicate",
+      "validator": "manifest",
+      "file": "cases/manifest-accepts-duplicate.json",
+      "valid": false,
+      "code": "duplicate-value"
+    },
+    {
+      "name": "manifest.permission-unknown",
+      "validator": "manifest",
+      "file": "cases/manifest-permission-unknown.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.permission-dangerous",
+      "validator": "manifest",
+      "file": "cases/manifest-permission-dangerous.json",
+      "valid": false,
+      "code": "dangerous-permission"
+    },
+    {
+      "name": "manifest.network-no-arg",
+      "validator": "manifest",
+      "file": "cases/manifest-network-no-arg.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.network-localhost",
+      "validator": "manifest",
+      "file": "cases/manifest-network-localhost.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.network-wildcard-broad",
+      "validator": "manifest",
+      "file": "cases/manifest-network-wildcard-broad.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.permission-storage-arg",
+      "validator": "manifest",
+      "file": "cases/manifest-permission-storage-arg.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.permission-watch-without-read",
+      "validator": "manifest",
+      "file": "cases/manifest-permission-watch-without-read.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.permission-command-no-arg",
+      "validator": "manifest",
+      "file": "cases/manifest-permission-command-no-arg.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.icon-svg",
+      "validator": "manifest",
+      "file": "cases/manifest-icon-svg.json",
+      "valid": false,
+      "code": "invalid-path"
+    },
+    {
+      "name": "manifest.icon-traversal",
+      "validator": "manifest",
+      "file": "cases/manifest-icon-traversal.json",
+      "valid": false,
+      "code": "invalid-path"
+    },
+    {
+      "name": "manifest.unknown-field",
+      "validator": "manifest",
+      "file": "cases/manifest-unknown-field.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "manifest.missing-min-host",
+      "validator": "manifest",
+      "file": "cases/manifest-missing-min-host.json",
+      "valid": false,
+      "code": "missing-field"
+    },
+    {
+      "name": "manifest.schema-version",
+      "validator": "manifest",
+      "file": "cases/manifest-schema-version.json",
+      "valid": false,
+      "code": "invalid-const"
+    },
+    {
+      "name": "manifest.action-credentials",
+      "validator": "manifest",
+      "file": "cases/manifest-action-credentials.json",
+      "valid": false,
+      "code": "invalid-action"
+    },
+    {
+      "name": "manifest.action-copy-empty",
+      "validator": "manifest",
+      "file": "cases/manifest-action-copy-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "manifest.action-launch-app",
+      "validator": "manifest",
+      "file": "cases/manifest-action-launch-app.json",
+      "valid": false,
+      "code": "invalid-action"
+    },
+    {
+      "name": "manifest.action-duplicate",
+      "validator": "manifest",
+      "file": "cases/manifest-action-duplicate.json",
+      "valid": false,
+      "code": "invalid-action"
+    },
+    {
+      "name": "manifest.commands-empty",
+      "validator": "manifest",
+      "file": "cases/manifest-commands-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "manifest.license-invalid",
+      "validator": "manifest",
+      "file": "cases/manifest-license-invalid.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "manifest.description-control",
+      "validator": "manifest",
+      "file": "cases/manifest-description-control.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "manifest.action-mode-instant",
+      "validator": "manifest",
+      "file": "cases/manifest-action-mode-instant.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.command-keyword-too-long",
+      "validator": "manifest",
+      "file": "cases/manifest-command-keyword-too-long.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "manifest.entry-map",
+      "validator": "manifest",
+      "file": "cases/manifest-entry-map.json",
+      "valid": false,
+      "code": "invalid-path"
+    },
+    {
+      "name": "manifest.duplicate-permission",
+      "validator": "manifest",
+      "file": "cases/manifest-duplicate-permission.json",
+      "valid": false,
+      "code": "duplicate-value"
+    },
+    {
+      "name": "manifest.min-host-invalid",
+      "validator": "manifest",
+      "file": "cases/manifest-min-host-invalid.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "manifest.command-id-uppercase",
+      "validator": "manifest",
+      "file": "cases/manifest-command-id-uppercase.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "manifest.action-nsh-actions",
+      "validator": "manifest",
+      "file": "cases/manifest-action-nsh-actions.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.script-view",
+      "validator": "manifest",
+      "file": "cases/manifest-script-view.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.nsh-instant-without-entry",
+      "validator": "manifest",
+      "file": "cases/manifest-nsh-instant-without-entry.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.platform-missing",
+      "validator": "manifest",
+      "file": "cases/manifest-platform-missing.json",
+      "valid": false,
+      "code": "missing-field"
+    },
+    {
+      "name": "manifest.icon-colon",
+      "validator": "manifest",
+      "file": "cases/manifest-icon-colon.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "catalog.unsorted-plugins",
+      "validator": "catalog",
+      "file": "cases/catalog-unsorted-plugins.json",
+      "valid": false,
+      "code": "invalid-order"
+    },
+    {
+      "name": "catalog.duplicate-plugin",
+      "validator": "catalog",
+      "file": "cases/catalog-duplicate-plugin.json",
+      "valid": false,
+      "code": "duplicate-id"
+    },
+    {
+      "name": "catalog.versions-unsorted",
+      "validator": "catalog",
+      "file": "cases/catalog-versions-unsorted.json",
+      "valid": false,
+      "code": "invalid-order"
+    },
+    {
+      "name": "catalog.duplicate-version",
+      "validator": "catalog",
+      "file": "cases/catalog-duplicate-version.json",
+      "valid": false,
+      "code": "duplicate-id"
+    },
+    {
+      "name": "catalog.categories-unsorted",
+      "validator": "catalog",
+      "file": "cases/catalog-categories-unsorted.json",
+      "valid": false,
+      "code": "invalid-order"
+    },
+    {
+      "name": "catalog.categories-empty",
+      "validator": "catalog",
+      "file": "cases/catalog-categories-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "catalog.hash-uppercase",
+      "validator": "catalog",
+      "file": "cases/catalog-hash-uppercase.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "catalog.size-zero",
+      "validator": "catalog",
+      "file": "cases/catalog-size-zero.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "catalog.size-too-big",
+      "validator": "catalog",
+      "file": "cases/catalog-size-too-big.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "catalog.download-credentials",
+      "validator": "catalog",
+      "file": "cases/catalog-download-credentials.json",
+      "valid": false,
+      "code": "invalid-url"
+    },
+    {
+      "name": "catalog.download-not-runba",
+      "validator": "catalog",
+      "file": "cases/catalog-download-not-runba.json",
+      "valid": false,
+      "code": "invalid-url"
+    },
+    {
+      "name": "catalog.download-fragment",
+      "validator": "catalog",
+      "file": "cases/catalog-download-fragment.json",
+      "valid": false,
+      "code": "invalid-url"
+    },
+    {
+      "name": "catalog.platform-any-mixed",
+      "validator": "catalog",
+      "file": "cases/catalog-platform-any-mixed.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "catalog.platform-empty",
+      "validator": "catalog",
+      "file": "cases/catalog-platform-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "catalog.sequence-zero",
+      "validator": "catalog",
+      "file": "cases/catalog-sequence-zero.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "catalog.api-version",
+      "validator": "catalog",
+      "file": "cases/catalog-api-version.json",
+      "valid": false,
+      "code": "invalid-const"
+    },
+    {
+      "name": "catalog.localized-unsorted",
+      "validator": "catalog",
+      "file": "cases/catalog-localized-unsorted.json",
+      "valid": false,
+      "code": "invalid-order"
+    },
+    {
+      "name": "catalog.publisher-id",
+      "validator": "catalog",
+      "file": "cases/catalog-publisher-id.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "catalog.published-invalid",
+      "validator": "catalog",
+      "file": "cases/catalog-published-invalid.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "catalog.published-format",
+      "validator": "catalog",
+      "file": "cases/catalog-published-format.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "catalog.permission-unknown",
+      "validator": "catalog",
+      "file": "cases/catalog-permission-unknown.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "catalog.version-build",
+      "validator": "catalog",
+      "file": "cases/catalog-version-build.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "catalog.unknown-field",
+      "validator": "catalog",
+      "file": "cases/catalog-unknown-field.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "catalog.icon-localhost",
+      "validator": "catalog",
+      "file": "cases/catalog-icon-localhost.json",
+      "valid": false,
+      "code": "invalid-url"
+    },
+    {
+      "name": "catalog.download-localhost",
+      "validator": "catalog",
+      "file": "cases/catalog-download-localhost.json",
+      "valid": false,
+      "code": "invalid-url"
+    },
+    {
+      "name": "catalog.localized-duplicate",
+      "validator": "catalog",
+      "file": "cases/catalog-localized-duplicate.json",
+      "valid": false,
+      "code": "duplicate-id"
+    },
+    {
+      "name": "catalog.versions-empty",
+      "validator": "catalog",
+      "file": "cases/catalog-versions-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "catalog.name-space",
+      "validator": "catalog",
+      "file": "cases/catalog-name-space.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "catalog.summary-control",
+      "validator": "catalog",
+      "file": "cases/catalog-summary-control.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "catalog.runtime-action-permissions",
+      "validator": "catalog",
+      "file": "cases/catalog-runtime-action-permissions.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "context.text-empty",
+      "validator": "context",
+      "file": "cases/context-text-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "context.json-invalid",
+      "validator": "context",
+      "file": "cases/context-json-invalid.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "context.number-leading-zero",
+      "validator": "context",
+      "file": "cases/context-number-leading-zero.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "context.number-exponent",
+      "validator": "context",
+      "file": "cases/context-number-exponent.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "context.date-feb30",
+      "validator": "context",
+      "file": "cases/context-date-feb30.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "context.color-invalid",
+      "validator": "context",
+      "file": "cases/context-color-invalid.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "context.url-credentials",
+      "validator": "context",
+      "file": "cases/context-url-credentials.json",
+      "valid": false,
+      "code": "invalid-url"
+    },
+    {
+      "name": "context.url-port",
+      "validator": "context",
+      "file": "cases/context-url-port.json",
+      "valid": false,
+      "code": "invalid-url"
+    },
+    {
+      "name": "context.image-file",
+      "validator": "context",
+      "file": "cases/context-image-file.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "context.files-duplicate",
+      "validator": "context",
+      "file": "cases/context-files-duplicate.json",
+      "valid": false,
+      "code": "invalid-resource"
+    },
+    {
+      "name": "context.files-empty",
+      "validator": "context",
+      "file": "cases/context-files-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "context.text-extra",
+      "validator": "context",
+      "file": "cases/context-text-extra.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "context.empty-extra",
+      "validator": "context",
+      "file": "cases/context-empty-extra.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "context.expression-newline",
+      "validator": "context",
+      "file": "cases/context-expression-newline.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "context.url-localhost",
+      "validator": "context",
+      "file": "cases/context-url-localhost.json",
+      "valid": false,
+      "code": "invalid-url"
+    },
+    {
+      "name": "context.file-image",
+      "validator": "context",
+      "file": "cases/context-file-image.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "request.uuid-uppercase",
+      "validator": "request",
+      "file": "cases/request-uuid-uppercase.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "request.generation-zero",
+      "validator": "request",
+      "file": "cases/request-generation-zero.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "request.generation-unsafe",
+      "validator": "request",
+      "file": "cases/request-generation-unsafe.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "request.timeout-low",
+      "validator": "request",
+      "file": "cases/request-timeout-low.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "request.locale",
+      "validator": "request",
+      "file": "cases/request-locale.json",
+      "valid": false,
+      "code": "invalid-format"
+    },
+    {
+      "name": "request.unknown-field",
+      "validator": "request",
+      "file": "cases/request-unknown-field.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "request.context-mismatch",
+      "validator": "request",
+      "file": "cases/request-context-mismatch.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "request.missing-context",
+      "validator": "request",
+      "file": "cases/request-missing-context.json",
+      "valid": false,
+      "code": "missing-field"
+    },
+    {
+      "name": "response.ok-missing-output",
+      "validator": "response",
+      "file": "cases/response-ok-missing-output.json",
+      "valid": false,
+      "code": "missing-field"
+    },
+    {
+      "name": "response.error-output",
+      "validator": "response",
+      "file": "cases/response-error-output.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "response.cancelled-no-reason",
+      "validator": "response",
+      "file": "cases/response-cancelled-no-reason.json",
+      "valid": false,
+      "code": "missing-field"
+    },
+    {
+      "name": "response.error-code",
+      "validator": "response",
+      "file": "cases/response-error-code.json",
+      "valid": false,
+      "code": "invalid-enum"
+    },
+    {
+      "name": "response.error-message-empty",
+      "validator": "response",
+      "file": "cases/response-error-message-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "response.error-message-space",
+      "validator": "response",
+      "file": "cases/response-error-message-space.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "response.status-invalid",
+      "validator": "response",
+      "file": "cases/response-status-invalid.json",
+      "valid": false,
+      "code": "invalid-enum"
+    },
+    {
+      "name": "response.ok-extra-error",
+      "validator": "response",
+      "file": "cases/response-ok-extra-error.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "response.output-empty-items",
+      "validator": "response",
+      "file": "cases/response-output-empty-items.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "response.output-empty-text",
+      "validator": "response",
+      "file": "cases/response-output-empty-text.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "response.output-item-icon-app",
+      "validator": "response",
+      "file": "cases/response-output-item-source.json",
+      "valid": false,
+      "code": "invalid-result"
+    },
+    {
+      "name": "response.output-item-duplicate-actions",
+      "validator": "response",
+      "file": "cases/response-output-item-id.json",
+      "valid": false,
+      "code": "invalid-action"
+    },
+    {
+      "name": "cancel.invalid-reason",
+      "validator": "cancel",
+      "file": "cases/cancel-invalid-reason.json",
+      "valid": false,
+      "code": "invalid-enum"
+    },
+    {
+      "name": "exchange.id-mismatch",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "response": "cases/response-ok-text-mismatch.json"
+    },
+    {
+      "name": "exchange.instance-mismatch",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "response": "cases/response-ok-text-instance.json"
+    },
+    {
+      "name": "exchange.generation-mismatch",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "response": "cases/response-ok-text-generation.json"
+    },
+    {
+      "name": "exchange.item-invoke-other",
+      "validator": "exchange",
+      "file": "cases/request-text.json",
+      "valid": false,
+      "code": "invalid-action",
+      "response": "cases/response-ok-items-invoke-other.json"
+    },
+    {
+      "name": "exchange.cancel-id-mismatch",
+      "validator": "cancel-exchange",
+      "file": "cases/request-text.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "response": "cases/cancel-user-mismatch.json"
+    },
+    {
+      "name": "result.app-id-prefix",
+      "validator": "result-set",
+      "file": "cases/result-app-id-prefix.json",
+      "valid": false,
+      "code": "invalid-id"
+    },
+    {
+      "name": "result.kind-source",
+      "validator": "result-set",
+      "file": "cases/result-kind-source.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "result.match-unsorted",
+      "validator": "result-set",
+      "file": "cases/result-match-unsorted.json",
+      "valid": false,
+      "code": "invalid-order"
+    },
+    {
+      "name": "result.match-overlap",
+      "validator": "result-set",
+      "file": "cases/result-match-overlap.json",
+      "valid": false,
+      "code": "invalid-order"
+    },
+    {
+      "name": "result.match-oob",
+      "validator": "result-set",
+      "file": "cases/result-match-oob.json",
+      "valid": false,
+      "code": "invalid-result"
+    },
+    {
+      "name": "result.match-end",
+      "validator": "result-set",
+      "file": "cases/result-match-end.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "result.actions-duplicate",
+      "validator": "result-set",
+      "file": "cases/result-actions-duplicate.json",
+      "valid": false,
+      "code": "invalid-action"
+    },
+    {
+      "name": "result.primary-repeat",
+      "validator": "result-set",
+      "file": "cases/result-primary-repeat.json",
+      "valid": false,
+      "code": "invalid-action"
+    },
+    {
+      "name": "result.subtitle-space",
+      "validator": "result-set",
+      "file": "cases/result-subtitle-space.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "result.title-control",
+      "validator": "result-set",
+      "file": "cases/result-title-control.json",
+      "valid": false,
+      "code": "invalid-content"
+    },
+    {
+      "name": "result.unknown-field",
+      "validator": "result-set",
+      "file": "cases/result-unknown-field.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "result.command-no-plugin",
+      "validator": "result-set",
+      "file": "cases/result-command-no-plugin.json",
+      "valid": false,
+      "code": "missing-field"
+    },
+    {
+      "name": "result.command-id-mismatch",
+      "validator": "result-set",
+      "file": "cases/result-command-id-mismatch.json",
+      "valid": false,
+      "code": "invalid-id"
+    },
+    {
+      "name": "result.plugin-launch-app",
+      "validator": "result-set",
+      "file": "cases/result-plugin-launch-app.json",
+      "valid": false,
+      "code": "invalid-action"
+    },
+    {
+      "name": "result.icon-app-plugin",
+      "validator": "result-set",
+      "file": "cases/result-icon-app-plugin.json",
+      "valid": false,
+      "code": "invalid-result"
+    },
+    {
+      "name": "result.duplicate-items",
+      "validator": "result-set",
+      "file": "cases/result-set-duplicate.json",
+      "valid": false,
+      "code": "duplicate-id"
+    },
+    {
+      "name": "manifest.instant-entry-missing",
+      "validator": "manifest",
+      "file": "cases/manifest-instant-entry-missing.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.instant-entry-same",
+      "validator": "manifest",
+      "file": "cases/manifest-instant-entry-same.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.instant-entry-unused",
+      "validator": "manifest",
+      "file": "cases/manifest-instant-entry-unused.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.script-instant-entry",
+      "validator": "manifest",
+      "file": "cases/manifest-script-instant-entry.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.action-instant-entry",
+      "validator": "manifest",
+      "file": "cases/manifest-action-instant-entry.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "manifest.instant-empty",
+      "validator": "manifest",
+      "file": "cases/manifest-instant-empty.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "manifest.accepts-empty-array",
+      "validator": "manifest",
+      "file": "cases/manifest-accepts-empty-array.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "manifest.command-permission-expand",
+      "validator": "manifest",
+      "file": "cases/manifest-command-permission-expand.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.command-permission-watch",
+      "validator": "manifest",
+      "file": "cases/manifest-command-permission-watch.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.command-permissions-unknown",
+      "validator": "manifest",
+      "file": "cases/manifest-command-permissions-unknown.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "manifest.command-permissions-duplicate",
+      "validator": "manifest",
+      "file": "cases/manifest-command-permissions-duplicate.json",
+      "valid": false,
+      "code": "duplicate-value"
+    },
+    {
+      "name": "manifest.command-permissions-action",
+      "validator": "manifest",
+      "file": "cases/manifest-command-permissions-action.json",
+      "valid": false,
+      "code": "invalid-permission"
+    },
+    {
+      "name": "response.output-item-sensitive-type",
+      "validator": "response",
+      "file": "cases/response-output-item-sensitive-type.json",
+      "valid": false,
+      "code": "invalid-type"
+    },
+    {
+      "name": "catalog.yanked-type",
+      "validator": "catalog",
+      "file": "cases/catalog-yanked-type.json",
+      "valid": false,
+      "code": "invalid-type"
+    },
+    {
+      "name": "catalog-manifest.version",
+      "validator": "catalog-manifest",
+      "file": "cases/catalog-manifest-version.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "manifest": "cases/manifest-json-editor.json",
+      "pluginId": "runba.json-editor",
+      "version": "1.0.1"
+    },
+    {
+      "name": "catalog-manifest.permissions",
+      "validator": "catalog-manifest",
+      "file": "cases/catalog-manifest-permissions.json",
+      "valid": false,
+      "code": "invalid-permission",
+      "manifest": "cases/manifest-json-editor.json",
+      "pluginId": "runba.json-editor",
+      "version": "1.0.0"
+    },
+    {
+      "name": "catalog-manifest.platforms",
+      "validator": "catalog-manifest",
+      "file": "cases/catalog-manifest-platforms.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "manifest": "cases/manifest-json-editor.json",
+      "pluginId": "runba.json-editor",
+      "version": "1.0.0"
+    },
+    {
+      "name": "catalog-manifest.runtime",
+      "validator": "catalog-manifest",
+      "file": "cases/catalog-manifest-runtime.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "manifest": "cases/manifest-json-editor.json",
+      "pluginId": "runba.json-editor",
+      "version": "1.0.0"
+    },
+    {
+      "name": "catalog-manifest.minhost",
+      "validator": "catalog-manifest",
+      "file": "cases/catalog-manifest-minhost.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "manifest": "cases/manifest-json-editor.json",
+      "pluginId": "runba.json-editor",
+      "version": "1.0.0"
+    },
+    {
+      "name": "catalog-manifest.id",
+      "validator": "catalog-manifest",
+      "file": "cases/catalog.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "manifest": "cases/manifest-json-editor.json",
+      "pluginId": "runba.qrcode",
+      "version": "1.0.0"
+    },
+    {
+      "name": "event.theme-text",
+      "validator": "event",
+      "file": "cases/event-theme-text.json",
+      "valid": false,
+      "code": "unknown-field"
+    },
+    {
+      "name": "event.clipboard-two",
+      "validator": "event",
+      "file": "cases/event-clipboard-two.json",
+      "valid": false,
+      "code": "invalid-combination"
+    },
+    {
+      "name": "event.image-file",
+      "validator": "event",
+      "file": "cases/event-image-file.json",
+      "valid": false,
+      "code": "invalid-context"
+    },
+    {
+      "name": "event.files-empty",
+      "validator": "event",
+      "file": "cases/event-files-empty.json",
+      "valid": false,
+      "code": "invalid-range"
+    },
+    {
+      "name": "event.missing-entry",
+      "validator": "event",
+      "file": "cases/event-missing-entry.json",
+      "valid": false,
+      "code": "missing-field"
+    },
+    {
+      "name": "event.stale",
+      "validator": "event-instance",
+      "file": "cases/event-theme.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "instanceId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+      "generation": 4
+    },
+    {
+      "name": "host-call.request-id-missing",
+      "validator": "host-call",
+      "file": "cases/host-call-request-id-missing.json",
+      "valid": false,
+      "code": "missing-field",
+      "grants": []
+    },
+    {
+      "name": "host-call.request-mismatch",
+      "validator": "host-call",
+      "file": "cases/host-call-request-mismatch.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "grants": [],
+      "request": "cases/request-text.json"
+    },
+    {
+      "name": "host-call-result.request-mismatch",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-request-mismatch.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "call": "cases/host-call-context.json"
+    },
+    {
+      "name": "host-call-result.context-mismatch",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-context-mismatch.json",
+      "valid": false,
+      "code": "invalid-correlation",
+      "call": "cases/host-call-context.json",
+      "request": "cases/request-text.json"
+    },
+    {
+      "name": "host-call.files-read-max",
+      "validator": "host-call",
+      "file": "cases/host-call-files-read-max.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "files.open"
+      ]
+    },
+    {
+      "name": "host-call.files-read-offset",
+      "validator": "host-call",
+      "file": "cases/host-call-files-read-offset.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "files.open"
+      ]
+    },
+    {
+      "name": "host-call.files-write-base64",
+      "validator": "host-call",
+      "file": "cases/host-call-files-write-base64.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "files.save"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-image-id",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-image-id.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "clipboard.write"
+      ]
+    },
+    {
+      "name": "host-call.random-length",
+      "validator": "host-call",
+      "file": "cases/host-call-random-length.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "random"
+      ]
+    },
+    {
+      "name": "host-call-result.subscription-id",
+      "validator": "host-call-result",
+      "file": "cases/host-result-subscription-id.json",
+      "valid": false,
+      "code": "invalid-result",
+      "call": "cases/host-call-theme-subscribe.json"
+    },
+    {
+      "name": "host-call-result.random-bytes",
+      "validator": "host-call-result",
+      "file": "cases/host-result-random-bytes.json",
+      "valid": false,
+      "code": "invalid-result",
+      "call": "cases/host-call-random.json"
+    },
+    {
+      "name": "result.path-relative",
+      "validator": "result-set",
+      "file": "cases/result-path-relative.json",
+      "valid": false,
+      "code": "invalid-action"
+    },
+    {
+      "name": "result.plugin-path",
+      "validator": "result-set",
+      "file": "cases/result-plugin-path.json",
+      "valid": false,
+      "code": "invalid-action"
+    }
+  ]
+}

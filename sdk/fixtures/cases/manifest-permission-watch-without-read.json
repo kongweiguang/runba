@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "runba.json-editor",
+  "name": "JSON 编辑器",
+  "version": "1.0.0",
+  "description": "JSON 格式化、压缩与校验",
+  "author": "Runba",
+  "icon": "icon.png",
+  "license": "MIT",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "runtime": "nsh",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "format",
+      "title": "JSON 格式化",
+      "keywords": [
+        "json",
+        "jsonfmt",
+        "格式化"
+      ],
+      "accepts": [
+        "json",
+        "text"
+      ],
+      "mode": "view"
+    }
+  ],
+  "permissions": [
+    "clipboard.watch"
+  ]
+}

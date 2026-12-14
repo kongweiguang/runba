@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "runba.qrcode",
+  "name": "二维码工具",
+  "version": "1.0.0",
+  "description": "生成与识别二维码",
+  "author": "Runba",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "runtime": "nsh",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "generate",
+      "title": "生成二维码",
+      "keywords": [
+        "qr",
+        "二维码"
+      ],
+      "accepts": [
+        "text",
+        "url",
+        "color"
+      ],
+      "mode": "view"
+    },
+    {
+      "id": "decode",
+      "title": "识别二维码",
+      "accepts": [
+        "image",
+        "file",
+        "files"
+      ],
+      "mode": "view"
+    }
+  ],
+  "permissions": [
+    "clipboard.read",
+    "clipboard.write",
+    "files.open",
+    "files.save",
+    "notification"
+  ]
+}

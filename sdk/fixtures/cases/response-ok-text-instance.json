@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "type": "response",
+  "status": "ok",
+  "requestId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ab",
+  "instanceId": "018f0c1e-7a2b-7c3d-8e4f-1234567890bb",
+  "generation": 3,
+  "output": {
+    "kind": "text",
+    "text": "{\n  \"a\": 1\n}",
+    "sensitive": false
+  }
+}

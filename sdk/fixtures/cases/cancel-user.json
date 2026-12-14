@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "type": "cancel",
+  "requestId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ab",
+  "instanceId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+  "generation": 3,
+  "reason": "user"
+}

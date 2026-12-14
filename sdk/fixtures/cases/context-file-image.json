@@ -1,0 +1,12 @@
+{
+  "kind": "file",
+  "handle": {
+    "id": "018f0c1e-7a2b-7c3d-8e4f-1234567890b1",
+    "kind": "image",
+    "name": "screenshot.png",
+    "mime": "image/png",
+    "size": 2048,
+    "origin": "clipboard",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

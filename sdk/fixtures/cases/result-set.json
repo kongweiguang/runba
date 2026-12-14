@@ -1,0 +1,52 @@
+{
+  "items": [
+    {
+      "id": "app:windows:start-menu:vscode",
+      "kind": "application",
+      "title": "Visual Studio Code",
+      "subtitle": "代码编辑器",
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "icon": {
+        "kind": "app",
+        "appId": "vscode"
+      },
+      "primaryAction": {
+        "kind": "launch-app",
+        "appId": "vscode"
+      },
+      "actions": [
+        {
+          "kind": "reveal-app",
+          "appId": "vscode"
+        }
+      ]
+    },
+    {
+      "id": "plugin:runba.json-editor:format",
+      "kind": "command",
+      "title": "格式化结果",
+      "subtitle": "1 个键",
+      "source": "plugin",
+      "plugin": {
+        "pluginId": "runba.json-editor",
+        "commandId": "format"
+      },
+      "primaryAction": {
+        "kind": "copy-text",
+        "text": "{\n  \"a\": 1\n}"
+      }
+    },
+    {
+      "id": "builtin:settings",
+      "kind": "custom",
+      "title": "设置",
+      "source": "builtin",
+      "primaryAction": {
+        "kind": "invoke-command",
+        "pluginId": "runba.builtin",
+        "commandId": "settings"
+      }
+    }
+  ]
+}

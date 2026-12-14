@@ -32,3 +32,8 @@ desktop.ini
 # 打包与基准临时产物
 /dist/
 /bench-out/
+
+# SDK：依赖、构建产物和本地类型缓存；schema、生成源码、锁文件与样例必须入库
+/sdk/node_modules/
+/sdk/dist/
+/sdk/*.tsbuildinfo

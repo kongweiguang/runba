@@ -1,0 +1,26 @@
+{
+  "items": [
+    {
+      "id": "plugin:runba.calculator:evaluate",
+      "kind": "application",
+      "title": "Visual Studio Code",
+      "subtitle": "代码编辑器",
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "icon": {
+        "kind": "app",
+        "appId": "vscode"
+      },
+      "primaryAction": {
+        "kind": "launch-app",
+        "appId": "vscode"
+      },
+      "actions": [
+        {
+          "kind": "reveal-app",
+          "appId": "vscode"
+        }
+      ]
+    }
+  ]
+}

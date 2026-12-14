@@ -1,0 +1,18 @@
+# @author kongweiguang
+
+[package]
+name = "runba-contracts"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 插件协议 v1：从 JSON Schema 生成的类型、严格校验与市场目录契约"
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+sha2 = "0.10"

@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "permissions": [
+    {
+      "name": "clipboard.read",
+      "grant": "runtime",
+      "mediation": "host",
+      "description": "读取当前剪贴板文本；只在插件获得焦点并由宿主受控通道执行。"
+    },
+    {
+      "name": "clipboard.write",
+      "grant": "install",
+      "mediation": "host",
+      "description": "写入纯文本或受控图片到系统剪贴板；敏感内容必须显式标记。"
+    },
+    {
+      "name": "clipboard.watch",
+      "grant": "runtime",
+      "mediation": "host",
+      "description": "订阅宿主剪贴板变更事件；必须同时声明读取权限，事件只带本次变更的最小载荷。"
+    },
+    {
+      "name": "storage",
+      "grant": "install",
+      "mediation": "isolated",
+      "description": "读写按插件 ID 隔离的持久存储；不暴露其他插件或宿主数据。"
+    },
+    {
+      "name": "files.open",
+      "grant": "runtime",
+      "mediation": "user",
+      "description": "通过系统文件选择器读取用户明确选择的文件；插件只拿到句柄，读内容需调用受控读取方法。"
+    },
+    {
+      "name": "files.save",
+      "grant": "runtime",
+      "mediation": "user",
+      "description": "通过系统保存对话框写出用户明确选择的位置；写内容需调用受控写入方法。"
+    },
+    {
+      "name": "network",
+      "grant": "install",
+      "mediation": "host",
+      "description": "只向声明的域名发起 HTTPS 请求；参数为 host 或 *.host，必须逐项声明。"
+    },
+    {
+      "name": "settings",
+      "grant": "install",
+      "mediation": "isolated",
+      "description": "读写插件自己的设置命名空间。"
+    },
+    {
+      "name": "command.invoke",
+      "grant": "install",
+      "mediation": "target",
+      "description": "调用指定插件的命令；参数为目标插件 ID，不能省略或泛化。"
+    },
+    {
+      "name": "window",
+      "grant": "install",
+      "mediation": "host",
+      "description": "隐藏或分离插件自己的界面，不控制其他窗口。"
+    },
+    {
+      "name": "dialog",
+      "grant": "install",
+      "mediation": "host",
+      "description": "请求宿主显示确认对话框。"
+    },
+    {
+      "name": "notification",
+      "grant": "install",
+      "mediation": "host",
+      "description": "请求宿主显示系统通知。"
+    },
+    {
+      "name": "random",
+      "grant": "install",
+      "mediation": "host",
+      "description": "从系统安全随机源读取有界字节；不落盘、不写日志、不允许播种。"
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "runba.quick-links",
+  "name": "快捷链接",
+  "version": "1.0.0",
+  "description": "声明式打开链接或复制文本",
+  "author": "Runba",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "runtime": "action",
+  "commands": [
+    {
+      "id": "github",
+      "title": "搜索 GitHub",
+      "keywords": [
+        "gh",
+        "github"
+      ],
+      "accepts": [
+        "text"
+      ],
+      "mode": "action",
+      "actions": [
+        {
+          "kind": "open-url",
+          "url": "https://github.com/search?q=runba"
+        },
+        {
+          "kind": "copy-text",
+          "text": "https://github.com"
+        }
+      ]
+    }
+  ],
+  "permissions": [],
+  "instantEntry": "dist/instant.js"
+}

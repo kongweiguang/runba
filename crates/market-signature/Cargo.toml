@@ -1,0 +1,19 @@
+# @author kongweiguang
+
+[package]
+name = "runba-market-signature"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runba 静态市场目录签名的宿主侧验证与序号单调性（P03m 契约）"
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+# 只用于交叉验证字节布局与 minisign 生态兼容，不进入运行时路径。
+minisign-verify.workspace = true

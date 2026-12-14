@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "type": "request",
+  "requestId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ab",
+  "instanceId": "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+  "generation": 3,
+  "pluginId": "runba.json-editor",
+  "commandId": "format",
+  "context": {
+    "kind": "files",
+    "handles": [
+      {
+        "id": "018f0c1e-7a2b-7c3d-8e4f-1234567890b2",
+        "kind": "file",
+        "name": "notes.txt",
+        "mime": "text/plain",
+        "size": 128,
+        "origin": "drop"
+      },
+      {
+        "id": "018f0c1e-7a2b-7c3d-8e4f-1234567890b3",
+        "kind": "file",
+        "name": "data.json",
+        "mime": "application/json",
+        "size": 256,
+        "origin": "file-picker"
+      }
+    ]
+  },
+  "timeoutMs": 15000,
+  "locale": "zh-Hans"
+}

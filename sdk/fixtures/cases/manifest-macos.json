@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "runba.macos-only",
+  "name": "仅 macOS",
+  "version": "2.0.0-beta.1",
+  "description": "平台限定示例",
+  "author": "Runba",
+  "apiVersion": 1,
+  "minHostVersion": "1.1.0",
+  "platforms": [
+    "macos"
+  ],
+  "runtime": "nsh",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "open",
+      "title": "打开",
+      "accepts": [
+        "text"
+      ],
+      "mode": "view"
+    }
+  ],
+  "permissions": []
+}

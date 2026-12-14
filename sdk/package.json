@@ -1,0 +1,34 @@
+{
+  "name": "@runba/contracts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Runba 插件协议 v1 的 JSON Schema、生成类型、运行时校验与市场契约",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./schema/*": "./schema/*"
+  },
+  "files": [
+    "dist",
+    "schema",
+    "data"
+  ],
+  "scripts": {
+    "generate": "node scripts/generate.mjs",
+    "check": "node scripts/generate.mjs --check",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/fixtures.test.ts test/validation.test.ts test/types.test.ts",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "verify": "npm run check && npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "items": [
+    {
+      "id": "app:windows:start-menu:vscode",
+      "kind": "application",
+      "title": "Visual Studio Code",
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "primaryAction": {
+        "kind": "launch-app",
+        "appId": "vscode",
+        "arguments": [
+          "--new-window",
+          "C:\\work\\project"
+        ]
+      },
+      "actions": [
+        {
+          "kind": "reveal-path",
+          "path": "C:\\work\\project"
+        },
+        {
+          "kind": "open-path",
+          "path": "/tmp/report.txt"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "runba.calculator",
+  "name": "计算稿纸",
+  "version": "1.2.0",
+  "description": "高精度四则运算与多行稿纸",
+  "author": "Runba",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "runtime": "script",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "evaluate",
+      "title": "计算",
+      "keywords": [
+        "calc",
+        "计算"
+      ],
+      "accepts": [
+        "expression",
+        "number",
+        "text"
+      ],
+      "mode": "instant"
+    },
+    {
+      "id": "copy",
+      "title": "复制结果",
+      "accepts": [
+        "text",
+        "number"
+      ],
+      "mode": "action"
+    }
+  ],
+  "permissions": [
+    "storage",
+    "clipboard.write",
+    "notification"
+  ]
+}

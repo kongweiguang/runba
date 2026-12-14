@@ -1,0 +1,27 @@
+{
+  "items": [
+    {
+      "id": "app:windows:start-menu:vscode",
+      "kind": "application",
+      "title": "Visual Studio Code",
+      "subtitle": "代码编辑器",
+      "source": "app-index",
+      "applicationSource": "start-menu",
+      "icon": {
+        "kind": "app",
+        "appId": "vscode"
+      },
+      "primaryAction": {
+        "kind": "launch-app",
+        "appId": "vscode"
+      },
+      "actions": [
+        {
+          "kind": "reveal-app",
+          "appId": "vscode"
+        }
+      ],
+      "foo": true
+    }
+  ]
+}
