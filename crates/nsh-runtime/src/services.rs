@@ -155,6 +155,27 @@ pub trait HostServices: Send + Sync {
         Err(HostServiceError::unsupported("clipboard.writeImage"))
     }
 
+    /// 直接复制插件生成的 PNG 字节；实现负责有界 PNG 校验与敏感标记透传。
+    fn clipboard_write_png(
+        &self,
+        _context: &HostServiceContext,
+        _base64: &str,
+        _sensitive: bool,
+    ) -> HostServiceResult<()> {
+        Err(HostServiceError::unsupported("clipboard.writePng"))
+    }
+
+    /// 受控剪贴板历史服务；`op` 与有界 JSON `payload` 已通过 v1 契约校验，
+    /// 权限、单独授权、活请求与实际执行由宿主服务实现负责，默认明确拒绝。
+    fn clipboard_history(
+        &self,
+        _context: &HostServiceContext,
+        _op: &str,
+        _payload: &str,
+    ) -> HostServiceResult<String> {
+        Err(HostServiceError::unsupported("clipboard.history"))
+    }
+
     /// 读取插件隔离存储中的一个键，不存在返回 None。
     fn storage_get(
         &self,
@@ -318,6 +339,11 @@ pub trait HostServices: Send + Sync {
         _body: &str,
     ) -> HostServiceResult<()> {
         Err(HostServiceError::unsupported("notification.show"))
+    }
+
+    /// 请求宿主确认后打开 HTTPS 链接；返回是否实际确认并打开，默认拒绝且不打开。
+    fn app_open_url(&self, _context: &HostServiceContext, _url: &str) -> HostServiceResult<bool> {
+        Err(HostServiceError::unsupported("app.openUrl"))
     }
 }
 

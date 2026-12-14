@@ -16,7 +16,10 @@ use runba_launcher_view::{InstantResult, LauncherContext, LauncherItem};
 use runba_search::CommandItem;
 use tokio::runtime::Handle;
 
+use std::sync::Arc;
+
 use super::plugins::LivePlugins;
+use super::system::DesktopSystemPort;
 
 /// 一个活动插件命令在启动器侧的全部视图元数据。
 ///
@@ -176,6 +179,11 @@ pub trait PluginIntegration: Send + Sync {
 
     /// 暴露真实组合根供 `LauncherRuntime` 访问共享引擎/窗口服务；`NoPlugins` 返回 None。
     fn as_live_plugins(&self) -> Option<&LivePlugins> {
+        None
+    }
+
+    /// 返回桌面系统端口（隔离或真实）；无插件实现返回 None 时运行时会回退安全隔离端口。
+    fn system_port(&self) -> Option<Arc<dyn DesktopSystemPort>> {
         None
     }
 

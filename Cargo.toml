@@ -12,6 +12,8 @@ members = [
     "crates/plugin-runtime",
     "crates/ui",
     "crates/desktop",
+    # P20m 剪贴板历史 Win32 FFI 辅助 crate 位于 desktop 源码目录下，独立成员避免放宽主 crate 的 forbid(unsafe_code)。
+    "crates/desktop/src/launcher/native_services/history/native",
     "crates/xtask",
     "crates/app-index",
     "crates/launcher-view",

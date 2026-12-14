@@ -31,10 +31,17 @@ pub use engine::{
 pub use error::PluginHostError;
 pub use isolated::{IsolatedRoot, IsolationLock, validate_isolated_root};
 pub use services::{
-    ClipboardBackend, ClipboardImage, ConfirmDialog, DeclaredActionOutcome, HostAccessContext,
+    CLIPBOARD_PNG_MAX_BYTES, CLIPBOARD_PNG_MAX_PIXELS, CLIPBOARD_PNG_MAX_SIDE,
+    ClipboardAutoPasteBackend, ClipboardBackend, ClipboardFile, ClipboardHistoryClock,
+    ClipboardHistoryContent, ClipboardHistoryEvent, ClipboardHistoryEventSink,
+    ClipboardHistoryEventSource, ClipboardHistoryHostConfig, ClipboardHistoryImage,
+    ClipboardHistoryKeyService, ClipboardHistoryKeyStatus, ClipboardHistoryService, ClipboardImage,
+    ClipboardSystemEvent, ConfirmDialog, DeclaredActionOutcome, HostAccessContext,
     HostServiceBindings, HostServiceStack, InteractionBackend, NetworkFetchRequest,
     NetworkFetchResponse, NetworkTransport, NotificationRequest, ResourceBackend, SaveTarget,
-    SelectedResource, UnsupportedClipboardBackend, UnsupportedInteractionBackend,
+    SelectedResource, SystemClipboardHistoryClock, UnavailableClipboardHistoryKeyService,
+    UnsupportedClipboardAutoPasteBackend, UnsupportedClipboardBackend,
+    UnsupportedClipboardHistoryEventSource, UnsupportedInteractionBackend,
     UnsupportedResourceBackend, UreqNetworkTransport, WindowAction,
 };
 

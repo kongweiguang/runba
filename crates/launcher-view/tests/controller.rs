@@ -1096,3 +1096,50 @@ fn hosting_real_items_through_public_api() {
         Some(ContextKind::Url)
     );
 }
+
+/// P21 外观/语言设置必须立即反映到控制器布局与菜单，而不是只写入配置。
+#[test]
+fn appearance_and_language_preferences_apply_immediately() {
+    let mut controller = LauncherController::new(
+        runba_launcher_view::LauncherData::default(),
+        LauncherOptions {
+            width: 800.0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(controller.columns(), 8);
+    assert!(controller.set_icon_density(Some(6)));
+    assert_eq!(controller.columns(), 6);
+    assert_eq!(controller.layout().columns, 6);
+    assert!(controller.set_icon_density(None));
+    assert_eq!(controller.columns(), 8);
+    assert!(controller.set_width(680.0));
+    assert_eq!(controller.columns(), 6);
+    assert!(controller.set_icon_density(Some(8)));
+    assert_eq!(controller.columns(), 8);
+    assert_eq!(controller.layout().columns, 8);
+
+    assert!(controller.set_font_scale(1.08));
+    assert!((controller.font_scale() - 1.08).abs() < 0.001);
+    assert!(controller.set_font_scale(9.0));
+    assert!((controller.font_scale() - 1.3).abs() < 0.001);
+    assert!(controller.set_motion_enabled(false));
+    assert!(!controller.motion_enabled());
+
+    assert!(controller.set_language(runba_launcher_view::LanguageKind::EnUs));
+    assert_eq!(
+        controller.language(),
+        runba_launcher_view::LanguageKind::EnUs
+    );
+    assert_eq!(
+        controller
+            .brand_menu_entries()
+            .first()
+            .map(|entry| entry.label.as_str()),
+        Some("Plugin Center")
+    );
+    assert_eq!(
+        GroupKind::Results.title_for(runba_launcher_view::LanguageKind::EnUs),
+        "Results"
+    );
+}

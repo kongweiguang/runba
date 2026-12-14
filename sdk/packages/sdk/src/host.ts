@@ -25,9 +25,13 @@ import {
 } from "./errors.js";
 import type { CancellationToken } from "./cancellation.js";
 import type { LifecycleController } from "./lifecycle.js";
+import { hostFromHttpsUrl } from "./permissions.js";
 import type { PermissionGate } from "./permissions.js";
 import { bytesToBase64, base64ToBytes, requireImageHandle, resourceId } from "./resources.js";
+import { CLIPBOARD_HISTORY_OPS } from "./host-types.js";
 import type {
+  ClipboardHistoryOp,
+  ClipboardHistoryRequest,
   ClipboardWriteOptions,
   DialogConfirmInput,
   FilesPickOptions,
@@ -49,6 +53,146 @@ import type {
 import { cloneJson, deepFreeze, isRecord } from "./utils.js";
 
 const MAX_SAFE_GENERATION = 9007199254740991;
+const MAX_CLIPBOARD_HISTORY_PAYLOAD_CHARS = 65_536;
+const MAX_PNG_BASE64_CHARS = 8 * 1024 * 1024;
+const MAX_PNG_BYTES = 6 * 1024 * 1024;
+const MAX_PNG_SIDE = 8_192;
+const MAX_PNG_PIXELS = 16_000_000;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/** 校验 app.openUrl 的 HTTPS 地址基本形状；完整 host/端口规则仍由宿主播次核验，
+ * 这里只提前拦截非字符串、空白/控制字符、非 HTTPS、凭据与显式端口。 */
+function normalizeOpenUrl(url: string): string {
+  if (typeof url !== "string" || url.length === 0 || url.length > 8192) {
+    throw new RunbaError("invalid-request", "打开链接需要 1–8192 字符的 HTTPS 地址");
+  }
+  for (let index = 0; index < url.length; index += 1) {
+    const code = url.charCodeAt(index);
+    if (code <= 0x20 || code === 0x7f) {
+      throw new RunbaError("invalid-request", "打开链接地址不能包含空白或控制字符");
+    }
+  }
+  if (!/^https:\/\//iu.test(url) || hostFromHttpsUrl(url) === undefined) {
+    throw new RunbaError("invalid-request", "打开链接只允许无凭据、无显式端口的 HTTPS 地址");
+  }
+  return url;
+}
+
+/** 校验 clipboard.writePng 的 Base64/体积/PNG 签名与 IHDR 尺寸；宿主还会做完整
+ * 块结构、CRC 与尺寸复核，此处只拦截明显坏数据并保持与宿主上限一致。 */
+function normalizePngBase64(base64: string): string {
+  if (typeof base64 !== "string" || base64.length === 0) {
+    throw new RunbaError("invalid-request", "PNG Base64 必须是非空字符串");
+  }
+  if (base64.length > MAX_PNG_BASE64_CHARS) {
+    throw new RunbaError("resource-limit", "PNG Base64 超过 v1 上限");
+  }
+  const bytes = base64ToBytes(base64);
+  if (bytes.length > MAX_PNG_BYTES) {
+    throw new RunbaError("resource-limit", "PNG 超过 6 MiB 体积上限");
+  }
+  if (bytes.length < 33) {
+    throw new RunbaError("invalid-request", "PNG 数据过短或损坏");
+  }
+  for (let index = 0; index < PNG_SIGNATURE.length; index += 1) {
+    if (bytes[index] !== PNG_SIGNATURE[index]) {
+      throw new RunbaError("invalid-request", "数据不是合法 PNG");
+    }
+  }
+  if (
+    bytes[8] !== 0 ||
+    bytes[9] !== 0 ||
+    bytes[10] !== 0 ||
+    bytes[11] !== 13 ||
+    bytes[12] !== 0x49 ||
+    bytes[13] !== 0x48 ||
+    bytes[14] !== 0x44 ||
+    bytes[15] !== 0x52
+  ) {
+    throw new RunbaError("invalid-request", "PNG 首块必须是合法 IHDR");
+  }
+  const width =
+    (((bytes[16] ?? 0) << 24) |
+      ((bytes[17] ?? 0) << 16) |
+      ((bytes[18] ?? 0) << 8) |
+      (bytes[19] ?? 0)) >>>
+    0;
+  const height =
+    (((bytes[20] ?? 0) << 24) |
+      ((bytes[21] ?? 0) << 16) |
+      ((bytes[22] ?? 0) << 8) |
+      (bytes[23] ?? 0)) >>>
+    0;
+  if (width <= 0 || height <= 0) {
+    throw new RunbaError("invalid-request", "PNG 宽高必须大于 0");
+  }
+  if (width > MAX_PNG_SIDE || height > MAX_PNG_SIDE || width * height > MAX_PNG_PIXELS) {
+    throw new RunbaError("resource-limit", "PNG 尺寸或像素数量超过上限");
+  }
+  return base64;
+}
+
+/** 按 Unicode 字符计数，与 Rust 契约的 chars().count() 上限保持同口径。 */
+function clipboardHistoryCharCount(value: string): number {
+  let count = 0;
+  for (const _character of value) count += 1;
+  return count;
+}
+
+/** 序列化并校验剪贴板历史请求；坏 op/非对象负载或超长 JSON 在本地拒绝，
+ * 避免把无效参数送到宿主或把剪贴板正文带入错误消息。 */
+function serializeClipboardHistoryRequest(request: ClipboardHistoryRequest): {
+  op: ClipboardHistoryOp;
+  payload: string;
+} {
+  if (!isRecord(request)) {
+    throw new RunbaError("invalid-request", "剪贴板历史请求必须是对象");
+  }
+  const op = request.op;
+  if (typeof op !== "string" || !(CLIPBOARD_HISTORY_OPS as readonly string[]).includes(op)) {
+    throw new RunbaError("invalid-request", "未知的剪贴板历史操作");
+  }
+  const payloadValue = request.payload === undefined ? {} : request.payload;
+  if (!isRecord(payloadValue)) {
+    throw new RunbaError("invalid-request", "剪贴板历史 payload 必须是对象");
+  }
+  let payload: string;
+  try {
+    payload = JSON.stringify(payloadValue);
+  } catch {
+    throw new RunbaError("invalid-request", "剪贴板历史 payload 无法序列化");
+  }
+  if (typeof payload !== "string" || payload === "undefined") {
+    throw new RunbaError("invalid-request", "剪贴板历史 payload 必须是 JSON 对象");
+  }
+  if (clipboardHistoryCharCount(payload) > MAX_CLIPBOARD_HISTORY_PAYLOAD_CHARS) {
+    throw new RunbaError("invalid-request", "剪贴板历史 payload 超过 65536 字符上限");
+  }
+  return { op: op as ClipboardHistoryOp, payload };
+}
+
+/** 解析宿主回执中的有界 JSON 字符串；结果必须是对象，失败按协议错误上报。 */
+function parseClipboardHistoryResult<T>(encoded: unknown): T {
+  if (typeof encoded !== "string") {
+    throw new RunbaHostError("internal", "剪贴板历史回执缺少 JSON 字符串", {
+      method: "clipboard.history",
+    });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(encoded) as unknown;
+  } catch {
+    throw new RunbaHostError("internal", "剪贴板历史回执不是合法 JSON", {
+      method: "clipboard.history",
+    });
+  }
+  if (!isRecord(parsed)) {
+    throw new RunbaHostError("internal", "剪贴板历史回执必须是 JSON 对象", {
+      method: "clipboard.history",
+    });
+  }
+  return parsed as T;
+}
 
 /** 冻结的请求关联快照；NSH 与 script 都用它构造宿主调用，禁止回写实例代次。 */
 export interface RequestBinding {
@@ -333,6 +477,12 @@ export class HostClient implements HostApi {
     };
     this.app = Object.freeze({
       info: () => this.call("app.info"),
+      openUrl: async (url: string, callOptions?: HostCallOptions) => {
+        const normalized = normalizeOpenUrl(url);
+        return (
+          await this.call("app.openUrl", { url: normalized }, normalizeCallOptions(callOptions))
+        ).opened;
+      },
     });
     this.platform = Object.freeze({
       info: () => this.call("platform.info"),
@@ -359,10 +509,28 @@ export class HostClient implements HostApi {
         if (writeOptions?.sensitive !== undefined) args.sensitive = writeOptions.sensitive;
         await this.call("clipboard.writeImage", args, normalizeCallOptions(writeOptions));
       },
+      writePng: async (base64: string, writeOptions?: ClipboardWriteOptions) => {
+        const validated = normalizePngBase64(base64);
+        const args: { base64: string; sensitive?: boolean } = { base64: validated };
+        if (writeOptions?.sensitive !== undefined) args.sensitive = writeOptions.sensitive;
+        await this.call("clipboard.writePng", args, normalizeCallOptions(writeOptions));
+      },
       subscribe: async (callOptions?: HostCallOptions) =>
         (await this.call("clipboard.subscribe", normalizeCallOptions(callOptions))).subscriptionId,
       unsubscribe: async (subscriptionId: Uuid, callOptions?: HostCallOptions) => {
         await this.call("clipboard.unsubscribe", { subscriptionId }, normalizeCallOptions(callOptions));
+      },
+      history: async <T = Record<string, unknown>>(
+        request: ClipboardHistoryRequest,
+        callOptions?: HostCallOptions,
+      ): Promise<T> => {
+        const { op, payload } = serializeClipboardHistoryRequest(request);
+        const result = await this.call(
+          "clipboard.history",
+          { op, payload },
+          normalizeCallOptions(callOptions),
+        );
+        return parseClipboardHistoryResult<T>(result.result);
       },
     });
     this.storage = Object.freeze({

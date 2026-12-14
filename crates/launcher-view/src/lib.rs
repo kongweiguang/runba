@@ -33,7 +33,7 @@ pub use model::{
     LaunchError, LauncherContext, LauncherData, LauncherEvent, LauncherItem, PanelState, SearchHit,
     SearchOutcome, TextHighlight,
 };
-pub use theme::{ThemeKind, ThemePalette};
+pub use theme::{LanguageKind, ThemeKind, ThemePalette};
 pub use view::LauncherView;
 
 /// P09 视图版本号，用于验收报告与截图清单标注。

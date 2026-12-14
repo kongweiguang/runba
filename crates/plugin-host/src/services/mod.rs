@@ -9,6 +9,8 @@
 //! 数据目录与权限收窄，不缓存权限；系统剪贴板/文件选择/交互回调只通过注入后端
 //! 执行，默认拒绝，不触碰正式用户数据。P20 的剪贴板监听与历史不在此实现。
 
+mod clipboard_history;
+mod png;
 mod resources;
 mod types;
 
@@ -18,7 +20,7 @@ use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -36,16 +38,22 @@ use runba_script_runtime::{HostCallContext, HostCallError, HostCallHandler};
 use serde_json::{Value, json};
 use url::Url;
 
+pub use clipboard_history::ClipboardHistoryService;
 use resources::{
     HandleDirection, IssueRequest, ResourceStore, read_bytes_bounded, read_image_bounded,
     read_text_bounded, write_bytes_bounded,
 };
 pub use types::{
-    ClipboardBackend, ClipboardImage, ConfirmDialog, HostAccessContext, HostServiceBindings,
-    InteractionBackend, NetworkFetchRequest, NetworkFetchResponse, NetworkTransport,
-    NotificationRequest, ResourceBackend, SaveTarget, SelectedResource,
-    UnsupportedClipboardBackend, UnsupportedInteractionBackend, UnsupportedResourceBackend,
-    UreqNetworkTransport, WindowAction,
+    ClipboardAutoPasteBackend, ClipboardBackend, ClipboardFile, ClipboardHistoryClock,
+    ClipboardHistoryContent, ClipboardHistoryEvent, ClipboardHistoryEventSink,
+    ClipboardHistoryEventSource, ClipboardHistoryHostConfig, ClipboardHistoryImage,
+    ClipboardHistoryKeyService, ClipboardHistoryKeyStatus, ClipboardImage, ClipboardSystemEvent,
+    ConfirmDialog, HostAccessContext, HostServiceBindings, InteractionBackend, NetworkFetchRequest,
+    NetworkFetchResponse, NetworkTransport, NotificationRequest, ResourceBackend, SaveTarget,
+    SelectedResource, SystemClipboardHistoryClock, UnavailableClipboardHistoryKeyService,
+    UnsupportedClipboardAutoPasteBackend, UnsupportedClipboardBackend,
+    UnsupportedClipboardHistoryEventSource, UnsupportedInteractionBackend,
+    UnsupportedResourceBackend, UreqNetworkTransport, WindowAction,
 };
 
 /// v1 `HostCallResult.result` 中 `string` 字段的最大字符数（如 storage/settings 值）。
@@ -61,6 +69,12 @@ const MAX_LOG_CHARS: usize = 1024;
 const MAX_PICKED_HANDLES: usize = 100;
 /// 顺序递增临时文件序号；仅用于原子写同目录临时名，不作为随机源。
 static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// `clipboard.writePng` 解码后 PNG 最大字节数（6 MiB，与 v1 Base64 参数上限对齐）。
+pub const CLIPBOARD_PNG_MAX_BYTES: usize = png::MAX_PNG_BYTES;
+/// `clipboard.writePng` PNG 单边最大像素数。
+pub const CLIPBOARD_PNG_MAX_SIDE: u32 = png::MAX_PNG_SIDE;
+/// `clipboard.writePng` PNG 总像素上限。
+pub const CLIPBOARD_PNG_MAX_PIXELS: u64 = png::MAX_PNG_PIXELS;
 
 /// 声明式动作执行结果摘要；不包含文本或 URL 参数，便于宿主只按类型展示回执。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +136,7 @@ pub struct HostServiceStack {
     logs: Mutex<VecDeque<HostLogEntry>>,
     subscriptions: Mutex<HashMap<String, SubscriptionRecord>>,
     declared_action_batches: Mutex<Vec<DeclaredActionBatch>>,
+    clipboard_history: Arc<ClipboardHistoryService>,
     theme_dark: AtomicBool,
 }
 
@@ -154,6 +169,29 @@ impl HostServiceStack {
         host_version: String,
         locales: Vec<String>,
     ) -> Self {
+        Self::new_with_metadata_and_history(
+            manager,
+            bindings,
+            host_version,
+            locales,
+            ClipboardHistoryHostConfig::default(),
+        )
+    }
+
+    /// 带剪贴板历史端口构造服务组合：数据目录取 P06 宿主数据根，历史放在
+    /// `clipboard-history/history.v1.enc`；未注入系统端口时默认关闭且仅会话。
+    pub fn new_with_metadata_and_history(
+        manager: PluginManager,
+        bindings: HostServiceBindings,
+        host_version: String,
+        locales: Vec<String>,
+        history_config: ClipboardHistoryHostConfig,
+    ) -> Self {
+        let clipboard_history = ClipboardHistoryService::new(
+            manager.paths().data_dir().to_path_buf(),
+            bindings.clipboard.clone(),
+            history_config,
+        );
         Self {
             manager,
             host_version,
@@ -164,8 +202,14 @@ impl HostServiceStack {
             logs: Mutex::new(VecDeque::new()),
             subscriptions: Mutex::new(HashMap::new()),
             declared_action_batches: Mutex::new(Vec::new()),
+            clipboard_history,
             theme_dark: AtomicBool::new(false),
         }
+    }
+
+    /// 返回剪贴板历史服务供桌面诊断或测试检查状态；实际插件访问仍只走受控方法。
+    pub fn clipboard_history(&self) -> Arc<ClipboardHistoryService> {
+        self.clipboard_history.clone()
     }
 
     /// 返回宿主服务显式日志副本（只含 `logger.log` 的裁剪单行文本）。
@@ -213,9 +257,17 @@ impl HostServiceStack {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|batch| batch.plugin_id != plugin_id);
+        self.clipboard_history.revoke_plugin(plugin_id);
     }
 
-    /// 清空全部资源句柄、订阅与待执行声明式动作；宿主关闭或引擎退出时调用。
+    /// 宿主开始退出前标记剪贴板历史关闭，使随后逐个插件 stop 回调不会清空
+    /// 已持久化的独立授权配置；引擎退出流程由 `shutdown` 最终停源。
+    pub(crate) fn begin_shutdown(&self) {
+        self.clipboard_history.begin_shutdown();
+    }
+
+    /// 清空全部资源句柄、订阅、待执行声明式动作并停止剪贴板历史事件源；
+    /// 宿主关闭或引擎退出时调用，不删除已加密的历史条目。
     pub fn revoke_all(&self) {
         self.resources.revoke_all();
         self.subscriptions
@@ -226,6 +278,7 @@ impl HostServiceStack {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.clipboard_history.shutdown();
     }
 
     /// 登记一次成功命令返回的原始声明式动作副本，并绑定其插件版本与授权 epoch。
@@ -741,6 +794,29 @@ impl HostServiceStack {
             .write_text(&access.public, text, sensitive)
     }
 
+    /// 剪贴板历史调用：先按活请求实时核验 `clipboard.watch`，再交给历史服务
+    /// 校验独立授权与参数，最后把结果对象编码成有界 JSON 字符串回执。
+    fn op_clipboard_history(
+        &self,
+        access: &AccessContext,
+        op: &str,
+        payload: &str,
+    ) -> HostServiceResult<String> {
+        self.authorize(access, "clipboard.watch", None)?;
+        let result = self
+            .clipboard_history
+            .dispatch(&access.public, op, payload)?;
+        let encoded = serde_json::to_string(&result)
+            .map_err(|_| HostServiceError::new(ErrorCode::Internal, "编码剪贴板历史结果失败"))?;
+        if encoded.chars().count() > MAX_TEXT_CHARS {
+            return Err(HostServiceError::new(
+                ErrorCode::ResourceLimit,
+                "剪贴板历史结果超过 v1 文本上限",
+            ));
+        }
+        Ok(encoded)
+    }
+
     /// 剪贴板写图片：只接受宿主签发、属于当前插件/代次的 image 句柄，≤16 MiB。
     fn op_clipboard_write_image(
         &self,
@@ -765,6 +841,26 @@ impl HostServiceStack {
         let image = ClipboardImage {
             name: record.handle.name.clone(),
             mime: record.handle.mime.as_str().to_owned(),
+            bytes,
+        };
+        self.bindings
+            .clipboard
+            .write_image(&access.public, &image, sensitive)
+    }
+
+    /// 直接复制插件生成的 PNG 字节：只要求 clipboard.write，不签发或放宽任何文件
+    /// 句柄方向；先由有界 PNG 校验拒绝坏数据/超限图片，再交给注入 ClipboardBackend。
+    fn op_clipboard_write_png(
+        &self,
+        access: &AccessContext,
+        base64: &str,
+        sensitive: bool,
+    ) -> HostServiceResult<()> {
+        self.authorize(access, "clipboard.write", None)?;
+        let bytes = png::decode_png_base64(base64)?;
+        let image = ClipboardImage {
+            name: "clipboard.png".to_owned(),
+            mime: "image/png".to_owned(),
             bytes,
         };
         self.bindings
@@ -1059,6 +1155,27 @@ impl HostServiceStack {
             .window_action(&access.public, action)
     }
 
+    /// 插件请求打开外部 HTTPS 链接：无插件权限捷径但必须经宿主明确确认；
+    /// 用户取消不会调用 open_url，确认成功后也只在注入的交互后端打开，禁止自动打开。
+    fn op_app_open_url(&self, access: &AccessContext, url: &str) -> HostServiceResult<bool> {
+        self.ensure_live(access)?;
+        let (_, _host) = validate_https_url(url)?;
+        let dialog = ConfirmDialog {
+            title: "确认打开外部链接".to_owned(),
+            message: format!(
+                "插件 {} 请求在浏览器中打开此链接：{}",
+                access.public.plugin_id, url
+            ),
+            confirm_label: Some("打开".to_owned()),
+            cancel_label: Some("取消".to_owned()),
+        };
+        if !self.bindings.interaction.confirm(&access.public, &dialog)? {
+            return Ok(false);
+        }
+        self.bindings.interaction.open_url(&access.public, url)?;
+        Ok(true)
+    }
+
     /// 记录插件显式日志：只保留清洗后的单行文本和上限内长度，不记录参数或结果。
     fn op_logger_log(
         &self,
@@ -1164,6 +1281,11 @@ impl HostServiceStack {
                 result.insert("version".to_owned(), json!(self.host_version));
                 result.insert("platform".to_owned(), json!(platform_name()));
             }
+            HostMethod::AppOpenUrl => {
+                let url = arg_str(args, "url")?;
+                let opened = self.op_app_open_url(access, url)?;
+                result.insert("opened".to_owned(), json!(opened));
+            }
             HostMethod::PlatformInfo => {
                 self.ensure_live(access)?;
                 result.insert("platform".to_owned(), json!(platform_name()));
@@ -1220,6 +1342,11 @@ impl HostServiceStack {
                 let sensitive = arg_bool_default(args, "sensitive", false)?;
                 self.op_clipboard_write_image(access, handle_id, sensitive)?;
             }
+            HostMethod::ClipboardWritePng => {
+                let base64 = arg_str(args, "base64")?;
+                let sensitive = arg_bool_default(args, "sensitive", false)?;
+                self.op_clipboard_write_png(access, base64, sensitive)?;
+            }
             HostMethod::ClipboardSubscribe => {
                 self.authorize(access, "clipboard.watch", None)?;
                 let id = self.add_subscription(access, SubscriptionKind::Clipboard)?;
@@ -1229,6 +1356,12 @@ impl HostServiceStack {
                 self.authorize(access, "clipboard.watch", None)?;
                 let id = arg_str(args, "subscriptionId")?;
                 self.remove_subscription(access, SubscriptionKind::Clipboard, id)?;
+            }
+            HostMethod::ClipboardHistory => {
+                let op = arg_str(args, "op")?;
+                let payload = arg_str(args, "payload")?;
+                let encoded = self.op_clipboard_history(access, op, payload)?;
+                result.insert("result".to_owned(), json!(encoded));
             }
             HostMethod::FilesPick => {
                 let extensions = arg_opt_string_list(args, "extensions")?;
@@ -1401,6 +1534,34 @@ impl HostServices for HostServiceStack {
     ) -> HostServiceResult<()> {
         let access = Self::access_from_nsh(context);
         self.op_clipboard_write_image(&access, handle_id, sensitive)
+    }
+
+    /// P13 直接复制 PNG 入口；与 P12 共用同一有界校验与剪贴板后端写入。
+    fn clipboard_write_png(
+        &self,
+        context: &HostServiceContext,
+        base64: &str,
+        sensitive: bool,
+    ) -> HostServiceResult<()> {
+        let access = Self::access_from_nsh(context);
+        self.op_clipboard_write_png(&access, base64, sensitive)
+    }
+
+    /// P13 确认后打开 HTTPS 链接入口；与 P12 共用同一宿主确认与交互后端。
+    fn app_open_url(&self, context: &HostServiceContext, url: &str) -> HostServiceResult<bool> {
+        let access = Self::access_from_nsh(context);
+        self.op_app_open_url(&access, url)
+    }
+
+    /// P13 剪贴板历史入口复用同一实时授权、独立授权与有界 JSON 编码实现。
+    fn clipboard_history(
+        &self,
+        context: &HostServiceContext,
+        op: &str,
+        payload: &str,
+    ) -> HostServiceResult<String> {
+        let access = Self::access_from_nsh(context);
+        self.op_clipboard_history(&access, op, payload)
     }
 
     /// P13 隔离存储读取入口。
@@ -1672,6 +1833,15 @@ fn validate_https_url(raw: &str) -> HostServiceResult<(Url, String)> {
         return Err(HostServiceError::new(
             ErrorCode::InvalidRequest,
             "network.fetch URL 长度超出范围",
+        ));
+    }
+    if raw
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(HostServiceError::new(
+            ErrorCode::InvalidRequest,
+            "URL 不能包含空白或控制字符",
         ));
     }
     let url = Url::parse(raw).map_err(|_| {

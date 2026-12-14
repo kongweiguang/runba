@@ -556,6 +556,8 @@ pub struct HostCallResult {
 pub enum HostMethod {
     #[serde(rename = "app.info")]
     AppInfo,
+    #[serde(rename = "app.openUrl")]
+    AppOpenUrl,
     #[serde(rename = "platform.info")]
     PlatformInfo,
     #[serde(rename = "context.current")]
@@ -568,10 +570,14 @@ pub enum HostMethod {
     ClipboardWriteText,
     #[serde(rename = "clipboard.writeImage")]
     ClipboardWriteImage,
+    #[serde(rename = "clipboard.writePng")]
+    ClipboardWritePng,
     #[serde(rename = "clipboard.subscribe")]
     ClipboardSubscribe,
     #[serde(rename = "clipboard.unsubscribe")]
     ClipboardUnsubscribe,
+    #[serde(rename = "clipboard.history")]
+    ClipboardHistory,
     #[serde(rename = "storage.get")]
     StorageGet,
     #[serde(rename = "storage.set")]
@@ -621,14 +627,17 @@ pub enum HostMethod {
 impl HostMethod {
     pub const ALL: &[Self] = &[
         Self::AppInfo,
+        Self::AppOpenUrl,
         Self::PlatformInfo,
         Self::ContextCurrent,
         Self::CommandInvoke,
         Self::ClipboardReadText,
         Self::ClipboardWriteText,
         Self::ClipboardWriteImage,
+        Self::ClipboardWritePng,
         Self::ClipboardSubscribe,
         Self::ClipboardUnsubscribe,
+        Self::ClipboardHistory,
         Self::StorageGet,
         Self::StorageSet,
         Self::StorageDelete,
@@ -656,14 +665,17 @@ impl HostMethod {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AppInfo => "app.info",
+            Self::AppOpenUrl => "app.openUrl",
             Self::PlatformInfo => "platform.info",
             Self::ContextCurrent => "context.current",
             Self::CommandInvoke => "command.invoke",
             Self::ClipboardReadText => "clipboard.readText",
             Self::ClipboardWriteText => "clipboard.writeText",
             Self::ClipboardWriteImage => "clipboard.writeImage",
+            Self::ClipboardWritePng => "clipboard.writePng",
             Self::ClipboardSubscribe => "clipboard.subscribe",
             Self::ClipboardUnsubscribe => "clipboard.unsubscribe",
+            Self::ClipboardHistory => "clipboard.history",
             Self::StorageGet => "storage.get",
             Self::StorageSet => "storage.set",
             Self::StorageDelete => "storage.delete",

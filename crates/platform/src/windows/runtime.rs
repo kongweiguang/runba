@@ -43,6 +43,14 @@ use crate::windows::win32;
 /// 隐藏宿主窗口类名；供本模块及测试定位本任务窗口，不用于跟踪其他程序。
 pub const HOST_WINDOW_CLASS: &str = "RunbaPlatformHost";
 
+/// 独立条目快捷键的注册记录；使用 100 以上的热键 ID，避免与全局唤起键的 1/2 轮换冲突。
+#[derive(Debug, Clone)]
+struct ItemHotkeyBinding {
+    id: i32,
+    item_id: String,
+    shortcut: String,
+}
+
 /// 会话事件泵结果；`quit_requested` 表示收到退出请求但清理尚未执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PumpOutcome {
@@ -378,6 +386,9 @@ pub struct PlatformRuntime {
     fallback_entries: Vec<String>,
     last_placement: Option<WindowPlacement>,
     focus: FocusTracker,
+    item_hotkeys: Vec<ItemHotkeyBinding>,
+    next_item_hotkey_id: i32,
+    triggered_items: VecDeque<String>,
     quit_requested: bool,
     shutdown_report: Option<CleanupReport>,
 }
@@ -424,6 +435,9 @@ impl PlatformRuntime {
             fallback_entries: SessionStatus::fallback_entries(),
             last_placement: None,
             focus: FocusTracker::default(),
+            item_hotkeys: Vec::new(),
+            next_item_hotkey_id: 100,
+            triggered_items: VecDeque::new(),
             quit_requested: false,
             shutdown_report: None,
         };
@@ -708,6 +722,114 @@ impl PlatformRuntime {
         }
     }
 
+    /// 分配下一个独立条目热键 ID；系统热键 ID 范围为 0x0000..=0xBFFF，跳过全局键 1/2。
+    fn alloc_item_hotkey_id(&mut self) -> Result<i32, String> {
+        let id = self.next_item_hotkey_id;
+        if id >= 0xBFFF {
+            return Err("独立快捷键数量超过系统上限".to_owned());
+        }
+        self.next_item_hotkey_id += 1;
+        Ok(id)
+    }
+
+    /// 事务式替换全部独立条目快捷键：先注册新组合再释放旧组合，任何冲突/失败保持旧绑定。
+    ///
+    /// 独立快捷键只在用户显式保存设置或启动应用设置时调用；测试可通过私有桌面或
+    /// 注入平台假实现验证，不触碰用户真实桌面。
+    pub fn set_item_shortcuts(&mut self, bindings: &[(String, String)]) -> Result<(), String> {
+        let mut parsed = Vec::with_capacity(bindings.len());
+        let mut seen = std::collections::BTreeSet::new();
+        let global_active = self
+            .active_hotkey
+            .as_ref()
+            .map(|active| active.text.clone());
+        for (item_id, text) in bindings {
+            if item_id.trim().is_empty() || item_id.len() > 256 {
+                return Err("独立快捷键条目 ID 无效".to_owned());
+            }
+            let shortcut =
+                Shortcut::parse(text).map_err(|reason| format!("快捷键无效：{reason}"))?;
+            if shortcut.is_reserved() {
+                return Err(format!(
+                    "快捷键 `{}` 属于系统保留组合",
+                    shortcut.normalized()
+                ));
+            }
+            let normalized = shortcut.normalized();
+            if global_active.as_deref() == Some(normalized.as_str())
+                || (global_active.is_none() && normalized == self.hotkey_status.requested)
+            {
+                return Err(format!("快捷键 {normalized} 已被全局唤起键占用"));
+            }
+            if !seen.insert(normalized.to_ascii_lowercase()) {
+                return Err(format!("独立快捷键 {normalized} 重复绑定"));
+            }
+            parsed.push((item_id.clone(), normalized, shortcut));
+        }
+        let mut registered: Vec<ItemHotkeyBinding> = Vec::with_capacity(parsed.len());
+        for (item_id, normalized, shortcut) in parsed {
+            let id = match self.alloc_item_hotkey_id() {
+                Ok(id) => id,
+                Err(reason) => {
+                    for binding in &registered {
+                        let _ = unregister_hotkey(self.host_hwnd, binding.id);
+                    }
+                    return Err(reason);
+                }
+            };
+            if let Err(failure) = register_hotkey(self.host_hwnd, id, &shortcut) {
+                for binding in &registered {
+                    let _ = unregister_hotkey(self.host_hwnd, binding.id);
+                }
+                let reason = match failure {
+                    HotkeyRegisterError::Conflict(reason)
+                    | HotkeyRegisterError::Unavailable(reason) => reason,
+                };
+                return Err(format!("无法注册独立快捷键 `{normalized}`：{reason}"));
+            }
+            registered.push(ItemHotkeyBinding {
+                id,
+                item_id,
+                shortcut: normalized,
+            });
+        }
+        let old = std::mem::take(&mut self.item_hotkeys);
+        let mut failed_old = Vec::new();
+        for binding in &old {
+            if !unregister_hotkey(self.host_hwnd, binding.id) {
+                failed_old.push(binding.clone());
+            }
+        }
+        if !failed_old.is_empty() {
+            // 旧键释放失败极罕见；回滚新键并尝试恢复旧键，避免留下未报告的重复热键。
+            for binding in &registered {
+                let _ = unregister_hotkey(self.host_hwnd, binding.id);
+            }
+            for binding in failed_old {
+                if let Ok(shortcut) = Shortcut::parse(&binding.shortcut) {
+                    let _ = register_hotkey(self.host_hwnd, binding.id, &shortcut);
+                }
+            }
+            self.item_hotkeys = old;
+            return Err("无法释放旧独立快捷键，已保留原绑定".to_owned());
+        }
+        self.item_hotkeys = registered;
+        Ok(())
+    }
+
+    /// 当前已注册的独立快捷键快照；供状态核对与设置回读使用。
+    pub fn item_shortcuts(&self) -> Vec<(String, String)> {
+        self.item_hotkeys
+            .iter()
+            .map(|binding| (binding.item_id.clone(), binding.shortcut.clone()))
+            .collect()
+    }
+
+    /// 取出独立快捷键触发的条目 ID；由桌面主线程在下一 tick 执行对应条目。
+    pub fn take_item_triggers(&mut self) -> Vec<String> {
+        self.triggered_items.drain(..).collect()
+    }
+
     /// 处理隐藏宿主窗口过程入队的低层事件。
     fn handle_raw_event(&mut self, event: RawEvent) -> Result<(), String> {
         match event {
@@ -715,7 +837,14 @@ impl PlatformRuntime {
                 if let Some(active) = &self.active_hotkey
                     && active.id == id as i32
                 {
-                    self.do_toggle()?;
+                    return self.do_toggle();
+                }
+                if let Some(binding) = self
+                    .item_hotkeys
+                    .iter()
+                    .find(|binding| binding.id == id as i32)
+                {
+                    self.triggered_items.push_back(binding.item_id.clone());
                 }
                 Ok(())
             }
@@ -967,6 +1096,12 @@ impl PlatformRuntime {
         if let Some(active) = self.active_hotkey.take() {
             report.hotkey_unregistered = unregister_hotkey(self.host_hwnd, active.id);
         }
+        for binding in self.item_hotkeys.drain(..) {
+            if !unregister_hotkey(self.host_hwnd, binding.id) {
+                report.hotkey_unregistered = false;
+            }
+        }
+        self.triggered_items.clear();
         let requested = self.hotkey_status.requested.clone();
         self.hotkey_status = HotkeyStatus::inactive(requested);
         self.tray_status = TrayStatus::unavailable("会话已停止");

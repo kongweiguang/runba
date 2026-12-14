@@ -12,6 +12,17 @@
       }
     },
     {
+      "method": "app.openUrl",
+      "permission": null,
+      "args": {
+        "url": "string"
+      },
+      "optional": [],
+      "result": {
+        "opened": "boolean"
+      }
+    },
+    {
       "method": "platform.info",
       "permission": null,
       "args": {},
@@ -71,6 +82,16 @@
       "result": {}
     },
     {
+      "method": "clipboard.writePng",
+      "permission": "clipboard.write",
+      "args": {
+        "base64": "base64",
+        "sensitive": "boolean"
+      },
+      "optional": ["sensitive"],
+      "result": {}
+    },
+    {
       "method": "clipboard.subscribe",
       "permission": "clipboard.watch",
       "args": {},
@@ -87,6 +108,18 @@
       },
       "optional": [],
       "result": {}
+    },
+    {
+      "method": "clipboard.history",
+      "permission": "clipboard.watch",
+      "args": {
+        "op": "string",
+        "payload": "text"
+      },
+      "optional": [],
+      "result": {
+        "result": "text"
+      }
     },
     {
       "method": "storage.get",

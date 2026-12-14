@@ -34,8 +34,9 @@ use crate::model::{
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, FIRST_NOTE_HEIGHT, GROUP_GAP,
-    GROUP_HEAD_HEIGHT, ICON_BOX, INSTANT_ROW_HEIGHT, NOTICE_GAP, NOTICE_HEIGHT, RADIUS_TILE,
-    RADIUS_WINDOW, TOPBAR_HEIGHT, ThemeKind, ThemePalette, display_font, mono_font, ui_font,
+    GROUP_HEAD_HEIGHT, ICON_BOX, INSTANT_ROW_HEIGHT, LanguageKind, NOTICE_GAP, NOTICE_HEIGHT,
+    RADIUS_TILE, RADIUS_WINDOW, TOPBAR_HEIGHT, ThemeKind, ThemePalette, display_font, mono_font,
+    ui_font,
 };
 
 /// 透明色；用于未选中格子的透明边框，保持网格几何一致。
@@ -53,8 +54,7 @@ struct FieldMetrics {
     y: f32,
     height: f32,
     origin_x: f32,
-    scroll_x: f32,
-    boundaries: Vec<(usize, f32)>,
+    available: f32,
 }
 
 /// 面板顶栏高度；返回按钮、名称与关闭按钮共用同一几何，验收点击坐标可直接复用。
@@ -130,6 +130,34 @@ impl LauncherView {
     pub fn set_theme(&mut self, theme: ThemeKind, cx: &mut Context<Self>) {
         self.controller.set_theme(theme);
         self.finish(cx);
+    }
+
+    /// 更新界面语言；仅重绘文案，不重置查询与选中状态。
+    pub fn set_language(&mut self, language: LanguageKind, cx: &mut Context<Self>) {
+        if self.controller.set_language(language) {
+            self.finish(cx);
+        }
+    }
+
+    /// 同步字号缩放系数；下一次绘制立即按新字号排版，布局高度保持固定。
+    pub fn set_font_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        if self.controller.set_font_scale(scale) {
+            self.finish(cx);
+        }
+    }
+
+    /// 同步图标密度固定列数（None 为自动）；变化时重绘并同步窗口高度。
+    pub fn set_icon_density(&mut self, columns: Option<usize>, cx: &mut Context<Self>) {
+        if self.controller.set_icon_density(columns) {
+            self.finish(cx);
+        }
+    }
+
+    /// 同步动效开关；关闭后不再安排平滑窗口过渡帧。
+    pub fn set_motion_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.controller.set_motion_enabled(enabled) {
+            self.finish(cx);
+        }
     }
 
     /// 回填宿主数据快照（最近使用、已固定、首次启动推荐与可处理命令）。
@@ -586,10 +614,10 @@ impl EntityInputHandler for LauncherView {
     fn character_index_for_point(
         &mut self,
         point: gpui_kit::Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let byte = self.byte_for_window_x(point.x.as_f32())?;
+        let byte = self.byte_for_window_x(window, point.x.as_f32())?;
         Some(utf16_from_byte(self.controller.query(), byte))
     }
 
@@ -626,14 +654,19 @@ impl Render for LauncherView {
         let height_mismatch = (viewport.height.as_f32() - target_height).abs() > 0.5;
         if width_mismatch || height_mismatch {
             let target = size(px(layout.width), px(target_height));
-            window.on_next_frame(move |window, _cx| {
-                let current = window.viewport_size();
-                if (current.width.as_f32() - target.width.as_f32()).abs() > 0.5
-                    || (current.height.as_f32() - target.height.as_f32()).abs() > 0.5
-                {
-                    window.resize(target);
-                }
-            });
+            if self.controller.motion_enabled() {
+                window.on_next_frame(move |window, _cx| {
+                    let current = window.viewport_size();
+                    if (current.width.as_f32() - target.width.as_f32()).abs() > 0.5
+                        || (current.height.as_f32() - target.height.as_f32()).abs() > 0.5
+                    {
+                        window.resize(target);
+                    }
+                });
+            } else {
+                // 关闭动效时直接同步尺寸，避免额外下一帧过渡；"减弱动效"因此有可观察差异。
+                window.resize(target);
+            }
         }
         if self.panel.is_some() {
             self.build_panel_root(theme, cx)
@@ -920,7 +953,8 @@ impl LauncherView {
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus_handle, cx);
                             let extend = event.modifiers.shift;
-                            if let Some(byte) = this.byte_for_window_x(event.position.x.as_f32())
+                            if let Some(byte) =
+                                this.byte_for_window_x(window, event.position.x.as_f32())
                                 && this.controller.set_text_caret(byte, extend)
                             {
                                 window.invalidate_character_coordinates();
@@ -937,24 +971,55 @@ impl LauncherView {
 
     /// 把窗口横向坐标映射到最近的原文字节边界；没有有效绘制几何时返回 None。
     ///
-    /// 画布绘制时已按当前文本与横向滚动记录每个字符边界的 x，命中时只做最近点
-    /// 选择，避免点击处理重复排版或在中文/表情边界上落到半字符位置。
-    fn byte_for_window_x(&self, window_x: f32) -> Option<usize> {
-        let metrics = self.field_metrics.borrow();
+    /// 这里用当前查询文本与最新光标重新排版计算边界，而不是直接读取上一次绘制保存的
+    /// `boundaries`：输入后、下一帧绘制前发生鼠标点击时，缓存仍是旧文本的宽度，
+    /// 会让点击落回旧字符位置（P10 曾复现 `xayb`）。重新排版只读文本系统度量，
+    /// 不修改状态，仍按最近边界选择，避免中文/表情落到半字符位置。
+    fn byte_for_window_x(&self, window: &mut Window, window_x: f32) -> Option<usize> {
+        let metrics = self.field_metrics.borrow().clone();
         if metrics.height <= 0.0 {
             return None;
         }
-        let raw_x = window_x - metrics.origin_x + metrics.scroll_x;
-        let Some((mut best_byte, mut best_x)) = metrics.boundaries.first().copied() else {
+        let text = self.controller.query();
+        if text.is_empty() {
             return Some(0);
+        }
+        let font_size = px(23.0 * self.controller.font_scale());
+        let run = TextRun {
+            len: text.len(),
+            font: display_font(460.0),
+            color: rgba(0x00000000).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
         };
-        for &(byte, boundary_x) in &metrics.boundaries[1..] {
-            if (raw_x - boundary_x).abs() < (raw_x - best_x).abs() {
+        let line = window.text_system().shape_line(
+            SharedString::from(text.to_owned()),
+            font_size,
+            std::slice::from_ref(&run),
+            None,
+        );
+        let available = metrics.available.max(24.0);
+        let caret_byte = floor_char_boundary(text, self.controller.text_caret());
+        let caret_raw = line.x_for_index(caret_byte).as_f32();
+        let total_width = line.width().as_f32();
+        let max_scroll = (total_width - (available - 6.0)).max(0.0);
+        let scroll_x = (caret_raw - (available - 10.0)).clamp(0.0, max_scroll);
+        let raw_x = window_x - metrics.origin_x + scroll_x;
+        let mut best_byte = 0usize;
+        let mut best_distance = (raw_x - line.x_for_index(0).as_f32()).abs();
+        for (byte, _) in text.char_indices().skip(1) {
+            let boundary_x = line.x_for_index(byte).as_f32();
+            let distance = (raw_x - boundary_x).abs();
+            if distance < best_distance {
                 best_byte = byte;
-                best_x = boundary_x;
+                best_distance = distance;
             }
         }
-        let _ = best_x;
+        let end_x = line.x_for_index(text.len()).as_f32();
+        if (raw_x - end_x).abs() < best_distance {
+            best_byte = text.len();
+        }
         Some(best_byte)
     }
 
@@ -964,6 +1029,11 @@ impl LauncherView {
         let entity = cx.entity();
         let focus = self.focus_handle.clone();
         let metrics = self.field_metrics.clone();
+        let scale = self.controller.font_scale();
+        let placeholder = match self.controller.language() {
+            LanguageKind::ZhCn => "搜索应用、插件和文件夹…",
+            LanguageKind::EnUs => "Search apps, plugins, and folders…",
+        };
         let text = self.controller.query().to_owned();
         let selection = self.controller.text_selection();
         let marked = self.controller.text_marked();
@@ -976,12 +1046,11 @@ impl LauncherView {
                     cx,
                 );
                 let focused = focus.is_focused(window);
-                let font_size = px(23.0);
-                let line_height = px(30.0);
+                let font_size = px(23.0 * scale);
+                let line_height = px(30.0 * scale);
                 let available = (bounds.size.width.as_f32() - 34.0).max(24.0);
                 let text_top = ((bounds.size.height.as_f32() - 30.0) / 2.0).max(0.0);
                 if text.is_empty() {
-                    let placeholder = "搜索应用、插件和文件夹…";
                     let runs = [TextRun {
                         len: placeholder.len(),
                         font: display_font(400.0),
@@ -1001,11 +1070,10 @@ impl LauncherView {
                         .ok();
                     *metrics.borrow_mut() = FieldMetrics {
                         caret_x: 0.0,
-                        y: text_top + 3.0,
-                        height: 24.0,
+                        y: text_top + 3.0 * scale,
+                        height: 24.0 * scale,
                         origin_x: bounds.origin.x.as_f32(),
-                        scroll_x: 0.0,
-                        boundaries: vec![(0, 0.0)],
+                        available,
                     };
                     return;
                 }
@@ -1087,24 +1155,17 @@ impl LauncherView {
                 if focused && selection.is_empty() {
                     let caret_x = bounds.origin.x + px(caret_raw - scroll_x);
                     let caret_bounds = Bounds::new(
-                        point(caret_x, bounds.origin.y + px(text_top + 3.0)),
-                        size(px(2.0), px(24.0)),
+                        point(caret_x, bounds.origin.y + px(text_top + 3.0 * scale)),
+                        size(px(2.0), px(24.0 * scale)),
                     );
                     window.paint_quad(fill(caret_bounds, theme.accent).corner_radii(px(1.0)));
                 }
-                let mut boundaries = Vec::with_capacity(text.chars().count() + 1);
-                boundaries.push((0, line.x_for_index(0).as_f32()));
-                for (byte, ch) in text.char_indices() {
-                    let end = byte + ch.len_utf8();
-                    boundaries.push((end, line.x_for_index(end).as_f32()));
-                }
                 *metrics.borrow_mut() = FieldMetrics {
                     caret_x: caret_raw - scroll_x,
-                    y: text_top + 3.0,
-                    height: 24.0,
+                    y: text_top + 3.0 * scale,
+                    height: 24.0 * scale,
                     origin_x: bounds.origin.x.as_f32(),
-                    scroll_x,
-                    boundaries,
+                    available,
                 };
             },
         )
@@ -1170,6 +1231,7 @@ impl LauncherView {
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scale = self.controller.font_scale();
         let label = context.label.clone();
         let kind_label = context.kind.label();
         let icon = context.icon;
@@ -1194,7 +1256,7 @@ impl LauncherView {
                     .border_1()
                     .border_color(theme.line)
                     .bg(theme.card)
-                    .text_size(px(11.5))
+                    .text_size(px(11.5 * scale))
                     .text_color(theme.text2)
                     .child(mono_icon(icon, 14.0, theme.accent))
                     .child(
@@ -1209,7 +1271,7 @@ impl LauncherView {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(10.0))
+                            .text_size(px(10.0 * scale))
                             .text_color(theme.faint)
                             .child(kind_label),
                     )
@@ -1242,6 +1304,7 @@ impl LauncherView {
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scale = self.controller.font_scale();
         let mut content: Vec<AnyElement> = Vec::new();
         // 启动失败提示固定展示在内容顶部，失败原因与重试/重扫/诊断放在同一张卡上。
         if let Some(error) = self.controller.launch_error() {
@@ -1256,7 +1319,7 @@ impl LauncherView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .text_size(px(11.0))
+                    .text_size(px(11.0 * scale))
                     .text_color(theme.faint)
                     .child(mono_icon("sparkle", 15.0, theme.match_color))
                     .child(
@@ -1316,14 +1379,14 @@ impl LauncherView {
                         .child(
                             div()
                                 .font(ui_font(610.0))
-                                .text_size(px(13.0))
+                                .text_size(px(13.0 * scale))
                                 .text_color(theme.text)
                                 .child(group.title),
                         )
                         .children(group.subtitle.map(|subtitle| {
                             div()
                                 .font(ui_font(400.0))
-                                .text_size(px(11.0))
+                                .text_size(px(11.0 * scale))
                                 .text_color(theme.faint)
                                 .child(subtitle)
                                 .into_any_element()
@@ -1341,7 +1404,7 @@ impl LauncherView {
                     .items_center()
                     .cursor_pointer()
                     .font(ui_font(500.0))
-                    .text_size(px(12.0))
+                    .text_size(px(12.0 * scale))
                     .text_color(theme.muted)
                     .hover(move |style| style.bg(theme.hover).text_color(theme.text))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
@@ -1466,6 +1529,7 @@ impl LauncherView {
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scale = self.controller.font_scale();
         let title = rendered.item.title.clone();
         let runs = cell_title_runs(&title, &rendered.highlights, theme, selected);
         let name_color = if selected { theme.text } else { theme.text2 };
@@ -1499,8 +1563,8 @@ impl LauncherView {
                     .line_clamp(2)
                     .text_align(TextAlign::Center)
                     .font(ui_font(450.0))
-                    .text_size(px(13.0))
-                    .line_height(px(16.0))
+                    .text_size(px(13.0 * scale))
+                    .line_height(px(16.0 * scale))
                     .text_color(name_color)
                     .child(StyledText::new(title).with_runs(runs)),
             );
@@ -1551,6 +1615,7 @@ impl LauncherView {
         let Some(instant) = &rendered.instant else {
             return self.build_cell(rendered, rect, selected, theme, cx);
         };
+        let scale = self.controller.font_scale();
         let expression = instant.expression.clone();
         let result = instant.result.clone();
         let key = rendered.key.clone();
@@ -1588,7 +1653,7 @@ impl LauncherView {
                     .child(
                         div()
                             .font(mono_font(450.0))
-                            .text_size(px(14.0))
+                            .text_size(px(14.0 * scale))
                             .text_color(theme.text)
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -1599,7 +1664,7 @@ impl LauncherView {
                         div()
                             .flex_none()
                             .font(ui_font(450.0))
-                            .text_size(px(10.5))
+                            .text_size(px(10.5 * scale))
                             .text_color(theme.faint)
                             .child("即时结果"),
                     ),
@@ -1613,14 +1678,14 @@ impl LauncherView {
                     .child(
                         div()
                             .font(ui_font(450.0))
-                            .text_size(px(12.0))
+                            .text_size(px(12.0 * scale))
                             .text_color(theme.faint)
                             .child("="),
                     )
                     .child(
                         div()
                             .font(mono_font(600.0))
-                            .text_size(px(21.0))
+                            .text_size(px(21.0 * scale))
                             .text_color(theme.text)
                             .child(result),
                     ),
@@ -1631,7 +1696,7 @@ impl LauncherView {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .text_size(px(10.5))
+                    .text_size(px(10.5 * scale))
                     .text_color(theme.faint)
                     .child(mono_icon("arrow-right", 13.0, theme.faint))
                     .child("打开稿纸"),
@@ -1667,6 +1732,7 @@ impl LauncherView {
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scale = self.controller.font_scale();
         let title = format!("无法启动“{}”", error.title);
         let reason = error.reason.clone();
         div()
@@ -1702,7 +1768,7 @@ impl LauncherView {
                     .child(
                         div()
                             .font(ui_font(600.0))
-                            .text_size(px(12.5))
+                            .text_size(px(12.5 * scale))
                             .text_color(theme.text)
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -1712,7 +1778,7 @@ impl LauncherView {
                     .child(
                         div()
                             .font(ui_font(450.0))
-                            .text_size(px(11.5))
+                            .text_size(px(11.5 * scale))
                             .text_color(theme.muted)
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -1739,7 +1805,7 @@ impl LauncherView {
                             .items_center()
                             .cursor_pointer()
                             .font(ui_font(500.0))
-                            .text_size(px(10.5))
+                            .text_size(px(10.5 * scale))
                             .text_color(theme.text2)
                             .hover(move |style| style.bg(theme.card_strong).text_color(theme.text))
                             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -1758,7 +1824,7 @@ impl LauncherView {
                             .items_center()
                             .cursor_pointer()
                             .font(ui_font(500.0))
-                            .text_size(px(10.5))
+                            .text_size(px(10.5 * scale))
                             .text_color(theme.muted)
                             .hover(move |style| style.bg(theme.hover).text_color(theme.text))
                             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -1794,6 +1860,7 @@ impl LauncherView {
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scale = self.controller.font_scale();
         let height = if kind == EmptyKind::SearchPending {
             96.0
         } else {
@@ -1808,7 +1875,7 @@ impl LauncherView {
                 .items_center()
                 .justify_center()
                 .font(ui_font(450.0))
-                .text_size(px(12.0))
+                .text_size(px(12.0 * scale))
                 .text_color(theme.faint)
                 .child("正在搜索…")
                 .into_any_element();
@@ -1861,7 +1928,7 @@ impl LauncherView {
                 div()
                     .mt(px(6.0))
                     .font(ui_font(600.0))
-                    .text_size(px(15.0))
+                    .text_size(px(15.0 * scale))
                     .text_color(theme.text)
                     .child(title),
             )
@@ -1871,8 +1938,8 @@ impl LauncherView {
                     .max_w(px(360.0))
                     .text_align(TextAlign::Center)
                     .font(ui_font(450.0))
-                    .text_size(px(12.0))
-                    .line_height(px(19.0))
+                    .text_size(px(12.0 * scale))
+                    .line_height(px(19.0 * scale))
                     .text_color(theme.muted)
                     .child(description),
             )
@@ -1902,14 +1969,14 @@ impl LauncherView {
                             .border_color(theme.line)
                             .bg(theme.kbd_bg)
                             .font(mono_font(450.0))
-                            .text_size(px(9.5))
+                            .text_size(px(9.5 * scale))
                             .text_color(theme.muted)
                             .child("Esc"),
                     )
                     .child(
                         div()
                             .font(ui_font(450.0))
-                            .text_size(px(11.0))
+                            .text_size(px(11.0 * scale))
                             .text_color(theme.faint)
                             .child(hint),
                     ),
@@ -1947,6 +2014,7 @@ impl LauncherView {
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scale = self.controller.font_scale();
         let mut items: Vec<AnyElement> = Vec::new();
         items.push(
             div()
@@ -1956,7 +2024,7 @@ impl LauncherView {
                 .flex()
                 .items_center()
                 .font(ui_font(600.0))
-                .text_size(px(9.5))
+                .text_size(px(9.5 * scale))
                 .text_color(theme.faint)
                 .child("RUNBA")
                 .into_any_element(),
@@ -1986,7 +2054,7 @@ impl LauncherView {
                 .gap(px(9.0))
                 .cursor_pointer()
                 .font(ui_font(450.0))
-                .text_size(px(12.5))
+                .text_size(px(12.5 * scale))
                 .text_color(if danger { theme.danger } else { theme.text2 })
                 .child(mono_icon(entry.icon, 15.0, icon_color))
                 .child(div().flex_1().child(entry.label.clone()));
@@ -1995,7 +2063,7 @@ impl LauncherView {
                     div()
                         .flex_none()
                         .font(mono_font(450.0))
-                        .text_size(px(10.5))
+                        .text_size(px(10.5 * scale))
                         .text_color(theme.faint)
                         .child(shortcut.clone()),
                 );
@@ -2062,6 +2130,7 @@ impl LauncherView {
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scale = self.controller.font_scale();
         let mut items: Vec<AnyElement> = Vec::new();
         items.push(
             div()
@@ -2071,7 +2140,7 @@ impl LauncherView {
                 .flex()
                 .items_center()
                 .font(ui_font(600.0))
-                .text_size(px(10.0))
+                .text_size(px(10.0 * scale))
                 .text_color(theme.faint)
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -2092,7 +2161,7 @@ impl LauncherView {
                 .items_center()
                 .gap(px(9.0))
                 .font(ui_font(450.0))
-                .text_size(px(12.5))
+                .text_size(px(12.5 * scale))
                 .text_color(theme.text2)
                 .child(mono_icon(entry.icon, 15.0, theme.muted))
                 .child(div().flex_1().child(entry.label.clone()));
@@ -2101,7 +2170,7 @@ impl LauncherView {
                     div()
                         .flex_none()
                         .font(mono_font(450.0))
-                        .text_size(px(10.5))
+                        .text_size(px(10.5 * scale))
                         .text_color(theme.faint)
                         .child(shortcut.clone()),
                 );

@@ -8,14 +8,16 @@
 //! 动作时被调用。普通搜索不会调用本模块，也不会读取系统剪贴板。
 //!
 //! 边界：
-//! - 剪贴板只做单次读/写，不注册监听器、不启动线程、不保存历史；持续监听与
-//!   剪贴板历史属于 P20；
-//! - `StorageEnvironment::Test` 使用显式拒绝绑定（含网络），绝不触碰系统剪贴板、
-//!   系统对话框、通知、浏览器或外网；`Development`/`Production` 才装配真实后端；
+//! - 单次剪贴板读写只提供服务栈已授权的显式调用，不轮询；P20 历史模块的持续监听
+//!   仅在用户单独授权启用后由 `start` 启动，并在停用/撤权/退出时同步停止；
+//! - `StorageEnvironment::Test` 使用显式拒绝绑定（含网络与剪贴板历史端口），绝不
+//!   触碰系统剪贴板、系统凭据库、前台输入、系统对话框、通知、浏览器或外网；
+//!   `Development`/`Production` 才装配真实后端；
 //! - 后端不写日志、不把用户正文/路径回显到错误消息，也不缓存用户数据；
 //! - 同步对话框会阻塞调用线程，调用方必须只在用户显式操作时经后台命令路径触发。
 
 mod clipboard;
+pub(crate) mod history;
 mod interaction;
 mod resources;
 
@@ -25,9 +27,9 @@ use runba_contracts::{Action, ActionKind, ErrorCode, HttpsUrl, validate_action};
 use runba_infrastructure::StorageEnvironment;
 use runba_nsh_runtime::{HostServiceError, HostServiceResult};
 use runba_plugin_host::{
-    HostAccessContext, HostServiceBindings, NetworkFetchRequest, NetworkFetchResponse,
-    NetworkTransport, UnsupportedClipboardBackend, UnsupportedInteractionBackend,
-    UnsupportedResourceBackend,
+    ClipboardHistoryHostConfig, HostAccessContext, HostServiceBindings, NetworkFetchRequest,
+    NetworkFetchResponse, NetworkTransport, UnsupportedClipboardBackend,
+    UnsupportedInteractionBackend, UnsupportedResourceBackend,
 };
 
 use clipboard::NativeClipboard;
@@ -45,6 +47,20 @@ pub fn bindings(environment: StorageEnvironment) -> HostServiceBindings {
         StorageEnvironment::Test => isolated_bindings(),
         // 显式列出非隔离环境，未来新增存储环境时必须先决定其系统权限，避免默认放开。
         StorageEnvironment::Development | StorageEnvironment::Production => system_bindings(),
+    }
+}
+
+/// 按存储环境选择剪贴板历史端口：Test 与所有隔离根固定使用全拒绝默认配置。
+///
+/// 与 `bindings` 共用同一环境判断，避免桌面测试、CLI 隔离根或验收进程因为漏传
+/// 配置而触碰真实剪贴板监听、系统凭据库或前台输入；`Development`/`Production`
+/// 才装配惰性生产适配器，真正启动监听仍由 P20h 用户单独授权驱动。
+pub(crate) fn history_config(environment: StorageEnvironment) -> ClipboardHistoryHostConfig {
+    match environment {
+        StorageEnvironment::Test => ClipboardHistoryHostConfig::default(),
+        StorageEnvironment::Development | StorageEnvironment::Production => {
+            history::system_history_config()
+        }
     }
 }
 
@@ -129,7 +145,10 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use runba_plugin_host::{ClipboardImage, ConfirmDialog, NotificationRequest, WindowAction};
+    use runba_plugin_host::{
+        ClipboardFile, ClipboardHistoryEvent, ClipboardHistoryEventSink, ClipboardImage,
+        ClipboardSystemEvent, ConfirmDialog, NotificationRequest, WindowAction,
+    };
 
     /// 构造一份字段完整但不对应任何真实文件的测试上下文。
     fn test_context() -> HostAccessContext {
@@ -181,6 +200,16 @@ mod tests {
             .write_image(&context, &image, true)
             .expect_err("隔离剪贴板图片写入必须拒绝");
         assert_eq!(write_image.code, ErrorCode::Unsupported);
+        let files = [ClipboardFile {
+            name: "file.txt".to_owned(),
+            path: Some(PathBuf::from("runba-test-placeholder/file.txt")),
+            size_bytes: 1,
+        }];
+        let write_files = bindings
+            .clipboard
+            .write_files(&context, &files, false)
+            .expect_err("隔离剪贴板文件写入必须拒绝");
+        assert_eq!(write_files.code, ErrorCode::Unsupported);
 
         let pick = bindings
             .resources
@@ -228,6 +257,43 @@ mod tests {
             })
             .expect_err("隔离网络请求必须拒绝");
         assert_eq!(network_error.code, ErrorCode::Unsupported);
+    }
+
+    /// 无副作用的隔离接收端；事件源启动必须在调用 sink 前明确返回 unsupported。
+    struct NoopHistorySink;
+
+    impl ClipboardHistoryEventSink for NoopHistorySink {
+        /// 隔离配置不应投递任何剪贴板事件。
+        fn on_clipboard_event(&self, _event: ClipboardHistoryEvent) {}
+
+        /// 隔离配置不应投递任何电源事件。
+        fn on_system_event(&self, _event: ClipboardSystemEvent) {}
+    }
+
+    /// Test 环境的剪贴板历史端口必须全部为拒绝/不可用实现，绝不启动真实监听、
+    /// 访问系统密钥库或查询前台窗口。
+    #[test]
+    fn isolated_history_config_denies_all_system_ports() {
+        let config = history_config(StorageEnvironment::Test);
+        let error = config
+            .event_source
+            .start(Arc::new(NoopHistorySink))
+            .expect_err("隔离事件源必须拒绝启动");
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        let key_status = config.key_service.status();
+        assert!(!key_status.available);
+        assert!(
+            key_status
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("仅保留在本次会话"))
+        );
+        assert!(!config.auto_paste.available());
+        let error = config
+            .auto_paste
+            .paste(&test_context())
+            .expect_err("隔离自动粘贴必须明确不可用");
+        assert_eq!(error.code, ErrorCode::Unsupported);
     }
 
     /// 空壳上下文必须在进入真实后端前被拒绝，避免直接构造上下文绕过服务层。

@@ -299,6 +299,14 @@ function checkMethodArguments(call: HostCall, argsPath: string, issues: Validati
       }
       return;
     }
+    case "app.openUrl": {
+      const url = call.args["url"];
+      if (typeof url === "string") {
+        const reason = checkUrl(url, "action");
+        if (reason) push(issues, "invalid-argument", `${argsPath}.url`, reason);
+      }
+      return;
+    }
     case "files.pick": {
       const extensions = call.args["extensions"];
       if (Array.isArray(extensions)) {
@@ -341,11 +349,65 @@ function checkMethodArguments(call: HostCall, argsPath: string, issues: Validati
       return;
     }
     case "clipboard.writeImage":
+    case "clipboard.writePng":
     case "theme.subscribe":
     case "theme.unsubscribe":
     case "clipboard.subscribe":
     case "clipboard.unsubscribe":
       return;
+    case "clipboard.history": {
+      const op = call.args["op"];
+      if (
+        typeof op === "string" &&
+        ![
+          "status",
+          "configure",
+          "list",
+          "favorite",
+          "pin",
+          "copy",
+          "paste",
+          "merge",
+          "remove",
+          "clear",
+          "pause",
+          "resume",
+        ].includes(op)
+      ) {
+        push(issues, "invalid-argument", `${argsPath}.op`, "clipboard.history op is not supported");
+      }
+      const payload = call.args["payload"];
+      if (typeof payload === "string") {
+        if (charLength(payload) > 65_536) {
+          push(
+            issues,
+            "invalid-argument",
+            `${argsPath}.payload`,
+            "payload is longer than 65536 characters",
+          );
+        } else {
+          let parsed: unknown;
+          let parsedOk = true;
+          try {
+            parsed = JSON.parse(payload) as unknown;
+          } catch {
+            parsed = undefined;
+            parsedOk = false;
+          }
+          if (!parsedOk) {
+            push(issues, "invalid-argument", `${argsPath}.payload`, "payload must be valid JSON");
+          } else if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            push(
+              issues,
+              "invalid-argument",
+              `${argsPath}.payload`,
+              "payload must be a JSON object",
+            );
+          }
+        }
+      }
+      return;
+    }
     case "files.save": {
       const name = call.args["suggestedName"];
       if (typeof name === "string" && (name.includes("/") || name.includes("\\") || name.includes(":") || !isTrimmed(name))) {
@@ -608,6 +670,28 @@ function checkMethodResult(
       const written = result["written"];
       if (typeof written === "number" && written < 0) {
         push(issues, "invalid-result", "$.result.written", "written byte count must be non-negative");
+      }
+      return;
+    }
+    case "clipboard.history": {
+      const encoded = result["result"];
+      if (typeof encoded === "string") {
+        let parsed: unknown;
+        let parsedOk = true;
+        try {
+          parsed = JSON.parse(encoded) as unknown;
+        } catch {
+          parsed = undefined;
+          parsedOk = false;
+        }
+        if (!parsedOk || typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          push(
+            issues,
+            "invalid-result",
+            "$.result.result",
+            "clipboard history result must be a JSON object string",
+          );
+        }
       }
       return;
     }

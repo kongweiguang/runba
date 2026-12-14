@@ -15,9 +15,9 @@ use crate::model::{
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, EMPTY_STATE_HEIGHT,
-    FIRST_NOTE_HEIGHT, GROUP_GAP, GROUP_HEAD_HEIGHT, INSTANT_ROW_HEIGHT, MAX_WINDOW_HEIGHT,
-    MIN_WINDOW_HEIGHT, NOTICE_GAP, NOTICE_HEIGHT, TOPBAR_HEIGHT, ThemeKind, columns_for_width,
-    two_line_capacity,
+    FIRST_NOTE_HEIGHT, GROUP_GAP, GROUP_HEAD_HEIGHT, INSTANT_ROW_HEIGHT, LanguageKind,
+    MAX_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT, NOTICE_GAP, NOTICE_HEIGHT, TOPBAR_HEIGHT, ThemeKind,
+    columns_for_width, two_line_capacity,
 };
 
 /// 分组语义类别；同时决定选中键前缀、截断容量与绘制方式。
@@ -50,15 +50,28 @@ impl GroupKind {
 
     /// 分组中文标题，与已验收原型一致。
     pub fn title(self) -> &'static str {
-        match self {
-            Self::First => "开始使用",
-            Self::Tools => "系统工具",
-            Self::Recent => "最近使用",
-            Self::Pinned => "已固定",
-            Self::Results => "搜索结果",
-            Self::Matches => "匹配结果",
-            Self::Context => "可处理此内容",
-            Self::Instant => "即时结果",
+        self.title_for(LanguageKind::ZhCn)
+    }
+
+    /// 按界面语言返回分组标题；英文仅切换可见文案，不改变分组键与布局。
+    pub fn title_for(self, language: LanguageKind) -> &'static str {
+        match (language, self) {
+            (LanguageKind::ZhCn, Self::First) => "开始使用",
+            (LanguageKind::ZhCn, Self::Tools) => "系统工具",
+            (LanguageKind::ZhCn, Self::Recent) => "最近使用",
+            (LanguageKind::ZhCn, Self::Pinned) => "已固定",
+            (LanguageKind::ZhCn, Self::Results) => "搜索结果",
+            (LanguageKind::ZhCn, Self::Matches) => "匹配结果",
+            (LanguageKind::ZhCn, Self::Context) => "可处理此内容",
+            (LanguageKind::ZhCn, Self::Instant) => "即时结果",
+            (LanguageKind::EnUs, Self::First) => "Get started",
+            (LanguageKind::EnUs, Self::Tools) => "System tools",
+            (LanguageKind::EnUs, Self::Recent) => "Recent",
+            (LanguageKind::EnUs, Self::Pinned) => "Pinned",
+            (LanguageKind::EnUs, Self::Results) => "Results",
+            (LanguageKind::EnUs, Self::Matches) => "Matching commands",
+            (LanguageKind::EnUs, Self::Context) => "Available handlers",
+            (LanguageKind::EnUs, Self::Instant) => "Instant result",
         }
     }
 }
@@ -331,6 +344,10 @@ pub struct LauncherController {
     data: LauncherData,
     text: TextField,
     theme: ThemeKind,
+    language: LanguageKind,
+    font_scale: f32,
+    fixed_columns: Option<usize>,
+    motion_enabled: bool,
     width: f32,
     max_window_height: f32,
     update_available: bool,
@@ -361,6 +378,10 @@ pub struct LauncherOptions {
     pub max_window_height: f32,
     pub update_available: bool,
     pub hide_shortcut: String,
+    pub language: LanguageKind,
+    pub font_scale: f32,
+    pub fixed_columns: Option<usize>,
+    pub motion_enabled: bool,
 }
 
 impl Default for LauncherOptions {
@@ -372,6 +393,10 @@ impl Default for LauncherOptions {
             max_window_height: MAX_WINDOW_HEIGHT,
             update_available: false,
             hide_shortcut: "Alt+Space".to_owned(),
+            language: LanguageKind::ZhCn,
+            font_scale: 1.0,
+            fixed_columns: None,
+            motion_enabled: true,
         }
     }
 }
@@ -383,6 +408,10 @@ impl LauncherController {
             data,
             text: TextField::default(),
             theme: options.theme,
+            language: options.language,
+            font_scale: options.font_scale.clamp(0.8, 1.3),
+            fixed_columns: options.fixed_columns.map(|columns| columns.clamp(4, 8)),
+            motion_enabled: options.motion_enabled,
             width: options.width.clamp(320.0, 2400.0),
             max_window_height: options.max_window_height.max(MIN_WINDOW_HEIGHT),
             update_available: options.update_available,
@@ -424,6 +453,69 @@ impl LauncherController {
         }
     }
 
+    /// 当前界面语言；视图据此切换分组标题、占位与菜单文案。
+    pub fn language(&self) -> LanguageKind {
+        self.language
+    }
+
+    /// 更新界面语言；返回是否变化，保持查询、选中与滚动状态不变。
+    pub fn set_language(&mut self, language: LanguageKind) -> bool {
+        if self.language == language {
+            return false;
+        }
+        self.language = language;
+        true
+    }
+
+    /// 当前文字缩放系数；布局尺寸保持固定，只缩放绘制字号。
+    pub fn font_scale(&self) -> f32 {
+        self.font_scale
+    }
+
+    /// 更新字号档位缩放系数；限制在 0.8–1.3，返回是否变化。
+    pub fn set_font_scale(&mut self, scale: f32) -> bool {
+        let scale = scale.clamp(0.8, 1.3);
+        if (scale - self.font_scale).abs() < 0.001 {
+            return false;
+        }
+        self.font_scale = scale;
+        true
+    }
+
+    /// 当前固定列数；None 表示随窗口宽度自动切换。
+    pub fn fixed_columns(&self) -> Option<usize> {
+        self.fixed_columns
+    }
+
+    /// 更新图标密度固定列数；列数变化时按列变化规则重排分组容量并回落选择。
+    pub fn set_icon_density(&mut self, columns: Option<usize>) -> bool {
+        let columns = columns.map(|value| value.clamp(4, 8));
+        if columns == self.fixed_columns {
+            return false;
+        }
+        let previous_columns = self.columns();
+        let previous = self.selected_snapshot();
+        self.fixed_columns = columns;
+        if self.columns() != previous_columns {
+            self.reconcile(previous.0, previous.1, ReconcileMode::ColumnChange);
+        }
+        true
+    }
+
+    /// 当前是否允许动效；关闭后视图不安排平滑过渡帧。
+    pub fn motion_enabled(&self) -> bool {
+        self.motion_enabled
+    }
+
+    /// 更新动效开关；仅影响视觉过渡，不改变布局与选中状态。
+    pub fn set_motion_enabled(&mut self, enabled: bool) -> bool {
+        if self.motion_enabled == enabled {
+            return false;
+        }
+        self.motion_enabled = enabled;
+        true
+    }
+
     /// 当前逻辑宽度。
     pub fn width(&self) -> f32 {
         self.width
@@ -437,10 +529,10 @@ impl LauncherController {
         if (width - self.width).abs() < 0.01 {
             return false;
         }
-        let previous_columns = columns_for_width(self.width);
+        let previous_columns = self.columns();
         let previous = self.selected_snapshot();
         self.width = width;
-        let new_columns = columns_for_width(self.width);
+        let new_columns = self.columns();
         if new_columns != previous_columns {
             self.reconcile(previous.0, previous.1, ReconcileMode::ColumnChange);
         }
@@ -458,9 +550,10 @@ impl LauncherController {
         self.clamp_scroll_to_layout();
     }
 
-    /// 当前列数。
+    /// 当前列数：显式图标密度优先，自动档沿用设计文档宽度断点（680→6、800→8）。
     pub fn columns(&self) -> usize {
-        columns_for_width(self.width)
+        self.fixed_columns
+            .unwrap_or_else(|| columns_for_width(self.width))
     }
 
     /// 隐藏窗口快捷键文案，显示在品牌菜单中。
@@ -625,6 +718,14 @@ impl LauncherController {
     // 分组构建
     // ---------------------------------------------------------------------
 
+    /// 按界面语言选择展示文案；默认中文保持既有验收文本，英文为即时切换。
+    fn pick(&self, zh: &'static str, en: &'static str) -> &'static str {
+        match self.language {
+            LanguageKind::ZhCn => zh,
+            LanguageKind::EnUs => en,
+        }
+    }
+
     /// 按当前查询、上下文与展开状态构建可见分组；这是列表与布局的唯一数据来源。
     pub fn build_groups(&self) -> Vec<GroupRender> {
         let mut groups = Vec::new();
@@ -638,11 +739,12 @@ impl LauncherController {
             add_group(
                 &mut groups,
                 GroupKind::Context,
-                Some("本地处理"),
+                Some(self.pick("本地处理", "Local handlers")),
                 rows,
                 None,
                 false,
                 false,
+                self.language,
             );
             return groups;
         }
@@ -661,7 +763,7 @@ impl LauncherController {
                 groups.push(GroupRender {
                     kind: GroupKind::Instant,
                     key: GroupKind::Instant.key(),
-                    title: GroupKind::Instant.title(),
+                    title: GroupKind::Instant.title_for(self.language),
                     subtitle: None,
                     action: None,
                     items: vec![RenderedItem {
@@ -691,11 +793,12 @@ impl LauncherController {
             add_group(
                 &mut groups,
                 GroupKind::Results,
-                multiple.then_some("应用与系统入口"),
+                multiple.then_some(self.pick("应用与系统入口", "Apps and system entries")),
                 results,
                 Some(two_line_capacity(columns)),
                 self.expanded_search,
                 false,
+                self.language,
             );
             let matches = dedupe_rows(
                 outcome
@@ -706,11 +809,12 @@ impl LauncherController {
             add_group(
                 &mut groups,
                 GroupKind::Matches,
-                Some("可直接处理当前输入"),
+                Some(self.pick("可直接处理当前输入", "Handles current input")),
                 matches,
                 None,
                 false,
                 false,
+                self.language,
             );
             return groups;
         }
@@ -726,11 +830,12 @@ impl LauncherController {
             add_group(
                 &mut groups,
                 GroupKind::First,
-                Some("推荐入口"),
+                Some(self.pick("推荐入口", "Suggested")),
                 suggested,
                 Some(columns),
                 self.expanded_first,
                 false,
+                self.language,
             );
             let tools = dedupe_rows(
                 self.data
@@ -741,11 +846,12 @@ impl LauncherController {
             add_group(
                 &mut groups,
                 GroupKind::Tools,
-                Some("已在本机发现"),
+                Some(self.pick("已在本机发现", "Discovered locally")),
                 tools,
                 Some(columns),
                 self.expanded_tools,
                 false,
+                self.language,
             );
             return groups;
         }
@@ -763,6 +869,7 @@ impl LauncherController {
             Some(two_line_capacity(columns)),
             self.expanded_recent,
             false,
+            self.language,
         );
         let pinned = dedupe_rows(
             self.data
@@ -778,6 +885,7 @@ impl LauncherController {
             Some(columns),
             self.expanded_pinned,
             true,
+            self.language,
         );
         groups
     }
@@ -809,7 +917,7 @@ impl LauncherController {
     /// 使用已构建的分组计算布局，避免视图在同一次渲染中重复构建分组。
     pub fn layout_for(&self, groups: &[GroupRender]) -> LauncherLayout {
         let width = self.width.max(320.0);
-        let columns = columns_for_width(width);
+        let columns = self.columns();
         let content_width = (width - 2.0 * CONTENT_PAD_X).max(120.0);
         let cell_width = content_width / columns as f32;
         let mut y = 0.0f32;
@@ -1482,7 +1590,7 @@ impl LauncherController {
         vec![
             MenuEntryView {
                 action: BrandMenuAction::PluginCenter,
-                label: "插件中心".to_owned(),
+                label: self.pick("插件中心", "Plugin Center").to_owned(),
                 icon: "sparkle",
                 shortcut: None,
                 danger: false,
@@ -1492,7 +1600,7 @@ impl LauncherController {
             },
             MenuEntryView {
                 action: BrandMenuAction::Settings,
-                label: "设置".to_owned(),
+                label: self.pick("设置", "Settings").to_owned(),
                 icon: "gear",
                 shortcut: Some("Ctrl ,".to_owned()),
                 danger: false,
@@ -1502,7 +1610,7 @@ impl LauncherController {
             },
             MenuEntryView {
                 action: BrandMenuAction::CheckUpdates,
-                label: "检查更新".to_owned(),
+                label: self.pick("检查更新", "Check for updates").to_owned(),
                 icon: "update",
                 shortcut: (!self.update_available).then(|| "最新".to_owned()),
                 danger: false,
@@ -1512,7 +1620,7 @@ impl LauncherController {
             },
             MenuEntryView {
                 action: BrandMenuAction::Hide,
-                label: "隐藏窗口".to_owned(),
+                label: self.pick("隐藏窗口", "Hide window").to_owned(),
                 icon: "eye-off",
                 shortcut: Some(self.hide_shortcut.clone()),
                 danger: false,
@@ -1522,7 +1630,7 @@ impl LauncherController {
             },
             MenuEntryView {
                 action: BrandMenuAction::Quit,
-                label: "退出 Runba".to_owned(),
+                label: self.pick("退出 Runba", "Quit Runba").to_owned(),
                 icon: "power",
                 shortcut: None,
                 danger: true,
@@ -2258,6 +2366,8 @@ fn dedupe_count(rows: &[(LauncherItem, Vec<TextHighlight>)]) -> usize {
 }
 
 /// 统一去重、容量截断与右侧动作文案；`all_style` 为真时收起态显示“全部”（已固定组）。
+/// 语言参数使内部聚合函数增至 8 项；调用点固定且参数语义清晰，保留单函数避免拆散分组构建。
+#[allow(clippy::too_many_arguments)]
 fn add_group(
     groups: &mut Vec<GroupRender>,
     kind: GroupKind,
@@ -2266,6 +2376,7 @@ fn add_group(
     limit: Option<usize>,
     expanded: bool,
     all_style: bool,
+    language: LanguageKind,
 ) {
     let unique = dedupe_rows(rows);
     if unique.is_empty() {
@@ -2280,12 +2391,18 @@ fn add_group(
         unique.into_iter().take(limit).collect()
     };
     let action = can_expand.then(|| {
-        let label = if expanded {
-            "收起".to_owned()
-        } else if all_style {
-            "全部".to_owned()
-        } else {
-            format!("展开（{total}）")
+        let label = match (language, expanded) {
+            (_, true) => {
+                if language == LanguageKind::EnUs {
+                    "Collapse".to_owned()
+                } else {
+                    "收起".to_owned()
+                }
+            }
+            (LanguageKind::ZhCn, false) if all_style => "全部".to_owned(),
+            (LanguageKind::EnUs, false) if all_style => "All".to_owned(),
+            (LanguageKind::ZhCn, false) => format!("展开（{total}）"),
+            (LanguageKind::EnUs, false) => format!("Show all ({total})"),
         };
         GroupActionView { label, expanded }
     });
@@ -2302,7 +2419,7 @@ fn add_group(
     groups.push(GroupRender {
         kind,
         key: kind.key(),
-        title: kind.title(),
+        title: kind.title_for(language),
         subtitle,
         action,
         items,

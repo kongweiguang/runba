@@ -287,6 +287,11 @@ fn build_launcher_options(
 
     use crate::launcher::{LauncherStartOptions, LivePlugins};
 
+    let environment = if isolated_root.is_some() {
+        StorageEnvironment::Test
+    } else {
+        StorageEnvironment::Production
+    };
     let (storage_paths, index_config, refresh_interval) = match isolated_root.as_deref() {
         Some(root) => {
             let root_path = PathBuf::from(root);
@@ -330,7 +335,7 @@ fn build_launcher_options(
         index_config,
         refresh_interval,
         theme: ThemeKind::Dark,
-        integration: Arc::new(LivePlugins::new()),
+        integration: Arc::new(LivePlugins::for_environment(environment)),
     })
 }
 

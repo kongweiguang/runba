@@ -32,7 +32,9 @@ use runba_script_runtime::{CommandOutcome, HostCallHandler, ScriptRuntime, Scrip
 
 use crate::error::{PluginHostError, sanitize_message};
 use crate::isolated::{IsolatedRoot, IsolationLock};
-use crate::services::{DeclaredActionOutcome, HostServiceBindings, HostServiceStack};
+use crate::services::{
+    ClipboardHistoryHostConfig, DeclaredActionOutcome, HostServiceBindings, HostServiceStack,
+};
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -94,6 +96,8 @@ pub struct PluginHostConfig {
     pub script: ScriptRuntimeConfig,
     pub nsh: NshRuntimeConfig,
     pub host_services: Arc<dyn HostServices>,
+    /// P20 剪贴板历史的系统事件源/密钥/自动粘贴/时钟注入端口；默认全部拒绝。
+    pub clipboard_history: ClipboardHistoryHostConfig,
 }
 
 impl Default for PluginHostConfig {
@@ -109,6 +113,7 @@ impl Default for PluginHostConfig {
             script: ScriptRuntimeConfig::default(),
             nsh,
             host_services: default_local_host_services_arc(),
+            clipboard_history: ClipboardHistoryHostConfig::default(),
         }
     }
 }
@@ -444,6 +449,7 @@ impl PluginHostEngine {
             script: mut script_config,
             nsh: mut nsh_config,
             host_services,
+            clipboard_history: history_config,
         } = config;
         if script_config.worker_program.is_none()
             && let Ok(value) = std::env::var("RUNBA_SCRIPT_WORKER")
@@ -477,11 +483,12 @@ impl PluginHostEngine {
             lifecycle.clone() as Arc<dyn PluginLifecycle>,
         )
         .map_err(|error| PluginHostError::from_manager(&error))?;
-        let services = Arc::new(HostServiceStack::new_with_metadata(
+        let services = Arc::new(HostServiceStack::new_with_metadata_and_history(
             manager.clone(),
             bindings,
             host_version,
             locales,
+            history_config,
         ));
         *services_slot
             .lock()
@@ -805,6 +812,8 @@ impl PluginHostEngine {
             return report.clone();
         }
         let mut report = HostCleanupReport::default();
+        // 先标记退出，避免 stop_all 逐插件回调把已授权的持久化配置当成禁用清空。
+        self.services.begin_shutdown();
         let shutdown = self.manager.stop_all(StopReason::HostShutdown);
         report.stopped.extend(shutdown.stopped);
         for failure in shutdown.failures {

@@ -72,6 +72,8 @@ const REQUEST_ID = "018f0c1e-7a2b-7c3d-8e4f-1234567890ab";
 const INSTANCE_ID = "018f0c1e-7a2b-7c3d-8e4f-1234567890ac";
 const HANDLE_ID = "018f0c1e-7a2b-7c3d-8e4f-1234567890ad";
 const THEME_SUB = "018f0c1e-7a2b-7c3d-8e4f-1234567890ae";
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const CLIP_SUB = "018f0c1e-7a2b-7c3d-8e4f-1234567890af";
 
 /** 构造 NSH host.params 样本，固定实例与代次以验证 SDK 冻结关联。 */
@@ -149,6 +151,14 @@ test("NSH createSDK 冻结 host.params，只经 runba.host 发送完整关联信
         return okResult(envelope, { value: "saved" });
       case "storage.set":
         return okResult(envelope, {});
+      case "clipboard.history":
+        return okResult(envelope, {
+          result: JSON.stringify({ ok: true, echoed: JSON.parse(envelope.args.payload) }),
+        });
+      case "app.openUrl":
+        return okResult(envelope, { opened: true });
+      case "clipboard.writePng":
+        return okResult(envelope, {});
       default:
         return okResult(envelope, {});
     }
@@ -189,6 +199,19 @@ test("NSH createSDK 冻结 host.params，只经 runba.host 发送完整关联信
   assert.deepEqual(state.calls.at(-1).payload.args, { key: "draft", value: "next" });
   assert.deepEqual(state.calls.at(-1).options, { timeout: 250 });
 
+  // 剪贴板历史公开 API 经 NSH 信封发送有界 JSON 负载并解析对象回执。
+  const historySdk = nshModule.createSDK({ permissions: ["clipboard.watch"] });
+  assert.equal(historySdk.clipboard, historySdk.host.clipboard);
+  assert.deepEqual(await historySdk.clipboard.history({ op: "status", payload: { probe: 1 } }), {
+    ok: true,
+    echoed: { probe: 1 },
+  });
+  assert.equal(state.calls.at(-1).payload.method, "clipboard.history");
+  assert.deepEqual(state.calls.at(-1).payload.args, {
+    op: "status",
+    payload: JSON.stringify({ probe: 1 }),
+  });
+
   // 未声明权限的方法在本地门被拒且不发送任何 host.call。
   const before = state.calls.length;
   await assert.rejects(
@@ -210,6 +233,16 @@ test("NSH createSDK 冻结 host.params，只经 runba.host 发送完整关联信
   };
   await writer.host.clipboard.writeImage(image, { sensitive: true });
   assert.deepEqual(state.calls.at(-1).payload.args, { handleId: HANDLE_ID, sensitive: true });
+  assert.equal(sdk.app, sdk.host.app);
+  assert.equal(await sdk.app.openUrl("https://example.com/runba"), true);
+  assert.equal(state.calls.at(-1).payload.method, "app.openUrl");
+  assert.deepEqual(state.calls.at(-1).payload.args, { url: "https://example.com/runba" });
+  assert.equal(await writer.clipboard.writePng(TINY_PNG_BASE64, { sensitive: true }), undefined);
+  assert.equal(state.calls.at(-1).payload.method, "clipboard.writePng");
+  assert.deepEqual(state.calls.at(-1).payload.args, {
+    base64: TINY_PNG_BASE64,
+    sensitive: true,
+  });
 });
 
 test("NSH 回执错误、非法关联与非法外壳均转为稳定错误", async () => {

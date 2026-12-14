@@ -26,6 +26,15 @@ impl ThemeKind {
     }
 }
 
+/// 启动器界面语言；由设置解析后显式传入，控制器不直接读取系统区域设置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LanguageKind {
+    #[default]
+    ZhCn,
+    EnUs,
+}
+
 /// 原型与设计文档约定的主窗口逻辑宽度；缩窄到 680 时网格降为六列。
 pub const DEFAULT_WINDOW_WIDTH: f32 = 800.0;
 /// 原型约定的紧凑窗口宽度，对应六列。

@@ -18,9 +18,23 @@ name = "runba"
 path = "src/main.rs"
 
 [dependencies]
+# P17k 原生系统服务与 P21 开机启动/系统信息所需依赖；版本由 P17k 隔离验证确认可离线解析。
+arboard = "=3.7.0"
+base64.workspace = true
+# P20m 剪贴板历史生产后端：平台凭据库密钥、认证加密与密钥清零。
+chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
 futures.workspace = true
-# 桌面组合根直接装配 P07 索引、P08 搜索与 P09 GPUI 主窗口；路径依赖在根锁统一刷新。
+getrandom = "=0.3.4"
 gpui-kit.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+keyring = "=4.2.0"
+notify-rust = "=4.19.0"
+open = "=5.4.5"
+rfd = { version = "=0.18.0", features = ["common-controls-v6"] }
+# 隔离 Win32 FFI 的独立辅助 crate；桌面主 crate 保持 forbid(unsafe_code)。
+runba-clipboard-native = { path = "src/launcher/native_services/history/native" }
+zeroize = "=1.9.2"
+# 桌面组合根直接装配 P07 索引、P08 搜索与 P09 GPUI 主窗口；路径依赖在根锁统一刷新。
 nsh-engine.workspace = true
 nsh-platform-gpui.workspace = true
 runba-app-index = { path = "../app-index" }
@@ -50,6 +64,9 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = { version = "=5.5.0", features = ["std"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [

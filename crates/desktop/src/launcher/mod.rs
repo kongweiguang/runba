@@ -9,11 +9,14 @@
 
 mod backend;
 mod integration;
+mod native_services;
 mod panel;
 mod plugins;
+mod resources;
 mod runtime;
 mod settings_host;
 mod state;
+mod system;
 #[cfg(unix)]
 mod unix_platform;
 
@@ -33,3 +36,4 @@ pub use state::{
     MAX_HISTORY_EVENTS, MAX_PINNED_ITEMS, MAX_RECENT_ITEMS, MAX_SUGGESTED_APPS,
     PERSISTED_STATE_VERSION,
 };
+pub use system::{DesktopSystemPort, SystemAction, TestSystemPort};

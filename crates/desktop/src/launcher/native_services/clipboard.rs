@@ -11,11 +11,12 @@
 
 use std::borrow::Cow;
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use runba_contracts::ErrorCode;
 use runba_nsh_runtime::{HostServiceError, HostServiceResult};
-use runba_plugin_host::{ClipboardBackend, ClipboardImage, HostAccessContext};
+use runba_plugin_host::{ClipboardBackend, ClipboardFile, ClipboardImage, HostAccessContext};
 
 use super::ensure_context;
 
@@ -25,6 +26,10 @@ const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_DIMENSION: u32 = 8192;
 /// 图片解码阶段允许的最大分配量。
 const MAX_CLIPBOARD_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
+/// 文件列表条目上限，与 P20h 历史事件源的单次采集上限一致。
+const MAX_CLIPBOARD_FILES: usize = 100;
+/// 单个文件路径允许的最大 UTF-8 字节数，防止异常长路径传给平台 API。
+const MAX_CLIPBOARD_PATH_BYTES: usize = 32_768;
 
 /// 已解码为 RGBA8 的剪贴板图片载荷。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +50,8 @@ pub(crate) trait ClipboardOps: Send + Sync {
     fn write_text(&self, text: &str, sensitive: bool) -> HostServiceResult<()>;
     /// 写入已校验并解码的图片并传递敏感标记。
     fn write_image(&self, image: DecodedClipboardImage, sensitive: bool) -> HostServiceResult<()>;
+    /// 写入已由桌面层验证存在的文件路径列表并传递敏感标记。
+    fn write_files(&self, paths: &[PathBuf], sensitive: bool) -> HostServiceResult<()>;
 }
 
 /// 桌面真实剪贴板适配器；构造不打开剪贴板，每次调用单独持有/释放系统剪贴板。
@@ -90,6 +97,73 @@ impl ClipboardBackend for NativeClipboard {
         let decoded = decode_clipboard_image(image)?;
         self.ops.write_image(decoded, sensitive)
     }
+
+    /// 写入历史记录中的文件列表；只接受宿主已保存且仍存在的绝对路径，
+    /// 不把路径回显给插件或日志。
+    fn write_files(
+        &self,
+        context: &HostAccessContext,
+        files: &[ClipboardFile],
+        sensitive: bool,
+    ) -> HostServiceResult<()> {
+        ensure_context(context)?;
+        let paths = validate_clipboard_files(files)?;
+        self.ops.write_files(&paths, sensitive)
+    }
+}
+
+/// 校验历史文件列表的边界与当前存在性。
+///
+/// 历史服务只从系统事件源的受控采集或宿主合并结果取得这些路径；这里仍拒绝空
+/// 列表、相对路径、非 UTF-8/含 NUL 路径及已删除文件，错误文案不回显真实路径。
+fn validate_clipboard_files(files: &[ClipboardFile]) -> HostServiceResult<Vec<PathBuf>> {
+    if files.is_empty() {
+        return Err(HostServiceError::new(
+            ErrorCode::InvalidRequest,
+            "剪贴板文件列表不能为空",
+        ));
+    }
+    if files.len() > MAX_CLIPBOARD_FILES {
+        return Err(HostServiceError::new(
+            ErrorCode::ResourceLimit,
+            "剪贴板文件数量超过 100 项上限",
+        ));
+    }
+    let mut paths = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.path.as_ref().ok_or_else(|| {
+            HostServiceError::new(ErrorCode::NotFound, "剪贴板历史文件路径不可用")
+        })?;
+        if !path.is_absolute() {
+            return Err(HostServiceError::new(
+                ErrorCode::InvalidRequest,
+                "剪贴板文件路径必须是绝对路径",
+            ));
+        }
+        let Some(path_text) = path.to_str() else {
+            return Err(HostServiceError::new(
+                ErrorCode::InvalidRequest,
+                "剪贴板文件路径包含无法传递的字符",
+            ));
+        };
+        if path_text.is_empty()
+            || path_text.len() > MAX_CLIPBOARD_PATH_BYTES
+            || path_text.contains('\0')
+        {
+            return Err(HostServiceError::new(
+                ErrorCode::InvalidRequest,
+                "剪贴板文件路径长度或字符不受支持",
+            ));
+        }
+        if std::fs::symlink_metadata(path).is_err() {
+            return Err(HostServiceError::new(
+                ErrorCode::NotFound,
+                "剪贴板历史文件已不存在或不可访问",
+            ));
+        }
+        paths.push(path.clone());
+    }
+    Ok(paths)
 }
 
 /// 映射 MIME 到受支持的图片格式；仅支持常见位图，拒绝 SVG 等需要外部解释器的格式。
@@ -218,6 +292,60 @@ impl ClipboardOps for ArboardClipboardOps {
         }
         Ok(())
     }
+
+    /// 单次写入系统剪贴板文件列表；Windows 使用 CF_HDROP，其他平台明确回退。
+    fn write_files(&self, paths: &[PathBuf], sensitive: bool) -> HostServiceResult<()> {
+        write_file_list_platform(paths, sensitive)
+    }
+}
+
+/// 按平台写入文件列表；Windows 清空剪贴板后写入宽字符文件列表，敏感时补排除格式。
+fn write_file_list_platform(paths: &[PathBuf], sensitive: bool) -> HostServiceResult<()> {
+    #[cfg(windows)]
+    {
+        use clipboard_win::raw;
+        let strings: Vec<&str> = paths
+            .iter()
+            .map(|path| path.to_str())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                HostServiceError::new(
+                    ErrorCode::InvalidRequest,
+                    "剪贴板文件路径包含无法传递的字符",
+                )
+            })?;
+        if strings.is_empty() {
+            return Err(HostServiceError::new(
+                ErrorCode::InvalidRequest,
+                "剪贴板文件列表不能为空",
+            ));
+        }
+        let _clipboard = clipboard_win::Clipboard::new_attempts(10).map_err(|_| {
+            HostServiceError::new(ErrorCode::Unavailable, "系统剪贴板正被其他程序占用").retryable()
+        })?;
+        raw::empty().map_err(|_| write_file_list_error())?;
+        raw::set_file_list(&strings).map_err(|_| write_file_list_error())?;
+        if sensitive && mark_windows_sensitive_open().is_err() {
+            // 敏感标记失败时清空刚写入的列表，避免未标记内容残留系统剪贴板。
+            let _ = raw::empty();
+            return Err(sensitive_mark_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, sensitive);
+        Err(HostServiceError::new(
+            ErrorCode::Unsupported,
+            "当前平台暂不支持写入文件剪贴板",
+        ))
+    }
+}
+
+/// Windows 文件列表写入失败的稳定错误，不包含任何真实文件路径。
+#[cfg(windows)]
+fn write_file_list_error() -> HostServiceError {
+    HostServiceError::new(ErrorCode::Unavailable, "写入系统剪贴板文件列表失败")
 }
 
 /// 打开 arboard 句柄并把平台错误转换为稳定的 v1 错误码。
@@ -335,21 +463,18 @@ fn sensitive_mark_error() -> HostServiceError {
     HostServiceError::new(ErrorCode::Unavailable, "系统剪贴板敏感标记失败，已取消写入")
 }
 
-/// 在 Windows 当前剪贴板条目上补写历史与云同步排除格式。
+/// 在已经打开的 Windows 剪贴板上补写历史与云同步排除格式。
 ///
-/// 使用 clipboard-win 的安全封装在已写入内容后追加零值 DWORD 格式；arboard 的
-/// `ExcludeClipboardContentFromMonitorProcessing` 与 `CanIncludeInClipboardHistory`
-/// 之外再写入官方云格式名，兼容只识别部分格式的系统版本。该操作不读取内容。
+/// 拆成已持锁版本供文件列表写入复用：调用方必须先打开剪贴板并完成内容写入，
+/// 这里只用 `set_without_clear` 追加零值 DWORD 格式，不读取正文。
 #[cfg(windows)]
-fn mark_windows_sensitive() -> HostServiceResult<()> {
+fn mark_windows_sensitive_open() -> HostServiceResult<()> {
     const FORMATS: [&str; 4] = [
         "ExcludeClipboardContentFromMonitorProcessing",
         "CanIncludeInClipboardHistory",
         "CanUploadClipboardDataToCloud",
         "CanUploadToCloudClipboard",
     ];
-    let _clipboard =
-        clipboard_win::Clipboard::new_attempts(10).map_err(|_| sensitive_mark_error())?;
     let zero = 0u32.to_ne_bytes();
     for name in FORMATS {
         if let Some(format) = clipboard_win::raw::register_format(name) {
@@ -358,6 +483,18 @@ fn mark_windows_sensitive() -> HostServiceResult<()> {
         }
     }
     Ok(())
+}
+
+/// 在 Windows 当前剪贴板条目上补写历史与云同步排除格式。
+///
+/// 使用 clipboard-win 的安全封装在已写入内容后追加零值 DWORD 格式；arboard 的
+/// `ExcludeClipboardContentFromMonitorProcessing` 与 `CanIncludeInClipboardHistory`
+/// 之外再写入官方云格式名，兼容只识别部分格式的系统版本。该操作不读取内容。
+#[cfg(windows)]
+fn mark_windows_sensitive() -> HostServiceResult<()> {
+    let _clipboard =
+        clipboard_win::Clipboard::new_attempts(10).map_err(|_| sensitive_mark_error())?;
+    mark_windows_sensitive_open()
 }
 
 /// Windows 敏感写入失败时尝试清空刚写入的内容，避免无标记的敏感数据残留历史。
@@ -399,6 +536,7 @@ mod tests {
         fail_write: Option<HostServiceError>,
         text_writes: Vec<(String, bool)>,
         image_writes: Vec<(DecodedClipboardImage, bool)>,
+        file_writes: Vec<(Vec<PathBuf>, bool)>,
     }
 
     #[derive(Default)]
@@ -444,6 +582,19 @@ mod tests {
                 return Err(error);
             }
             state.image_writes.push((image, sensitive));
+            Ok(())
+        }
+
+        /// 记录文件路径列表与敏感标记；预置失败时原样返回错误。
+        fn write_files(&self, paths: &[PathBuf], sensitive: bool) -> HostServiceResult<()> {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(error) = state.fail_write.clone() {
+                return Err(error);
+            }
+            state.file_writes.push((paths.to_vec(), sensitive));
             Ok(())
         }
     }
@@ -611,6 +762,117 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .text_writes
                 .is_empty()
+        );
+    }
+
+    /// 文件列表写入只把存在的绝对路径交给底层，并拒绝空列表、相对路径、
+    /// 缺失路径与超量条目，错误不回显真实路径。
+    #[test]
+    fn clipboard_files_validate_paths_and_limits_before_ops() {
+        let (clipboard, ops) = fake_clipboard();
+        let context = test_context();
+        let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let files = [ClipboardFile {
+            name: "Cargo.toml".to_owned(),
+            path: Some(existing.clone()),
+            size_bytes: 1,
+        }];
+        clipboard
+            .write_files(&context, &files, false)
+            .expect("存在的绝对路径应写入");
+        clipboard
+            .write_files(&context, &files, true)
+            .expect("敏感标记应透传");
+        {
+            let state = ops
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(
+                state.file_writes,
+                vec![
+                    (vec![existing.clone()], false),
+                    (vec![existing.clone()], true),
+                ]
+            );
+        }
+
+        let missing = [ClipboardFile {
+            name: "missing.txt".to_owned(),
+            path: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runba-p20m-missing-file.txt"),
+            ),
+            size_bytes: 0,
+        }];
+        let error = clipboard
+            .write_files(&context, &missing, false)
+            .expect_err("不存在路径必须拒绝");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(!error.message.contains("missing.txt"));
+
+        let no_path = [ClipboardFile {
+            name: "secret.txt".to_owned(),
+            path: None,
+            size_bytes: 0,
+        }];
+        assert_eq!(
+            clipboard
+                .write_files(&context, &no_path, false)
+                .expect_err("无路径必须拒绝")
+                .code,
+            ErrorCode::NotFound
+        );
+        let relative = [ClipboardFile {
+            name: "rel.txt".to_owned(),
+            path: Some(PathBuf::from("relative/file.txt")),
+            size_bytes: 0,
+        }];
+        assert_eq!(
+            clipboard
+                .write_files(&context, &relative, false)
+                .expect_err("相对路径必须拒绝")
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            clipboard
+                .write_files(&context, &[], false)
+                .expect_err("空列表必须拒绝")
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        let too_many = (0..=MAX_CLIPBOARD_FILES)
+            .map(|index| ClipboardFile {
+                name: format!("f{index}.txt"),
+                path: Some(existing.clone()),
+                size_bytes: 1,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            clipboard
+                .write_files(&context, &too_many, false)
+                .expect_err("超量列表必须拒绝")
+                .code,
+            ErrorCode::ResourceLimit
+        );
+        assert_eq!(
+            ops.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .file_writes
+                .len(),
+            2,
+            "校验失败时不能调用底层写入"
+        );
+
+        let mut invalid = test_context();
+        invalid.plugin_id.clear();
+        assert_eq!(
+            clipboard
+                .write_files(&invalid, &files, false)
+                .expect_err("无效上下文必须拒绝")
+                .code,
+            ErrorCode::PermissionDenied
         );
     }
 

@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement,
-    Render, Styled, Window, div,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Focusable as _, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Window, div, px, rgb, rgba,
 };
 use nsh_engine::CacheOptions;
 use nsh_platform_gpui::{App, AppError, AppOptions, AppView, Appearance, Theme};
@@ -25,6 +26,7 @@ use crate::ids::now_unix_ms;
 use crate::policy::{NshLaunch, build_bundle};
 use crate::services::EphemeralStorage;
 use crate::stop::NshStopReason;
+use crate::ui_sets::ensure_nsh_ui_sets;
 
 /// 面板主题设置；同时保存主题 JSON 与亮暗外观，重启实例后自动重放。
 #[derive(Clone)]
@@ -60,6 +62,14 @@ impl NshPanelOptions {
     }
 }
 
+/// 面板向宿主发出的事件；退出按钮只发意图，真正关闭窗口/面板由宿主执行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NshPanelEvent {
+    ExitRequested,
+}
+
+impl EventEmitter<NshPanelEvent> for NshPanel {}
+
 /// 错误回调与面板轮询共享的边界状态；引擎错误回调在 GPUI 主线程 drain 时写入。
 #[derive(Debug, Default)]
 struct BoundaryShared {
@@ -67,6 +77,70 @@ struct BoundaryShared {
     failures: u32,
     revision: u64,
 }
+
+/// 错误诊断页配色；只使用 P02 已确认的石墨深/暖白浅主题 token。
+struct DiagnosticPalette {
+    bg: Hsla,
+    surface: Hsla,
+    border: Hsla,
+    text: Hsla,
+    muted: Hsla,
+    accent: Hsla,
+    accent_hover: Hsla,
+    accent_text: Hsla,
+    secondary: Hsla,
+    secondary_hover: Hsla,
+    danger_bg: Hsla,
+    danger_border: Hsla,
+    danger_text: Hsla,
+}
+
+impl DiagnosticPalette {
+    /// 根据宿主亮暗态选取诊断页配色，保证宿主控制的错误面板与整体主题一致。
+    fn for_dark(dark: bool) -> Self {
+        if dark {
+            Self {
+                bg: rgb(0x18191E).into(),
+                surface: rgb(0x23252C).into(),
+                border: rgba(0xFFFFFF1F).into(),
+                text: rgb(0xF3F4F7).into(),
+                muted: rgb(0xA5A9B3).into(),
+                accent: rgb(0x526DFF).into(),
+                accent_hover: rgb(0x6E7DFF).into(),
+                accent_text: rgb(0xFFFFFF).into(),
+                secondary: rgb(0x2D3039).into(),
+                secondary_hover: rgb(0x383C47).into(),
+                danger_bg: rgb(0x3A252A).into(),
+                danger_border: rgba(0xFF8A8A4D).into(),
+                danger_text: rgb(0xFFB3B3).into(),
+            }
+        } else {
+            Self {
+                bg: rgb(0xFAFAFB).into(),
+                surface: rgb(0xFFFFFF).into(),
+                border: rgba(0x0000001F).into(),
+                text: rgb(0x1B1C20).into(),
+                muted: rgb(0x62656F).into(),
+                accent: rgb(0x526DFF).into(),
+                accent_hover: rgb(0x4259E6).into(),
+                accent_text: rgb(0xFFFFFF).into(),
+                secondary: rgb(0xF0F1F5).into(),
+                secondary_hover: rgb(0xE4E6EC).into(),
+                danger_bg: rgb(0xFFF1F1).into(),
+                danger_border: rgba(0xC53B3B4D).into(),
+                danger_text: rgb(0xA52A2A).into(),
+            }
+        }
+    }
+}
+
+/// 宿主诊断页按钮的固定几何；真实窗口验收按同一逻辑坐标点击验证用户路径。
+const DIAGNOSTIC_BUTTON_TOP: f32 = 250.0;
+const DIAGNOSTIC_BUTTON_HEIGHT: f32 = 36.0;
+const DIAGNOSTIC_BUTTON_WIDTH: f32 = 104.0;
+const DIAGNOSTIC_BUTTON_LEFT_RETRY: f32 = 48.0;
+const DIAGNOSTIC_BUTTON_LEFT_RECOVER: f32 = 164.0;
+const DIAGNOSTIC_BUTTON_LEFT_EXIT: f32 = 280.0;
 
 /// 可嵌入 GPUI 的 NSH 插件面板。
 ///
@@ -81,13 +155,18 @@ pub struct NshPanel {
     session: Option<NshSession>,
     app: Option<Entity<AppView>>,
     status: NshPanelStatus,
-    visible: bool,
+    /// 只表示宿主或用户显式隐藏；Failed/SafeMode 自动停止实例不会置真。
+    user_hidden: bool,
     boundary: Arc<Mutex<BoundaryShared>>,
     handled_revision: u64,
     last_good_source: Option<String>,
     current_source: Option<String>,
     loaded_at: Instant,
     poller_started: bool,
+    /// 用户点击重试后，新实例 Ready 时再清零失败计数，失败期间保留隔离状态。
+    pending_reset_on_ready: bool,
+    /// 用户已点击诊断页退出；宿主订阅事件或轮询此标志关闭面板。
+    exit_requested: bool,
 }
 
 impl NshPanel {
@@ -123,8 +202,8 @@ impl NshPanel {
             window,
             cx,
         )?;
-        let visible = options.visible;
-        if !visible {
+        let user_hidden = !options.visible;
+        if user_hidden {
             runtime.mark_hidden(&session.token.instance_id);
         }
         let current_source = Some(session.source.clone());
@@ -136,13 +215,15 @@ impl NshPanel {
             session: Some(session),
             app: Some(app),
             status: NshPanelStatus::Loading,
-            visible,
+            user_hidden,
             boundary,
             handled_revision: 0,
             last_good_source: None,
             current_source,
             loaded_at: Instant::now(),
             poller_started: false,
+            pending_reset_on_ready: false,
+            exit_requested: false,
         };
         panel.start_poller(cx);
         Ok(panel)
@@ -186,13 +267,26 @@ impl NshPanel {
         })
     }
 
-    /// 返回当前面板有效状态；隐藏时 Loading/Ready 统一报告为 Hidden。
+    /// 返回当前面板有效状态；用户主动隐藏时报告 Hidden，但 Reclaimed/Stopped 仍如实回报。
+    ///
+    /// 这样宿主能观察到隐藏实例已被回收或停止，同时 Failed/SafeMode 的用户隐藏仍与
+    /// 终态本身区分，避免把“主动隐藏”误当成错误状态或把终态误当成空白。
     pub fn status(&self) -> NshPanelStatus {
-        if !self.visible && matches!(self.status, NshPanelStatus::Loading | NshPanelStatus::Ready) {
+        if self.user_hidden
+            && !matches!(
+                self.status,
+                NshPanelStatus::Reclaimed | NshPanelStatus::Stopped
+            )
+        {
             NshPanelStatus::Hidden
         } else {
             self.status
         }
+    }
+
+    /// 底层错误/安全模式/回收/停止状态；供诊断与宿主区分用户隐藏和真实失败状态。
+    pub fn underlying_status(&self) -> NshPanelStatus {
+        self.status
     }
 
     /// 返回最近一次错误边界记录；Uncaught 非致命错误也会记录但不阻断继续运行。
@@ -204,14 +298,19 @@ impl NshPanel {
             .clone()
     }
 
-    /// 返回客户端是否请求可见；与核心隐藏状态在 tick 中同步。
+    /// 返回客户端是否请求可见；Failed/SafeMode 在未被用户主动隐藏时保持可见。
     pub fn is_visible(&self) -> bool {
-        self.visible
+        !self.user_hidden
+    }
+
+    /// 返回用户是否已按下诊断页“退出”；宿主可轮询或订阅 NshPanelEvent 关闭面板。
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested
     }
 
     /// 把键盘焦点交给当前 NSH AppView；隐藏或已停止时保持无操作。
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.visible {
+        if self.user_hidden {
             return;
         }
         if let Some(app) = &self.app {
@@ -220,12 +319,12 @@ impl NshPanel {
         }
     }
 
-    /// 隐藏面板但保留当前实例与 JS 状态；核心状态同步为 Hidden 供回收计时。
+    /// 显式隐藏面板但保留当前实例与 JS 状态；这是唯一的用户主动隐藏入口。
     pub fn hide(&mut self, cx: &mut Context<Self>) {
-        if !self.visible {
+        if self.user_hidden {
             return;
         }
-        self.visible = false;
+        self.user_hidden = true;
         if let Some(session) = &self.session {
             self.runtime.mark_hidden(&session.token.instance_id);
         }
@@ -244,10 +343,10 @@ impl NshPanel {
                 ));
             }
             NshPanelStatus::Failed | NshPanelStatus::SafeMode => {
-                return Err(NshError::new(
-                    NshErrorKind::SafeMode,
-                    "面板处于错误边界/安全模式，请修复后调用 recover",
-                ));
+                // 终态面板只恢复显示宿主诊断；不自动重载或清除安全模式，用户通过重试/恢复按钮操作。
+                self.user_hidden = false;
+                cx.notify();
+                return Ok(());
             }
             _ => {}
         }
@@ -260,14 +359,11 @@ impl NshPanel {
                 )
             });
         if needs_reopen {
-            self.reopen_fresh(window, cx)?;
+            self.reopen_fresh_internal(window, cx, true)?;
         } else {
-            self.visible = true;
+            self.user_hidden = false;
             if let Some(session) = &self.session {
                 self.runtime.mark_shown(&session.token.instance_id);
-            }
-            if self.status == NshPanelStatus::Hidden {
-                self.status = NshPanelStatus::Loading;
             }
             cx.notify();
         }
@@ -316,6 +412,24 @@ impl NshPanel {
         }
     }
 
+    /// 用户显式重试：在 Failed/SafeMode 保留已记录的失败次数，用新实例重新按盘加载。
+    ///
+    /// 与 `recover` 的区别是重试不在启动前清零安全模式计数：若磁盘仍坏，新的致命错误会
+    /// 把计数推过阈值并继续留在 SafeMode；只有新实例真正 Ready 后才清空边界记录。
+    pub fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), NshError> {
+        if !matches!(
+            self.status,
+            NshPanelStatus::Failed | NshPanelStatus::SafeMode
+        ) {
+            return Err(NshError::new(
+                NshErrorKind::InvalidRequest,
+                "当前面板状态不需要错误重试",
+            ));
+        }
+        self.last_good_source = None;
+        self.reopen_fresh_internal(window, cx, false)
+    }
+
     /// 显式恢复：清空失败计数与安全模式，释放旧实例并用新的实例代次重新加载磁盘入口。
     ///
     /// P17 在用户修复插件包/权限并重新请求描述符后调用；成功后旧回调仍被拒绝，新实例
@@ -332,7 +446,16 @@ impl NshPanel {
             self.handled_revision = boundary.revision;
         }
         self.last_good_source = None;
-        self.reopen_fresh(window, cx)
+        self.pending_reset_on_ready = false;
+        self.reopen_fresh_internal(window, cx, true)
+    }
+
+    /// 用户退出路径：停止实例与 AppView 并通知宿主关闭面板；本身不隐藏诊断状态。
+    pub fn exit(&mut self, cx: &mut Context<Self>) {
+        self.stop(cx);
+        self.exit_requested = true;
+        cx.emit(NshPanelEvent::ExitRequested);
+        cx.notify();
     }
 
     /// 显式回收当前实例：停止 AppView 引擎、移除 HostChannel 并释放 JS 状态。
@@ -343,7 +466,6 @@ impl NshPanel {
                 .reclaim_instance(&session.token.instance_id, NshStopReason::HiddenReclaimed);
         }
         self.status = NshPanelStatus::Reclaimed;
-        self.visible = false;
         cx.notify();
     }
 
@@ -355,7 +477,7 @@ impl NshPanel {
                 .stop_instance(&session.token.instance_id, NshStopReason::Manual);
         }
         self.status = NshPanelStatus::Stopped;
-        self.visible = false;
+        self.pending_reset_on_ready = false;
         cx.notify();
     }
 
@@ -434,7 +556,6 @@ impl NshPanel {
                 {
                     self.stop_local_app(cx);
                     self.status = NshPanelStatus::Stopped;
-                    self.visible = false;
                     cx.notify();
                     return;
                 }
@@ -448,12 +569,12 @@ impl NshPanel {
                 {
                     self.stop_local_app(cx);
                     self.status = NshPanelStatus::Reclaimed;
-                    self.visible = false;
                     cx.notify();
                     return;
                 }
-                InstanceStatus::Hidden if self.visible => {
-                    self.visible = false;
+                InstanceStatus::Hidden if !self.user_hidden => {
+                    // 插件通过 window.hide 请求隐藏时尊重隐藏，但不与错误终态混淆。
+                    self.user_hidden = true;
                     cx.notify();
                 }
                 _ => {}
@@ -468,6 +589,17 @@ impl NshPanel {
             && app.read(cx).content_height().is_some()
         {
             self.status = NshPanelStatus::Ready;
+            if self.pending_reset_on_ready {
+                let mut boundary = self
+                    .boundary
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                boundary.failures = 0;
+                boundary.last_error = None;
+                boundary.revision = boundary.revision.saturating_add(1);
+                self.handled_revision = boundary.revision;
+                self.pending_reset_on_ready = false;
+            }
             if let Some(source) = &self.current_source {
                 self.last_good_source = Some(source.clone());
             }
@@ -537,13 +669,15 @@ impl NshPanel {
     }
 
     /// 进入致命错误/安全模式：停止并丢弃 AppView，核心标记失败拒绝旧回调。
+    ///
+    /// 这里不修改 user_hidden：终态诊断页必须保持可见，只有宿主/用户显式 hide 才隐藏。
     fn enter_terminal_failure(&mut self, status: NshPanelStatus, cx: &mut Context<Self>) {
         self.stop_local_app(cx);
         if let Some(session) = &self.session {
             self.runtime.mark_failed(&session.token.instance_id);
         }
         self.status = status;
-        self.visible = false;
+        self.pending_reset_on_ready = false;
         cx.notify();
     }
 
@@ -567,22 +701,43 @@ impl NshPanel {
     }
 
     /// 重建全新实例与 AppView：先读盘校验，成功后替换旧会话与引擎。
-    fn reopen_fresh(
+    ///
+    /// `reset_boundary` 为 true 用于恢复/回收重开（清空失败史）；false 用于用户重试，
+    /// 保留当前失败计数直到新实例 Ready，避免坏包在重试中绕过安全模式阈值。
+    fn reopen_fresh_internal(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        reset_boundary: bool,
     ) -> Result<(), NshError> {
         let new_session = match self.runtime.open_instance(&self.descriptor, &self.launch) {
             Ok(session) => session,
             Err(error) => {
                 self.record_synthetic_failure(error.code(), error.message().to_owned());
-                self.enter_terminal_failure(NshPanelStatus::Failed, cx);
+                let (failures, revision) = {
+                    let boundary = self
+                        .boundary
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (boundary.failures, boundary.revision)
+                };
+                self.handled_revision = revision;
+                let status = if failures >= self.runtime.config().safe_mode_threshold {
+                    NshPanelStatus::SafeMode
+                } else {
+                    NshPanelStatus::Failed
+                };
+                self.enter_terminal_failure(status, cx);
                 return Err(error);
             }
         };
         let theme = self.options.theme.clone();
-        let boundary = Arc::new(Mutex::new(BoundaryShared::default()));
-        let new_app = create_app_view(
+        let boundary = if reset_boundary {
+            Arc::new(Mutex::new(BoundaryShared::default()))
+        } else {
+            self.boundary.clone()
+        };
+        let new_app = match create_app_view(
             &self.runtime,
             &self.descriptor,
             &theme,
@@ -590,19 +745,35 @@ impl NshPanel {
             &boundary,
             window,
             cx,
-        )?;
+        ) {
+            Ok(app) => app,
+            Err(error) => {
+                self.runtime
+                    .release_instance(&new_session.token.instance_id);
+                return Err(error);
+            }
+        };
         self.stop_local_app(cx);
         if let Some(old_session) = &self.session {
             self.runtime
                 .release_instance(&old_session.token.instance_id);
         }
+        self.handled_revision = if reset_boundary {
+            0
+        } else {
+            boundary
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .revision
+        };
         self.boundary = boundary;
-        self.handled_revision = 0;
         self.session = Some(new_session);
         self.current_source = self.session.as_ref().map(|session| session.source.clone());
         self.app = Some(new_app);
         self.status = NshPanelStatus::Loading;
-        self.visible = true;
+        self.user_hidden = false;
+        self.pending_reset_on_ready = !reset_boundary;
+        self.exit_requested = false;
         self.loaded_at = Instant::now();
         cx.notify();
         Ok(())
@@ -628,42 +799,234 @@ impl Drop for NshPanel {
     }
 }
 
+impl NshPanel {
+    /// 渲染宿主控制的错误/安全模式诊断页，并提供真实可点击的重试、恢复、退出按钮。
+    ///
+    /// 诊断内容全部来自宿主描述符与错误边界，不嵌入插件 DOM；按钮使用固定逻辑坐标，
+    /// 便于真实窗口回归按用户路径点击验证，同时避免受插件渲染失败影响而变成空白。
+    fn render_diagnostic(&self, cx: &mut Context<Self>) -> AnyElement {
+        let status = if matches!(
+            self.status,
+            NshPanelStatus::Failed | NshPanelStatus::SafeMode
+        ) {
+            self.status
+        } else {
+            NshPanelStatus::Failed
+        };
+        let dark =
+            self.runtime.theme_dark() || matches!(self.options.theme.appearance, Appearance::Dark);
+        let palette = DiagnosticPalette::for_dark(dark);
+        let error = self.boundary_error().unwrap_or_else(|| {
+            NshBoundaryError::new(
+                "HostBoundary",
+                "宿主未记录具体错误，可重试或恢复面板",
+                true,
+                0,
+                false,
+                now_unix_ms(),
+            )
+        });
+        let title = if status == NshPanelStatus::SafeMode {
+            "插件已进入安全模式"
+        } else {
+            "插件面板加载失败"
+        };
+        let state = if status == NshPanelStatus::SafeMode {
+            format!("宿主诊断 · 状态 {} · 连续失败达到阈值", status.as_str())
+        } else {
+            format!("宿主诊断 · 状态 {}", status.as_str())
+        };
+        let guidance = if status == NshPanelStatus::SafeMode {
+            "宿主已停止该插件实例并隔离其回调。请修复插件文件或更新插件后点击“恢复”；也可“重试”当前文件，或“退出”返回。"
+        } else {
+            "宿主已停止该插件实例并隔离其回调。可点击“重试”重新加载，修复后点击“恢复”，或“退出”返回。"
+        };
+        let reason = truncate_chars(&error.message, 180);
+        let body = div()
+            .absolute()
+            .left(px(48.0))
+            .top(px(44.0))
+            .right(px(48.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .text_color(palette.text)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(palette.muted)
+                    .child(state),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(palette.text)
+                    .child(format!(
+                        "插件：{}（{}） 版本 {}",
+                        self.descriptor.plugin_name,
+                        self.descriptor.plugin_id,
+                        self.descriptor.version
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(palette.muted)
+                    .child(format!(
+                        "错误类型：{} · 失败次数：{} · 安全阈值：{}",
+                        error.kind,
+                        error.failures,
+                        self.runtime.config().safe_mode_threshold
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(palette.danger_text)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(format!("原因：{reason}")),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(palette.muted)
+                    .child(guidance),
+            );
+
+        let retry_button = div()
+            .id("runba-nsh-diagnostic-retry")
+            .absolute()
+            .left(px(DIAGNOSTIC_BUTTON_LEFT_RETRY))
+            .top(px(DIAGNOSTIC_BUTTON_TOP))
+            .w(px(DIAGNOSTIC_BUTTON_WIDTH))
+            .h(px(DIAGNOSTIC_BUTTON_HEIGHT))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.accent)
+            .text_color(palette.accent_text)
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.accent_hover))
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                let _ = this.retry(window, cx);
+                cx.notify();
+            }))
+            .child("重试");
+        let recover_button = div()
+            .id("runba-nsh-diagnostic-recover")
+            .absolute()
+            .left(px(DIAGNOSTIC_BUTTON_LEFT_RECOVER))
+            .top(px(DIAGNOSTIC_BUTTON_TOP))
+            .w(px(DIAGNOSTIC_BUTTON_WIDTH))
+            .h(px(DIAGNOSTIC_BUTTON_HEIGHT))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(palette.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.secondary)
+            .text_color(palette.text)
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.secondary_hover))
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                let _ = this.recover(window, cx);
+                cx.notify();
+            }))
+            .child("恢复");
+        let exit_button = div()
+            .id("runba-nsh-diagnostic-exit")
+            .absolute()
+            .left(px(DIAGNOSTIC_BUTTON_LEFT_EXIT))
+            .top(px(DIAGNOSTIC_BUTTON_TOP))
+            .w(px(DIAGNOSTIC_BUTTON_WIDTH))
+            .h(px(DIAGNOSTIC_BUTTON_HEIGHT))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(palette.danger_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.danger_bg)
+            .text_color(palette.danger_text)
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.danger_bg))
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.exit(cx);
+            }))
+            .child("退出");
+
+        div()
+            .size_full()
+            .relative()
+            .bg(palette.bg)
+            .text_color(palette.text)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(24.0))
+                    .top(px(24.0))
+                    .right(px(24.0))
+                    .bottom(px(24.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface),
+            )
+            .child(body)
+            .child(retry_button)
+            .child(recover_button)
+            .child(exit_button)
+            .into_any_element()
+    }
+}
+
 impl Render for NshPanel {
-    /// 可见且就绪时嵌入真实 NSH AppView；错误/安全模式显示可诊断文本而非静默空白。
+    /// 仅用户主动隐藏时停绘；Failed/SafeMode 显示宿主诊断与可操作按钮，停止/回收也可见。
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content: AnyElement = if !self.visible {
+        let dark =
+            self.runtime.theme_dark() || matches!(self.options.theme.appearance, Appearance::Dark);
+        let palette = DiagnosticPalette::for_dark(dark);
+        let content: AnyElement = if self.user_hidden {
             div().into_any_element()
         } else {
             match self.status {
-                NshPanelStatus::Failed | NshPanelStatus::SafeMode => {
-                    let detail = self
-                        .boundary_error()
-                        .map(|error| format!("{}: {}", error.kind, error.message))
-                        .unwrap_or_else(|| "插件加载失败".to_owned());
-                    let title = if self.status == NshPanelStatus::SafeMode {
-                        "NSH 插件已进入安全模式"
-                    } else {
-                        "NSH 插件加载失败"
-                    };
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_4()
-                        .child(title.to_owned())
-                        .child(detail)
-                        .into_any_element()
-                }
+                NshPanelStatus::Failed | NshPanelStatus::SafeMode => self.render_diagnostic(cx),
                 NshPanelStatus::Reclaimed => div()
                     .size_full()
-                    .p_4()
-                    .child("NSH 插件实例已回收，重新显示时将从磁盘加载")
+                    .relative()
+                    .bg(palette.bg)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(48.0))
+                            .top(px(48.0))
+                            .right(px(48.0))
+                            .text_color(palette.text)
+                            .child("NSH 插件实例已回收，重新显示时将从磁盘加载"),
+                    )
                     .into_any_element(),
                 NshPanelStatus::Stopped => div()
                     .size_full()
-                    .p_4()
-                    .child("NSH 插件实例已停止")
+                    .relative()
+                    .bg(palette.bg)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(48.0))
+                            .top(px(48.0))
+                            .right(px(48.0))
+                            .text_color(palette.text)
+                            .child("NSH 插件实例已停止"),
+                    )
                     .into_any_element(),
                 NshPanelStatus::Loading | NshPanelStatus::Ready | NshPanelStatus::Hidden => {
                     match &self.app {
@@ -673,8 +1036,19 @@ impl Render for NshPanel {
                 }
             }
         };
-        let _ = cx;
         div().size_full().child(content)
+    }
+}
+
+/// 按字符边界截断宿主诊断文本，避免超长 JS 错误破坏错误页布局；不截断 UTF-8 字节。
+fn truncate_chars(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        text.to_owned()
+    } else {
+        let mut clipped: String = text.chars().take(limit).collect();
+        clipped.push('…');
+        clipped
     }
 }
 
@@ -704,6 +1078,8 @@ fn create_app_view<T: 'static>(
         appearance: Appearance::System,
         ..AppOptions::default()
     };
+    // 任何 AppView 构造前再次保证完整 nsh/base 集已就绪；多窗口并发由 ui_sets 模块串行化。
+    ensure_nsh_ui_sets();
     let source = session.source.clone();
     let theme_json = theme.theme_json.clone();
     let app_id = descriptor.plugin_id.clone();

@@ -37,6 +37,41 @@ async function verifyHostTypes(sdk: RunbaSDK): Promise<void> {
   const output = textOutput(contextualText ?? "ok", { sensitive: true });
   const pending: Promise<{ version: string; platform: "windows" | "macos" | "linux" }> =
     sdk.host.call("app.info", { timeoutMs: 100 });
+  const pngBase64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const opened: boolean = await sdk.app.openUrl("https://example.com/runba");
+  const rawOpenUrl: { opened: boolean } = await sdk.host.call("app.openUrl", {
+    url: "https://example.com/runba",
+  });
+  await sdk.clipboard.writePng(pngBase64, { sensitive: true });
+  await sdk.host.clipboard.writePng(pngBase64);
+  const rawWritePng: Record<string, never> = await sdk.host.call("clipboard.writePng", {
+    base64: pngBase64,
+    sensitive: true,
+  });
+  // @ts-expect-error writePng 需要 base64 字符串
+  await sdk.clipboard.writePng(123);
+  // @ts-expect-error openUrl 需要 url 参数
+  await sdk.app.openUrl();
+  const history = await sdk.clipboard.history({
+    op: "list",
+    payload: { query: "x", limit: 10 },
+  });
+  const total: unknown = history["total"];
+  const historyViaHost = await sdk.host.clipboard.history<{ items: unknown[] }>({
+    op: "status",
+  });
+  const items: unknown[] = historyViaHost.items;
+  const rawHistory: { result: string } = await sdk.host.call("clipboard.history", {
+    op: "status",
+    payload: "{}",
+  });
+  // @ts-expect-error 剪贴板历史 op 必须属于 12 个受控操作
+  await sdk.clipboard.history({ op: "drop-everything", payload: {} });
+  // @ts-expect-error payload 必须是对象而不是数组
+  await sdk.clipboard.history({ op: "status", payload: [] });
+  // @ts-expect-error 原始 v1 参数 payload 必须是 JSON 字符串
+  await sdk.host.call("clipboard.history", { op: "status", payload: {} });
 
   // @ts-expect-error storage.get 需要 key 参数
   await sdk.host.call("storage.get");
@@ -48,6 +83,9 @@ async function verifyHostTypes(sdk: RunbaSDK): Promise<void> {
   await sdk.host.files.readText("018f0c1e-7a2b-7c3d-8e4f-1234567890ab", { maxBytes: "x" });
 
   void appInfo;
+  void opened;
+  void rawOpenUrl;
+  void rawWritePng;
   void rawStorage;
   void storageValue;
   void keys;
@@ -56,6 +94,9 @@ async function verifyHostTypes(sdk: RunbaSDK): Promise<void> {
   void written;
   void output;
   void pending;
+  void total;
+  void items;
+  void rawHistory;
   void headersNoDomOrNode();
 }
 

@@ -123,6 +123,112 @@ test("host call requires the declared grant and validates arguments", () => {
   assert.equal(validateHostCall(unknown, ["storage"]).ok, false);
 });
 
+test("clipboard history call requires watch and bounded JSON payload/result", () => {
+  const base = {
+    schemaVersion: 1,
+    type: "host-call",
+    callId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ad",
+    requestId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ab",
+    instanceId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+    generation: 3,
+    method: "clipboard.history",
+    args: { op: "status", payload: "{}" },
+  } as const;
+  assert.equal(validateHostCall(base, ["clipboard.watch"]).ok, true);
+  assert.equal(validateHostCall(base, ["clipboard.read"]).ok, false);
+  assert.equal(
+    validateHostCall({ ...base, args: { op: "shell", payload: "{}" } }, ["clipboard.watch"]).ok,
+    false,
+  );
+  assert.equal(
+    validateHostCall({ ...base, args: { op: "status", payload: "{" } }, ["clipboard.watch"]).ok,
+    false,
+  );
+  assert.equal(
+    validateHostCall({ ...base, args: { op: "status", payload: "[]" } }, ["clipboard.watch"]).ok,
+    false,
+  );
+  assert.equal(
+    validateHostCall(
+      { ...base, args: { op: "status", payload: JSON.stringify({ value: "x".repeat(65_537) }) } },
+      ["clipboard.watch"],
+    ).ok,
+    false,
+  );
+  const result = {
+    schemaVersion: 1,
+    type: "host-call-result",
+    status: "ok",
+    callId: base.callId,
+    requestId: base.requestId,
+    instanceId: base.instanceId,
+    generation: base.generation,
+    result: { result: "{\"enabled\":false}" },
+  } as const;
+  assert.equal(validateHostCallResult(base, result).ok, true);
+  for (const encoded of ["{", "[]", "null"]) {
+    assert.equal(
+      validateHostCallResult(base, { ...result, result: { result: encoded } }).ok,
+      false,
+    );
+  }
+});
+
+test("P19 PNG copy and openUrl contracts enforce permission, base64 and HTTPS", () => {
+  const png =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const writeCall: HostCall = {
+    schemaVersion: 1,
+    type: "host-call",
+    callId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ad",
+    requestId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ab",
+    instanceId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+    generation: 3,
+    method: "clipboard.writePng",
+    args: { base64: png, sensitive: true },
+  };
+  assert.equal(validateHostCall(writeCall, ["clipboard.write"]).ok, true);
+  assert.equal(validateHostCall(writeCall, []).ok, false);
+  assert.equal(
+    validateHostCall({ ...writeCall, args: { base64: "not base64!" } }, ["clipboard.write"]).ok,
+    false,
+  );
+  const openCall: HostCall = {
+    schemaVersion: 1,
+    type: "host-call",
+    callId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ad",
+    requestId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ab",
+    instanceId: "018f0c1e-7a2b-7c3d-8e4f-1234567890ac",
+    generation: 3,
+    method: "app.openUrl",
+    args: { url: "https://example.com/runba" },
+  };
+  assert.equal(validateHostCall(openCall, []).ok, true);
+  for (const badUrl of [
+    "http://example.com/runba",
+    "https://user:pass@example.com/runba",
+    "https://example.com:443/runba",
+    "https://localhost/runba",
+  ]) {
+    assert.equal(validateHostCall({ ...openCall, args: { url: badUrl } }, []).ok, false);
+  }
+  const result = {
+    schemaVersion: 1,
+    type: "host-call-result",
+    status: "ok",
+    callId: openCall.callId,
+    requestId: openCall.requestId,
+    instanceId: openCall.instanceId,
+    generation: openCall.generation,
+    result: { opened: true },
+  } as const;
+  assert.equal(validateHostCallResult(openCall, result).ok, true);
+  assert.equal(
+    validateHostCallResult(openCall, { ...result, result: { opened: "yes" } }).ok,
+    false,
+  );
+});
+
 test("host call result is correlated and typed by method", () => {
   const call: HostCall = {
     schemaVersion: 1,

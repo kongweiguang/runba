@@ -21,6 +21,7 @@ mod policy;
 mod protocol;
 mod services;
 mod stop;
+mod ui_sets;
 
 pub use auth::{AuthorizationOracle, StaticOracle, effective_grants};
 pub use config::{NshRuntimeConfig, NshVmConfig};
@@ -31,7 +32,7 @@ pub use core::{
 pub use error::error_code_str;
 pub use error::{NshBoundaryError, NshError, NshErrorKind, NshPanelStatus};
 pub use lifecycle::NshLifecycle;
-pub use panel::{NshPanel, NshPanelOptions, NshThemeOptions};
+pub use panel::{NshPanel, NshPanelEvent, NshPanelOptions, NshThemeOptions};
 pub use policy::{
     HOST_CALL_NAME, HOST_EVENT_NAME, NshLaunch, SelectedCommand, build_policy, build_request,
     read_bundle_source, read_descriptor_source, select_view_command, validate_activation_static,
@@ -41,6 +42,7 @@ pub use services::{
     HostServiceResult, HostServices, LocalHostServices, NetworkFetchOutput,
 };
 pub use stop::NshStopReason;
+pub use ui_sets::{configured_nsh_ui_sets, ensure_nsh_ui_sets, register_nsh_ui_set};
 
 /// 当前 crate 版本，供验收报告与诊断记录真实构建产物。
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

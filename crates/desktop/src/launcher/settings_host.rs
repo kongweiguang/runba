@@ -52,6 +52,11 @@ impl DesktopSettingsHost {
         guard.drain(..).collect()
     }
 
+    /// 恢复/重建设置服务前丢弃旧视图遗留的排队请求，避免旧候选污染新会话。
+    pub(crate) fn discard_pending(&self) {
+        self.lock_queue().clear();
+    }
+
     /// 标记通道关闭并丢弃排队请求，使等待方收到断开错误并回滚。
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);

@@ -268,6 +268,7 @@ fn check_method_arguments(call: &HostCall, path: &str, issues: &mut Issues) {
             }
         }
         HostMethod::NetworkFetch => check_network_arguments(call, &args_path, issues),
+        HostMethod::AppOpenUrl => check_open_url_arguments(call, &args_path, issues),
         HostMethod::FilesPick => check_extensions(call, &args_path, issues),
         HostMethod::FilesSave => check_save_arguments(call, &args_path, issues),
         HostMethod::FilesReadText => {
@@ -292,13 +293,17 @@ fn check_method_arguments(call: &HostCall, path: &str, issues: &mut Issues) {
                 );
             }
         }
-        HostMethod::ClipboardWriteImage => {
-            // 句柄必须由宿主签发且为 image；插件不能提供字节或路径。
+        HostMethod::ClipboardWriteImage | HostMethod::ClipboardWritePng => {
+            // 图片句柄归属/方向或 PNG 字节内容与体积/像素上限由宿主服务逐次核验；
+            // 合同层先校验字段形状、base64 上限与权限。
         }
         HostMethod::ThemeSubscribe
         | HostMethod::ThemeUnsubscribe
         | HostMethod::ClipboardSubscribe
         | HostMethod::ClipboardUnsubscribe => {}
+        HostMethod::ClipboardHistory => {
+            check_clipboard_history_arguments(call, &args_path, issues);
+        }
         HostMethod::ClipboardWriteText => {
             if let Some(text) = call.args.get("text").and_then(Value::as_str)
                 && has_control(text, true)
@@ -372,6 +377,58 @@ fn check_method_arguments(call: &HostCall, path: &str, issues: &mut Issues) {
     }
 }
 
+/// 校验剪贴板历史的有界 JSON 负载：方法保持扁平参数，内部对象由契约先行
+/// 解析，避免把任意坏 JSON 交给服务层或让超长负载进入内存队列。
+fn check_clipboard_history_arguments(call: &HostCall, args_path: &str, issues: &mut Issues) {
+    const MAX_PAYLOAD_CHARS: usize = 65_536;
+    if let Some(op) = call.args.get("op").and_then(Value::as_str)
+        && !matches!(
+            op,
+            "status"
+                | "configure"
+                | "list"
+                | "favorite"
+                | "pin"
+                | "copy"
+                | "paste"
+                | "merge"
+                | "remove"
+                | "clear"
+                | "pause"
+                | "resume"
+        )
+    {
+        issues.push(
+            IssueCode::InvalidArgument,
+            format!("{args_path}.op"),
+            "clipboard.history op is not supported",
+        );
+    }
+    if let Some(payload) = call.args.get("payload").and_then(Value::as_str) {
+        if char_len(payload) > MAX_PAYLOAD_CHARS {
+            issues.push(
+                IssueCode::InvalidArgument,
+                format!("{args_path}.payload"),
+                "payload is longer than 65536 characters",
+            );
+        } else {
+            match serde_json::from_str::<Value>(payload) {
+                Ok(Value::Object(_)) => {}
+                Ok(_) => issues.push(
+                    IssueCode::InvalidArgument,
+                    format!("{args_path}.payload"),
+                    "payload must be a JSON object",
+                ),
+                Err(_) => issues.push(
+                    IssueCode::InvalidArgument,
+                    format!("{args_path}.payload"),
+                    "payload must be valid JSON",
+                ),
+            }
+        }
+    }
+}
+
 fn check_key(call: &HostCall, field: &str, args_path: &str, issues: &mut Issues) {
     if let Some(key) = call.args.get(field).and_then(Value::as_str)
         && !is_storage_key(key)
@@ -380,6 +437,20 @@ fn check_key(call: &HostCall, field: &str, args_path: &str, issues: &mut Issues)
             IssueCode::InvalidArgument,
             format!("{args_path}.{field}"),
             "key must match [a-z0-9][a-z0-9._-]{0,63}",
+        );
+    }
+}
+
+/// 校验 `app.openUrl` 的 HTTPS 目标：与打开外部动作共用 URL 规则，拒绝 HTTP、
+/// 凭据、显式端口、本地/私有 host；是否实际打开仍必须由宿主显式确认。
+fn check_open_url_arguments(call: &HostCall, args_path: &str, issues: &mut Issues) {
+    if let Some(url) = call.args.get("url").and_then(Value::as_str)
+        && let Err(reason) = check_url(url, UrlUse::Action)
+    {
+        issues.push(
+            IssueCode::InvalidArgument,
+            format!("{args_path}.url"),
+            reason,
         );
     }
 }
@@ -710,6 +781,17 @@ fn check_method_result(
                     IssueCode::InvalidResult,
                     "$.result.written",
                     "written byte count must be non-negative",
+                );
+            }
+        }
+        HostMethod::ClipboardHistory => {
+            if let Some(result) = map.get("result").and_then(Value::as_str)
+                && !matches!(serde_json::from_str::<Value>(result), Ok(Value::Object(_)))
+            {
+                issues.push(
+                    IssueCode::InvalidResult,
+                    "$.result.result",
+                    "clipboard history result must be a JSON object string",
                 );
             }
         }

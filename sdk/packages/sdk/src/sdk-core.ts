@@ -37,6 +37,10 @@ export interface SDKOptions {
 export interface RunbaSDK {
   readonly runtime: HostBridge["kind"];
   readonly host: HostApi;
+  /** 与 host.app 等价的一级命名空间，供 sdk.app.openUrl(...) 直接调用。 */
+  readonly app: HostApi["app"];
+  /** 与 host.clipboard 等价的一级命名空间，供 sdk.clipboard.history(...) / writePng(...) 直接调用。 */
+  readonly clipboard: HostApi["clipboard"];
   readonly request: Readonly<RequestBinding> | undefined;
   readonly context: ContextReader;
   readonly permissions: PermissionGate;
@@ -154,6 +158,8 @@ export function createSDKWithBridge(bridge: HostBridge, options: SDKOptions = {}
   const sdk: RunbaSDK = {
     runtime: bridge.kind,
     host,
+    app: host.app,
+    clipboard: host.clipboard,
     request,
     context,
     permissions: permissionGate,

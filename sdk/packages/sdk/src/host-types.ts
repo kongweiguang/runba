@@ -1,6 +1,6 @@
 // @author kongweiguang
 
-//! 宿主方法强类型映射：覆盖 host-methods.json 的 31 个方法，
+//! 宿主方法强类型映射：覆盖 host-methods.json 的 34 个方法，
 //! 与 @runba/contracts 的 HostMethod 联合类型保持编译期一致；运行时测试再核对目录。
 
 import type {
@@ -20,6 +20,47 @@ import type {
 
 export type EmptyArgs = Record<string, never>;
 
+/** 剪贴板历史服务允许的 12 个操作，与 host-methods.json 和官方插件保持一致。 */
+export type ClipboardHistoryOp =
+  | "status"
+  | "configure"
+  | "list"
+  | "favorite"
+  | "pin"
+  | "copy"
+  | "paste"
+  | "merge"
+  | "remove"
+  | "clear"
+  | "pause"
+  | "resume";
+
+/** 固定操作顺序，供权限预检、测试和诊断核对协议覆盖面。 */
+export const CLIPBOARD_HISTORY_OPS: readonly ClipboardHistoryOp[] = [
+  "status",
+  "configure",
+  "list",
+  "favorite",
+  "pin",
+  "copy",
+  "paste",
+  "merge",
+  "remove",
+  "clear",
+  "pause",
+  "resume",
+];
+
+export type ClipboardHistoryPayload = Readonly<Record<string, unknown>>;
+
+/** 公开 SDK 的调用形状：payload 省略时按空对象发送，内部序列化为有界 JSON。 */
+export interface ClipboardHistoryRequest {
+  readonly op: ClipboardHistoryOp;
+  readonly payload?: ClipboardHistoryPayload;
+}
+
+export type ClipboardHistoryResult = Readonly<Record<string, unknown>>;
+
 export interface HostCallOptions {
   /** NSH host.call 等待毫秒；传 0 表示等待宿主回执。脚本侧由宿主超时控制。 */
   readonly timeoutMs?: number;
@@ -27,14 +68,17 @@ export interface HostCallOptions {
 
 export interface HostMethodDefinitions {
   "app.info": { args: EmptyArgs; result: { version: Semver; platform: Platform } };
+  "app.openUrl": { args: { url: string }; result: { opened: boolean } };
   "platform.info": { args: EmptyArgs; result: { platform: Platform; arch: string; locales: Locale[] } };
   "context.current": { args: EmptyArgs; result: { context: Context } };
   "command.invoke": { args: { pluginId: PluginId; commandId: CommandId }; result: EmptyArgs };
   "clipboard.readText": { args: EmptyArgs; result: { text: string | null } };
   "clipboard.writeText": { args: { text: string; sensitive?: boolean }; result: EmptyArgs };
   "clipboard.writeImage": { args: { handleId: Uuid; sensitive?: boolean }; result: EmptyArgs };
+  "clipboard.writePng": { args: { base64: string; sensitive?: boolean }; result: EmptyArgs };
   "clipboard.subscribe": { args: EmptyArgs; result: { subscriptionId: Uuid } };
   "clipboard.unsubscribe": { args: { subscriptionId: Uuid }; result: EmptyArgs };
+  "clipboard.history": { args: { op: ClipboardHistoryOp; payload: string }; result: { result: string } };
   "storage.get": { args: { key: string }; result: { value: string | null } };
   "storage.set": { args: { key: string; value: string }; result: EmptyArgs };
   "storage.delete": { args: { key: string }; result: EmptyArgs };
@@ -169,6 +213,8 @@ export interface HostApi {
   ): Promise<HostMethodResult<M>>;
   readonly app: {
     info(): Promise<{ version: Semver; platform: Platform }>;
+    /** 请求宿主确认后打开 HTTPS 链接；用户取消返回 false，不会自动打开。 */
+    openUrl(url: string, options?: HostCallOptions): Promise<boolean>;
   };
   readonly platform: {
     info(): Promise<{ platform: Platform; arch: string; locales: Locale[] }>;
@@ -183,8 +229,15 @@ export interface HostApi {
     readText(options?: HostCallOptions): Promise<string | null>;
     writeText(text: string, options?: ClipboardWriteOptions): Promise<void>;
     writeImage(handle: ResourceInput, options?: ClipboardWriteOptions): Promise<void>;
+    /** 直接复制插件生成的 PNG Base64；宿主校验体积/像素/PNG 数据后走 clipboard.write。 */
+    writePng(base64: string, options?: ClipboardWriteOptions): Promise<void>;
     subscribe(options?: HostCallOptions): Promise<Uuid>;
     unsubscribe(subscriptionId: Uuid, options?: HostCallOptions): Promise<void>;
+    /** 受控历史服务：需要 clipboard.watch 与宿主单独授权，返回解析后的结果对象。 */
+    history<T = ClipboardHistoryResult>(
+      request: ClipboardHistoryRequest,
+      options?: HostCallOptions,
+    ): Promise<T>;
   };
   readonly storage: {
     get(key: string, options?: HostCallOptions): Promise<string | null>;

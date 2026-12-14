@@ -8,7 +8,7 @@
 //! 后通过回调回到启动器消息队列。只有打开窗口/嵌入面板等需要 GPUI 的动作进入
 //! `HostAction` 队列，由 `LauncherRuntime::tick` 在主线程处理。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -18,13 +18,14 @@ use runba_contracts::{
     Action, ActionKind, CommandId, CommandMode, Context, ContextKind, HttpUrl, Icon, IconKind,
     IconName, Output, OutputKind, PluginId, PluginRef, ResponseStatus, Runtime,
 };
-use runba_infrastructure::{StoragePaths, StorageService};
+use runba_infrastructure::{StorageEnvironment, StoragePaths, StorageService};
 use runba_launcher_view::{
     IconSpec, InstantResult, ItemKind, ItemSource, LauncherContext, LauncherItem,
 };
 use runba_plugin_center::{MarketConfig, PluginCenterBackend};
 use runba_plugin_host::{
-    CommandRequest, HostServiceBindings, PluginHostConfig, PluginHostEngine, RoutedCommand,
+    ClipboardBackend, CommandRequest, PluginHostConfig, PluginHostEngine, RoutedCommand,
+    UnsupportedClipboardBackend,
 };
 use runba_plugin_manager::{ManagerConfig, RegisteredCommand};
 use runba_search::CommandItem;
@@ -35,10 +36,17 @@ use super::integration::{
     HostAction, InstantCallback, PluginCallCallback, PluginCallResult, PluginCommand,
     PluginIntegration,
 };
+use super::resources::{DesktopHostCalls, DesktopHostServices, ExplicitResources};
 use super::settings_host::DesktopSettingsHost;
+use super::system::{DesktopSystemPort, system_port_for};
 
 /// 真实插件组合根；通过 `Arc<LivePlugins>` 注入 `LauncherStartOptions::integration`。
 pub struct LivePlugins {
+    environment: StorageEnvironment,
+    system: Arc<dyn DesktopSystemPort>,
+    resources: Arc<ExplicitResources>,
+    clipboard: Mutex<Option<Arc<dyn ClipboardBackend>>>,
+    nsh_services: Mutex<Option<Arc<DesktopHostServices>>>,
     handle: Mutex<Option<Handle>>,
     engine: Mutex<Option<Arc<PluginHostEngine>>>,
     center: Mutex<Option<PluginCenterBackend>>,
@@ -59,9 +67,20 @@ impl Default for LivePlugins {
 }
 
 impl LivePlugins {
-    /// 创建尚未打开引擎的真实插件组合；实际磁盘/事务初始化在共享阻塞池完成。
+    /// 创建默认隔离环境组合，供 P17/P10 验收与单元测试使用；不触碰真实系统能力。
+    /// 正式 CLI 必须通过 `for_environment(StorageEnvironment::Production)` 构造真实适配器。
     pub fn new() -> Self {
+        Self::for_environment(StorageEnvironment::Test)
+    }
+
+    /// 按 P06 存储环境构造组合：Test 使用隔离系统端口，非 Test 装配真实系统端口。
+    pub fn for_environment(environment: StorageEnvironment) -> Self {
         Self {
+            environment,
+            system: system_port_for(environment),
+            resources: Arc::new(ExplicitResources::new()),
+            clipboard: Mutex::new(None),
+            nsh_services: Mutex::new(None),
             handle: Mutex::new(None),
             engine: Mutex::new(None),
             center: Mutex::new(None),
@@ -75,11 +94,56 @@ impl LivePlugins {
         }
     }
 
-    /// 使用显式市场配置构造（验收/测试注入临时签名站点，不修改正式默认）。
+    /// 使用显式市场配置构造 Test 环境组合（验收注入临时签名站点，不修改正式默认）。
     pub fn with_market(market: MarketConfig) -> Self {
         let plugins = Self::new();
         *lock(&plugins.market_override) = Some(market);
         plugins
+    }
+
+    /// 返回当前系统端口；验收据此核对开机启动与自定义动作的真实结果。
+    pub fn system_port(&self) -> Arc<dyn DesktopSystemPort> {
+        self.system.clone()
+    }
+
+    /// 当前显式资源句柄数；验收用于确认禁用/卸载/关闭后句柄不会滞留。
+    pub fn explicit_resource_count(&self) -> usize {
+        self.resources.len()
+    }
+
+    /// 按当前活动插件版本清理显式资源句柄；禁用、卸载、升级后旧句柄立即失效。
+    pub fn prune_explicit_resources(&self, active: &HashMap<String, String>) {
+        self.resources.prune_active(active);
+    }
+
+    /// 权限变更后立即撤销指定插件的显式句柄；授权收窄不能继续读取旧上下文资源。
+    pub fn revoke_explicit_resources_for(&self, plugin_id: &str) {
+        self.resources.revoke_plugin(plugin_id);
+    }
+
+    /// 从唯一 P11 管理器列出当前 Active 插件及版本并清理旧显式句柄。
+    ///
+    /// P11 是该信息的唯一权威；资源包装层只据此淘汰失效条目，不自行猜测插件状态。
+    pub fn prune_resources_from_manager(&self) {
+        let Some(engine) = lock(&self.engine).clone() else {
+            self.resources.clear();
+            return;
+        };
+        let active: HashMap<String, String> = engine
+            .manager()
+            .list_plugins()
+            .into_iter()
+            .filter(|summary| summary.state == runba_plugin_manager::PluginState::Active)
+            .map(|summary| (summary.id, summary.version))
+            .collect();
+        self.resources.prune_active(&active);
+    }
+
+    /// 返回当前共享剪贴板绑定副本；未初始化时提供明确拒绝的隔离后端。
+    fn clipboard_binding(&self) -> Arc<dyn ClipboardBackend> {
+        lock(&self.clipboard)
+            .clone()
+            .unwrap_or_else(|| Arc::new(UnsupportedClipboardBackend))
     }
 
     /// 返回共享引擎副本供验收与诊断查看真实 P11/P12/P13 状态。
@@ -120,10 +184,37 @@ impl LivePlugins {
         // 先释放只读句柄，避免管理器的错误快照与关闭后的运行时并存。
         lock(&self.settings).take();
         lock(&self.center).take();
+        lock(&self.nsh_services).take();
+        lock(&self.clipboard).take();
         if let Some(engine) = engine {
             let report = engine.shutdown();
             let _ = report;
         }
+        self.resources.clear();
+    }
+
+    /// 为完整数据库恢复释放引擎、设置与插件中心句柄，但保留桌面设置通道与后端句柄。
+    ///
+    /// P06 恢复要求没有活动 SQLite 连接；因此恢复前必须先关闭唯一引擎及其管理器、
+    /// 插件中心和设置服务。恢复后由后端重新初始化同一组合根，不复用旧插件代次。
+    pub fn release_for_restore(&self) {
+        if let Some(cancel) = lock(&self.instant_cancel).take() {
+            cancel.cancel();
+        }
+        let engine = lock(&self.engine).take();
+        lock(&self.settings).take();
+        lock(&self.center).take();
+        lock(&self.nsh_services).take();
+        lock(&self.clipboard).take();
+        if let Some(engine) = engine {
+            let _ = engine.shutdown();
+        }
+        self.resources.clear();
+        lock(&self.initial_settings).take();
+        self.host_actions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     /// 取消进行中的即时计算并清空令牌；只在主线程/退出路径调用。
@@ -212,7 +303,7 @@ impl LivePlugins {
             .then(|| (plugin_id.to_owned(), command_id.to_owned()))
     }
 
-    /// 把 LauncherContext 转换成 v1 上下文；文件/图片需要宿主句柄，当前安全拒绝而不是传裸路径。
+    /// 把文本/网址 LauncherContext 转换成 v1 上下文；文件/图片必须走显式资源签发。
     fn context_from_launcher(context: &LauncherContext) -> Result<Context, String> {
         match context.kind {
             runba_launcher_view::ContextKind::Text => {
@@ -236,16 +327,18 @@ impl LivePlugins {
             runba_launcher_view::ContextKind::File
             | runba_launcher_view::ContextKind::Files
             | runba_launcher_view::ContextKind::Image => {
-                Err("文件/图片上下文尚未接入受控资源句柄服务，未把本地路径直接交给插件".to_owned())
+                Err("文件/图片上下文必须由宿主签发受控资源句柄".to_owned())
             }
         }
     }
 
     /// 为已选命令构造 v1 上下文：显式内容优先，其次按命令 accepts 从查询生成必要内容。
     ///
-    /// 普通搜索只匹配名称/关键词，不会调用这里；只有执行选中条目或声明为即时命令的
-    /// 插件才会收到内容，避免把剪贴板/拖入正文广播给所有插件。
+    /// 文件/图片显式上下文先由桌面资源表绑定插件、版本与授权代次签发句柄；
+    /// 普通搜索不会调用这里，避免把内容广播给未选中插件。
     fn context_for_command(
+        &self,
+        descriptor: &runba_plugin_manager::RuntimeDescriptor,
         command: &RegisteredCommand,
         explicit: Option<&LauncherContext>,
         query: &str,
@@ -258,6 +351,19 @@ impl LivePlugins {
                     "命令“{}”不接受当前内容类型（{}）",
                     command.title, key
                 ));
+            }
+            if matches!(
+                context.kind,
+                runba_launcher_view::ContextKind::File
+                    | runba_launcher_view::ContextKind::Files
+                    | runba_launcher_view::ContextKind::Image
+            ) {
+                return self.resources.issue_launcher_context(
+                    &descriptor.plugin_id,
+                    &descriptor.version,
+                    descriptor.authorization.epoch,
+                    context,
+                );
             }
             return Self::context_from_launcher(context);
         }
@@ -344,8 +450,11 @@ impl LivePlugins {
             previous.cancel();
         }
         let commands = engine.manager().active_commands();
+        let resources = self.resources.clone();
+        let clipboard = self.clipboard_binding();
         handle.spawn_blocking(move || {
-            let result = compute_instant(&engine, &commands, &query, &cancel);
+            let result =
+                compute_instant(&engine, &resources, &clipboard, &commands, &query, &cancel);
             done(generation, result);
         });
     }
@@ -375,8 +484,17 @@ impl LivePlugins {
             return;
         };
         let _ = (item_id, query);
+        let resources = self.resources.clone();
+        let clipboard = self.clipboard_binding();
         handle.spawn_blocking(move || {
-            let result = execute_script_command(&engine, &plugin_id, &command_id, context);
+            let result = execute_script_command(
+                &engine,
+                &resources,
+                &clipboard,
+                &plugin_id,
+                &command_id,
+                context,
+            );
             done(result);
         });
     }
@@ -437,16 +555,6 @@ impl PluginIntegration for LivePlugins {
             });
             return;
         };
-        let context = match Self::context_for_command(&registered, context, query, &item.title) {
-            Ok(context) => context,
-            Err(reason) => {
-                done(PluginCallResult::Failed {
-                    title: Some(item.title.clone()),
-                    reason,
-                });
-                return;
-            }
-        };
         let Some(engine) = lock(&self.engine).clone() else {
             done(PluginCallResult::Failed {
                 title: None,
@@ -464,6 +572,17 @@ impl PluginIntegration for LivePlugins {
                 return;
             }
         };
+        let context =
+            match self.context_for_command(&descriptor, &registered, context, query, &item.title) {
+                Ok(context) => context,
+                Err(reason) => {
+                    done(PluginCallResult::Failed {
+                        title: Some(item.title.clone()),
+                        reason,
+                    });
+                    return;
+                }
+            };
         let command_mode = descriptor
             .manifest
             .commands
@@ -558,6 +677,9 @@ impl PluginIntegration for LivePlugins {
     }
 
     /// 在共享阻塞池上打开唯一 `PluginHostEngine`，并装配插件中心与设置服务。
+    ///
+    /// 先按 P06 环境构造 P17k 绑定（Test 显式拒绝所有系统能力），再用桌面包装拦截
+    /// 显式资源句柄；其余方法仍委托同一 P17h 栈，P12/P13/P11 共享唯一管理器。
     fn initialize_services(
         &self,
         handle: Handle,
@@ -567,29 +689,46 @@ impl PluginIntegration for LivePlugins {
         if lock(&self.engine).is_some() {
             return Ok(());
         }
+        self.shutdown_started.store(false, Ordering::SeqCst);
+        let bindings = super::native_services::bindings(paths.environment());
+        let clipboard = bindings.clipboard.clone();
+        let nsh_services = Arc::new(DesktopHostServices::new(
+            self.resources.clone(),
+            clipboard.clone(),
+        ));
         let market = lock(&self.market_override)
             .take()
             .unwrap_or_else(|| MarketConfig::production(paths.cache_dir().join("plugin-center")));
-        let config = PluginHostConfig {
+        let mut config = PluginHostConfig {
             manager: ManagerConfig {
                 host_version: env!("CARGO_PKG_VERSION").to_owned(),
                 ..ManagerConfig::default()
             },
             ..PluginHostConfig::default()
         };
-        let engine = PluginHostEngine::open_with_storage_paths_and_bindings(
-            paths,
-            config,
-            HostServiceBindings::default(),
-        )
-        .map_err(|error| {
-            format!(
-                "无法打开插件宿主引擎（{}）：{}",
-                error.code(),
-                error.message()
-            )
-        })?;
+        config.host_services = nsh_services.clone();
+        // P20m：按 P06 存储环境注入剪贴板历史端口；LivePlugins 或路径任一方为 Test
+        // 都固定全拒绝，生产适配器本身惰性，只有 P20h 核验用户单独授权并启用后
+        // 才启动系统监听。
+        let history_environment = if self.environment == StorageEnvironment::Test
+            || paths.environment() == StorageEnvironment::Test
+        {
+            StorageEnvironment::Test
+        } else {
+            paths.environment()
+        };
+        config.clipboard_history = super::native_services::history_config(history_environment);
+        let engine =
+            PluginHostEngine::open_with_storage_paths_and_bindings(paths, config, bindings)
+                .map_err(|error| {
+                    format!(
+                        "无法打开插件宿主引擎（{}）：{}",
+                        error.code(),
+                        error.message()
+                    )
+                })?;
         let engine = Arc::new(engine);
+        nsh_services.attach(engine.host_service_stack(), engine.manager().clone());
         let center = PluginCenterBackend::new(engine.manager().clone(), market)
             .map_err(|error| format!("无法加载插件中心：{}", error.message))?;
         let settings = SettingsService::new(
@@ -600,11 +739,18 @@ impl PluginIntegration for LivePlugins {
         );
         let initial = settings.load().ok();
         *lock(&self.handle) = Some(handle);
+        *lock(&self.clipboard) = Some(clipboard);
+        *lock(&self.nsh_services) = Some(nsh_services);
         *lock(&self.settings) = Some(settings);
         *lock(&self.center) = Some(center);
         *lock(&self.initial_settings) = initial;
         *lock(&self.engine) = Some(engine);
         Ok(())
+    }
+
+    /// 返回桌面绑定的系统端口，供后端与主线程共享同一真实/隔离状态。
+    fn system_port(&self) -> Option<Arc<dyn DesktopSystemPort>> {
+        Some(self.system.clone())
     }
 
     /// 退出前停止全部插件实例并关闭设置宿主通道。
@@ -714,9 +860,11 @@ fn plugin_icon_name(plugin_id: &str) -> String {
     }
 }
 
-/// 在后台执行一次非 view 插件命令；所有校验与代次由引擎/运行时完成，只回传结果。
+/// 在后台执行一次非 view 插件命令；显式资源经桌面包装读取，其余校验仍由引擎/运行时完成。
 fn execute_script_command(
     engine: &Arc<PluginHostEngine>,
+    resources: &Arc<ExplicitResources>,
+    clipboard: &Arc<dyn ClipboardBackend>,
     plugin_id: &str,
     command_id: &str,
     context: Context,
@@ -724,12 +872,17 @@ fn execute_script_command(
     let cancel = CancelToken::new();
     let mut request = CommandRequest::new(plugin_id, command_id, context);
     request.timeout_ms = Some(15_000);
-    match engine.route_command_with_services(&request, &cancel) {
+    let host_calls = DesktopHostCalls::new(
+        engine.host_service_stack(),
+        engine.manager().clone(),
+        resources.clone(),
+        clipboard.clone(),
+    );
+    match engine.route_command(&request, &host_calls, &cancel) {
         Ok(RoutedCommand::Script { outcome, .. }) => match outcome.response.status {
             ResponseStatus::Ok => {
                 if !outcome.declared_actions.is_empty() {
-                    // 声明式动作仍由宿主持有执行器处理；默认剪贴板/交互后端保持拒绝，
-                    // 不因插件成功返回就把文本写入真实系统剪贴板。
+                    // 声明式动作仍由宿主持有执行器处理，并复用 P17k 按当前环境注入的绑定。
                     match engine.execute_declared_actions(plugin_id, &outcome.declared_actions) {
                         Ok(_) => PluginCallResult::Completed {
                             hide_for_launch: true,
@@ -784,6 +937,8 @@ fn execute_script_command(
 /// 依次尝试活动即时命令；只接受清单声明为 instant 且 accepts 适配查询的命令。
 fn compute_instant(
     engine: &PluginHostEngine,
+    resources: &Arc<ExplicitResources>,
+    clipboard: &Arc<dyn ClipboardBackend>,
     commands: &[RegisteredCommand],
     query: &str,
     cancel: &CancelToken,
@@ -814,8 +969,14 @@ fn compute_instant(
         };
         let mut request = CommandRequest::new(&command.plugin_id, &command.command_id, context);
         request.timeout_ms = Some(3_000);
+        let host_calls = DesktopHostCalls::new(
+            engine.host_service_stack(),
+            engine.manager().clone(),
+            resources.clone(),
+            clipboard.clone(),
+        );
         let Ok(RoutedCommand::Script { outcome, .. }) =
-            engine.route_command_with_services(&request, cancel)
+            engine.route_command(&request, &host_calls, cancel)
         else {
             continue;
         };

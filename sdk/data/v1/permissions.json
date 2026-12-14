@@ -17,7 +17,7 @@
       "name": "clipboard.watch",
       "grant": "runtime",
       "mediation": "host",
-      "description": "订阅宿主剪贴板变更事件；必须同时声明读取权限，事件只带本次变更的最小载荷。"
+      "description": "订阅宿主剪贴板变更事件并访问剪贴板历史服务；必须同时声明读取权限，历史默认关闭且需单独授权。"
     },
     {
       "name": "storage",

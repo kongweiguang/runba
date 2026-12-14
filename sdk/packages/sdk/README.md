@@ -82,8 +82,8 @@ NSH 的 `createSDK()` 从 `host.params` 冻结读取 `requestId` / `instanceId` 
 
 `host` 同时提供按方法目录分组的便捷方法（单值字段会自然解包，完整字段仍可用 `host.call`）：
 
-- `app` / `platform` / `context` / `command`
-- `clipboard`（`readText`、`writeText(text,{sensitive})`、`writeImage(handle,{sensitive})`、`subscribe`、`unsubscribe`）
+- `app` / `platform` / `context` / `command`；`app.openUrl(url, options?)` 只接受 HTTPS 地址，先由宿主播出明确确认对话框，用户确认后才打开并返回 `true`，取消返回 `false`；不会自动打开。`sdk.app` 是 `host.app` 的同一冻结别名
+- `clipboard`（`readText`、`writeText(text,{sensitive})`、`writeImage(handle,{sensitive})`、`writePng(base64,{sensitive})`、`subscribe`、`unsubscribe`、`history({ op, payload })`）；`sdk.clipboard` 是同一冻结命名空间的别名。`writePng` 需要已授权 `clipboard.write`，在本地与宿主两端校验 Base64、PNG 签名/IHDR 与体积/像素上限（解码后 ≤6 MiB、单边 ≤8192、总像素 ≤16,000,000），宿主通过 `ClipboardBackend::write_image` 写入，不接受或放宽文件句柄方向；`history` 序列化 payload 为有界 JSON 字符串、调用 v1 `clipboard.history` 并解析返回对象，需要 `clipboard.watch` 与宿主单独授权
 - `storage`（`get`、`set`、`delete`、`list`）
 - `files`（`pick`、`save`、`readText`、`readBytes`、`writeText`、`writeBytes`；句柄可传 `ResourceHandle` 或 UUID）
 - `network`（`fetch(url,{method})`，仅宿主按授权域名执行）
@@ -132,5 +132,6 @@ npm run verify        # 以上全部
 
 - 本包不实现宿主运行时、真实系统能力、安装、市场或 UI；权限最终由 P11/P12/P13 宿主逐次核验。
 - 不兼容 DOM/Node/浏览器 API，不提供 `fetch`/定时器/模块加载器；需要网络、文件、剪贴板、随机数等能力时只通过类型化宿主方法。
+- 新 PNG 直接复制走 `clipboard.writePng`（宿主有界校验后直写剪贴板），不会把 `files.save` 的只写句柄放宽为可读句柄；打开链接走 `app.openUrl` 的宿主确认流程，SDK 与插件代码都不能绕过确认直接调用系统浏览器。
 - `script` 根入口不得导入 `nsh`；只有 `@runba/sdk/nsh` 入口引用 `nsh` 的 `host`。
 - 构建产物 `dist/` 为生成物；源码变更后重新运行 `npm run build`。测试与打包只使用系统临时目录或包内临时目录，结束后清理。

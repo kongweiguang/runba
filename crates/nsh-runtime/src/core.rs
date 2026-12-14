@@ -40,6 +40,7 @@ use crate::services::{
     HostServiceContext, HostServiceError, HostServiceResult, HostServices, LocalHostServices,
 };
 use crate::stop::NshStopReason;
+use crate::ui_sets::ensure_nsh_ui_sets;
 
 /// 实例令牌：每次打开面板绑定插件、请求、实例、代次与授权 epoch。
 ///
@@ -296,6 +297,8 @@ impl NshRuntime {
         descriptor: &RuntimeDescriptor,
         launch: &NshLaunch,
     ) -> Result<NshSession, NshError> {
+        // 真实启动公共路径先保证完整 nsh/base UI 集已注册，再创建任何 AppView。
+        ensure_nsh_ui_sets();
         ensure_descriptor_authorization(descriptor)?;
         let selected = select_view_command(descriptor, launch)?;
         let snapshot = self
@@ -977,6 +980,11 @@ impl Core {
                 result.insert("version".to_owned(), json!(self.config.host_version));
                 result.insert("platform".to_owned(), json!(platform_name()));
             }
+            HostMethod::AppOpenUrl => {
+                let url = arg_str(&call.args, "url")?;
+                let opened = self.services.app_open_url(context, url)?;
+                result.insert("opened".to_owned(), json!(opened));
+            }
             HostMethod::PlatformInfo => {
                 result.insert("platform".to_owned(), json!(platform_name()));
                 result.insert("arch".to_owned(), json!(std::env::consts::ARCH));
@@ -1075,6 +1083,18 @@ impl Core {
                 let sensitive = arg_bool_default(&call.args, "sensitive", false)?;
                 self.services
                     .clipboard_write_image(context, handle_id, sensitive)?;
+            }
+            HostMethod::ClipboardWritePng => {
+                let base64 = arg_str(&call.args, "base64")?;
+                let sensitive = arg_bool_default(&call.args, "sensitive", false)?;
+                self.services
+                    .clipboard_write_png(context, base64, sensitive)?;
+            }
+            HostMethod::ClipboardHistory => {
+                let op = arg_str(&call.args, "op")?;
+                let payload = arg_str(&call.args, "payload")?;
+                let encoded = self.services.clipboard_history(context, op, payload)?;
+                result.insert("result".to_owned(), json!(encoded));
             }
             HostMethod::FilesPick => {
                 let extensions =

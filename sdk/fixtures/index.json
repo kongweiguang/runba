@@ -2022,6 +2022,161 @@
       "file": "cases/result-plugin-path.json",
       "valid": false,
       "code": "invalid-action"
+    },
+    {
+      "name": "host-call.clipboard-history-status",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-history-status.json",
+      "valid": true,
+      "grants": [
+        "clipboard.watch"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-history-configure",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-history-configure.json",
+      "valid": true,
+      "grants": [
+        "clipboard.watch"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-history-missing-watch",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-history-status.json",
+      "valid": false,
+      "code": "permission-denied",
+      "grants": [
+        "clipboard.read"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-history-op",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-history-op.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "clipboard.watch"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-history-payload-json",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-history-payload-json.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "clipboard.watch"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-history-payload-array",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-history-payload-array.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "clipboard.watch"
+      ]
+    },
+    {
+      "name": "host-call-result.clipboard-history",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-clipboard-history.json",
+      "valid": true,
+      "call": "cases/host-call-clipboard-history-status.json"
+    },
+    {
+      "name": "host-call-result.clipboard-history-invalid-json",
+      "validator": "host-call-result",
+      "file": "cases/host-result-clipboard-history-invalid-json.json",
+      "valid": false,
+      "code": "invalid-result",
+      "call": "cases/host-call-clipboard-history-status.json"
+    },
+    {
+      "name": "host-call-result.clipboard-history-not-object",
+      "validator": "host-call-result",
+      "file": "cases/host-result-clipboard-history-not-object.json",
+      "valid": false,
+      "code": "invalid-result",
+      "call": "cases/host-call-clipboard-history-status.json"
+    },
+    {
+      "name": "host-call.app-open-url",
+      "validator": "host-call",
+      "file": "cases/host-call-app-open-url.json",
+      "valid": true,
+      "grants": []
+    },
+    {
+      "name": "host-call.app-open-url-http",
+      "validator": "host-call",
+      "file": "cases/host-call-app-open-url-http.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": []
+    },
+    {
+      "name": "host-call.app-open-url-credentials",
+      "validator": "host-call",
+      "file": "cases/host-call-app-open-url-credentials.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": []
+    },
+    {
+      "name": "host-call.clipboard-write-png",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-write-png.json",
+      "valid": true,
+      "grants": [
+        "clipboard.write"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-write-png-missing-write",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-write-png.json",
+      "valid": false,
+      "code": "permission-denied",
+      "grants": [
+        "clipboard.read"
+      ]
+    },
+    {
+      "name": "host-call.clipboard-write-png-bad-base64",
+      "validator": "host-call",
+      "file": "cases/host-call-clipboard-write-png-bad-base64.json",
+      "valid": false,
+      "code": "invalid-argument",
+      "grants": [
+        "clipboard.write"
+      ]
+    },
+    {
+      "name": "host-call-result.app-open-url",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-app-open-url.json",
+      "valid": true,
+      "call": "cases/host-call-app-open-url.json"
+    },
+    {
+      "name": "host-call-result.app-open-url-invalid",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-app-open-url-invalid.json",
+      "valid": false,
+      "code": "invalid-result",
+      "call": "cases/host-call-app-open-url.json"
+    },
+    {
+      "name": "host-call-result.clipboard-write-png",
+      "validator": "host-call-result",
+      "file": "cases/host-call-result-clipboard-write-png.json",
+      "valid": true,
+      "call": "cases/host-call-clipboard-write-png.json"
     }
   ]
 }

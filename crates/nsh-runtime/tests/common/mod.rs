@@ -44,6 +44,18 @@ pub fn fixture_main_js() -> Vec<u8> {
     fs::read(fixture_dir().join("dist/main.js")).expect("读取 P13 TSX 编译 JS")
 }
 
+/// 读取由 TSX 编译的完整 nsh/base 组件夹具（Toast/ToastStack/Select/Editor）。
+pub fn fixture_base_ui_js() -> Vec<u8> {
+    fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/base-ui/dist/main.js"))
+        .expect("读取 base-ui 组件夹具")
+}
+
+/// 读取依赖宿主登记额外 UI 集 p13/extra 的回归夹具。
+pub fn fixture_extra_ui_js() -> Vec<u8> {
+    fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/base-ui/extra.js"))
+        .expect("读取 extra-ui 夹具")
+}
+
 /// 读取语法损坏 JS；用于验证真实磁盘坏包不会静默加载或误报成功。
 pub fn fixture_broken_js() -> Vec<u8> {
     fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/broken.js"))

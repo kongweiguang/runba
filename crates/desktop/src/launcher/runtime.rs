@@ -12,12 +12,12 @@ use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Entity, Subscription, WindowHandle, point, px, size,
 };
 use nsh_platform_gpui::Appearance;
-use runba_app_index::{IndexConfig, OpenReport};
-use runba_infrastructure::StoragePaths;
+use runba_app_index::{AppIndex, IndexConfig, IndexError, OpenReport};
+use runba_infrastructure::{SqliteConfig, StoragePaths};
 use runba_launcher_view::adapter::{GpuiLauncherDriver, LauncherUiBridge};
 use runba_launcher_view::{
-    LauncherData, LauncherEvent, LauncherItem, LauncherOptions, LauncherView, SearchOutcome,
-    ThemeKind,
+    LanguageKind, LauncherData, LauncherEvent, LauncherItem, LauncherOptions, LauncherView,
+    SearchOutcome, ThemeKind,
 };
 use runba_nsh_runtime::NshLaunch;
 #[cfg(windows)]
@@ -34,11 +34,12 @@ use runba_settings_view::{
 
 use crate::{BootOptions, DesktopHost};
 
-use super::backend::{HostShell, LauncherBackend, ViewUpdate};
+use super::backend::{HostShell, LauncherBackend, UiMessage, ViewUpdate};
 use super::integration::{HostAction, PluginCallCallback, PluginCallResult, PluginIntegration};
 use super::panel::{PanelHost, PanelOpenOptions};
 use super::settings_host::{DesktopSettingsHost, SettingsHostRequest};
 use super::state::LauncherPersistedState;
+use super::system::{DesktopSystemPort, TestSystemPort};
 
 /// 启动真实 GPUI 会话所需选项；由 CLI 或验收示例显式给出隔离路径/索引范围。
 #[derive(Clone)]
@@ -89,6 +90,11 @@ pub(super) trait RuntimeHost: HostShell {
     fn shutdown_platform(&mut self) -> (CleanupReport, Option<String>);
     /// 暴露为后端 `HostShell` 使用，避免重复维护状态。
     fn as_shell(&mut self) -> &mut dyn HostShell;
+
+    /// 平台隐藏宿主窗口原始句柄；Windows 集成验收可向它投递 WM_HOTKEY/WM_COMMAND。
+    fn host_window_raw(&self) -> Option<isize> {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -106,6 +112,11 @@ impl RuntimeHost for PlatformRuntime {
     /// 后端通过同一对象调用 HostShell 方法。
     fn as_shell(&mut self) -> &mut dyn HostShell {
         self
+    }
+
+    /// 暴露真实隐藏宿主窗口句柄供私有桌面验收投递 WM_HOTKEY，验证独立快捷键链路。
+    fn host_window_raw(&self) -> Option<isize> {
+        Some(PlatformRuntime::host_window_raw(self))
     }
 }
 
@@ -171,6 +182,15 @@ pub struct LauncherRuntime {
     startup_settings_applied: bool,
     initial_shortcut: String,
     theme: ThemeKind,
+    system: Arc<dyn DesktopSystemPort>,
+    system_dark: bool,
+    system_locale: String,
+    system_reduced_motion: bool,
+    settings_targets_version: u64,
+    pending_restore: Option<std::path::PathBuf>,
+    restore_in_progress: bool,
+    restore_reopen_settings: bool,
+    restore_error: Option<String>,
     _subscription: Subscription,
     quit_requested: bool,
     last_shutdown: Option<LauncherShutdown>,
@@ -222,6 +242,19 @@ impl LauncherRuntime {
         } else {
             options.refresh_interval
         };
+        let system = options
+            .integration
+            .system_port()
+            .or_else(|| {
+                options
+                    .integration
+                    .as_live_plugins()
+                    .map(|live| live.system_port())
+            })
+            .unwrap_or_else(|| Arc::new(TestSystemPort::new()));
+        let system_dark = system.system_prefers_dark();
+        let system_locale = system.system_locale();
+        let system_reduced_motion = system.system_reduced_motion();
         let integration = options.integration;
         let settings_host = integration
             .as_live_plugins()
@@ -255,6 +288,15 @@ impl LauncherRuntime {
             startup_settings_applied: false,
             initial_shortcut: options.session.shortcut.clone(),
             theme: options.theme,
+            system,
+            system_dark,
+            system_locale,
+            system_reduced_motion,
+            settings_targets_version: u64::MAX,
+            pending_restore: None,
+            restore_in_progress: false,
+            restore_reopen_settings: false,
+            restore_error: None,
             _subscription: subscription,
             quit_requested: false,
             last_shutdown: None,
@@ -274,6 +316,11 @@ impl LauncherRuntime {
     /// 当前平台会话状态快照（真实窗口矩形、热键、托盘、焦点恢复记录）。
     pub fn status(&self) -> SessionStatus {
         self.platform.status()
+    }
+
+    /// 平台隐藏宿主窗口原始句柄；私有桌面验收用它投递真实 WM_HOTKEY 测试独立快捷键。
+    pub fn host_window_raw(&self) -> Option<isize> {
+        self.platform.host_window_raw()
     }
 
     /// 存储/索引初始化是否完成。
@@ -388,6 +435,11 @@ impl LauncherRuntime {
         if self.platform.poll_events()? {
             self.quit_requested = true;
         }
+        let triggers = self.platform.as_shell().take_item_triggers();
+        for item_id in triggers {
+            let shell = self.platform.as_shell();
+            self.backend.execute_shortcut_item(&item_id, shell);
+        }
         let events: Vec<LauncherEvent> = drain_queue(&self.events);
         for event in events {
             if matches!(event, LauncherEvent::PanelBackRequested) {
@@ -399,8 +451,17 @@ impl LauncherRuntime {
         }
         let messages = self.backend.take_messages();
         for message in messages {
-            let shell = self.platform.as_shell();
-            self.backend.handle_message(message, shell);
+            if let UiMessage::IndexReloadFinished {
+                search,
+                result,
+                reply,
+            } = message
+            {
+                self.finish_index_reload(&search, result, reply);
+            } else {
+                let shell = self.platform.as_shell();
+                self.backend.handle_message(message, shell);
+            }
         }
         {
             let shell = self.platform.as_shell();
@@ -411,6 +472,7 @@ impl LauncherRuntime {
         self.handle_host_events(cx).await;
         self.handle_center_events(cx);
         self.handle_settings_events(cx);
+        self.process_pending_restore(cx).await;
         loop {
             let actions = self.integration.take_host_actions();
             if actions.is_empty() {
@@ -422,6 +484,7 @@ impl LauncherRuntime {
         }
         let updates = self.backend.take_view_updates();
         self.apply_view_updates(cx, updates);
+        self.sync_settings_targets(cx);
         self.driver.tick(cx).await;
         self.try_open_pending_panel(cx);
         self.prune_closed_windows(cx);
@@ -467,6 +530,9 @@ impl LauncherRuntime {
     }
 
     /// 处理 P21 设置工作线程发来的应用/回读请求，并回传真实主线程应用结果。
+    ///
+    /// 搜索目录变更需要后台重新打开 P07 索引，因此该分组把应答延后到真实索引加载
+    /// 完成；其余分组在当前主线程 tick 内同步应用并回读。
     fn handle_settings_requests(&mut self, cx: &mut AsyncApp) {
         let Some(host) = self.settings_host.clone() else {
             return;
@@ -477,15 +543,35 @@ impl LauncherRuntime {
                 state,
                 reply,
             } = request;
+            if section == SettingsSection::Search {
+                match state {
+                    Some(candidate) => {
+                        if candidate.search.index_directories
+                            == self.applied_settings.search.index_directories
+                        {
+                            self.backend.apply_search_filters(&candidate.search);
+                            self.applied_settings.search = candidate.search.clone();
+                            let _ = reply.send(Ok(HostReadback::Search(candidate.search)));
+                        } else {
+                            self.backend
+                                .reload_index_for_search(candidate.search, Some(reply));
+                        }
+                    }
+                    None => {
+                        let _ = reply.send(self.readback_current(section));
+                    }
+                }
+                continue;
+            }
             let result = match state {
                 Some(candidate) => self.apply_settings_candidate(cx, section, &candidate),
-                None => Ok(self.readback_current(section)),
+                None => self.readback_current(section),
             };
             let _ = reply.send(result);
         }
     }
 
-    /// 在 GPUI 主线程应用单个设置分组并返回实际回读；快捷键冲突原键保持生效。
+    /// 在 GPUI 主线程应用单个设置分组并返回实际回读；任何失败都不会伪造已生效状态。
     fn apply_settings_candidate(
         &mut self,
         cx: &mut AsyncApp,
@@ -494,8 +580,35 @@ impl LauncherRuntime {
     ) -> Result<HostReadback, PortError> {
         match section {
             SettingsSection::General => {
-                // 开机启动只保存用户意图并回读，当前不修改用户真实登录配置。
-                self.applied_settings.general = state.general.clone();
+                let desired = &state.general;
+                let current = self.system.is_start_on_boot().map_err(|error| {
+                    PortError::new("boot-query", format!("无法读取开机启动状态：{error}"))
+                })?;
+                if desired.start_on_boot != current {
+                    let actual = self
+                        .system
+                        .set_start_on_boot(desired.start_on_boot)
+                        .map_err(|error| {
+                            PortError::new("boot-apply", format!("无法应用开机启动设置：{error}"))
+                        })?;
+                    if actual != desired.start_on_boot {
+                        return Err(PortError::new(
+                            "boot-mismatch",
+                            "开机启动设置写入后回读不一致，未报告为已生效",
+                        ));
+                    }
+                    let reread = self.system.is_start_on_boot().map_err(|error| {
+                        PortError::new("boot-query", format!("无法回读开机启动状态：{error}"))
+                    })?;
+                    if reread != desired.start_on_boot {
+                        return Err(PortError::new(
+                            "boot-mismatch",
+                            "开机启动设置回读不一致，未报告为已生效",
+                        ));
+                    }
+                }
+                self.applied_settings.general = desired.clone();
+                self.apply_language_settings(cx, desired.language);
                 Ok(HostReadback::General(self.applied_settings.general.clone()))
             }
             SettingsSection::Appearance => {
@@ -514,31 +627,30 @@ impl LauncherRuntime {
                     .active
                     .clone()
                     .unwrap_or_else(|| status.shortcut.requested.clone());
+                let mut changed_global = false;
                 if desired.global != active {
                     match self.platform.as_shell().rebind(&desired.global) {
-                        Ok(status) => {
-                            self.applied_settings.shortcut = desired.clone();
-                            let label = status
+                        Ok(new_status) => {
+                            let label = new_status
                                 .shortcut
                                 .active
+                                .clone()
                                 .unwrap_or_else(|| desired.global.clone());
-                            let view = self.driver.view().clone();
-                            cx.update(|app| {
-                                view.update(app, |view, cx| {
-                                    view.set_hide_shortcut(label, cx);
-                                });
-                            });
-                            Ok(HostReadback::Shortcut(ShortcutReadback {
-                                global: desired.global,
-                                item_shortcuts: desired.item_shortcuts,
-                                conflict: None,
-                            }))
+                            if label != desired.global {
+                                return Ok(HostReadback::Shortcut(ShortcutReadback {
+                                    global: label,
+                                    item_shortcuts: old.item_shortcuts.clone(),
+                                    conflict: None,
+                                }));
+                            }
+                            changed_global = true;
+                            self.update_hide_shortcut_view(cx, &label);
                         }
                         Err(_) => {
                             let suggestions = runba_platform::Shortcut::parse(&desired.global)
                                 .map(|parsed| runba_platform::conflict_suggestions(&parsed))
                                 .unwrap_or_default();
-                            Ok(HostReadback::Shortcut(ShortcutReadback {
+                            return Ok(HostReadback::Shortcut(ShortcutReadback {
                                 global: active.clone(),
                                 item_shortcuts: old.item_shortcuts.clone(),
                                 conflict: Some(runba_settings_view::ShortcutConflict {
@@ -546,25 +658,82 @@ impl LauncherRuntime {
                                     active,
                                     suggestions,
                                 }),
-                            }))
+                            }));
                         }
                     }
-                } else {
-                    self.applied_settings.shortcut = desired.clone();
-                    Ok(HostReadback::Shortcut(ShortcutReadback {
-                        global: active,
-                        item_shortcuts: desired.item_shortcuts,
-                        conflict: None,
-                    }))
                 }
+                let bindings: Vec<(String, String)> = desired
+                    .item_shortcuts
+                    .iter()
+                    .map(|item| {
+                        (
+                            self.backend.resolve_settings_item_id(&item.item_id),
+                            item.shortcut.clone(),
+                        )
+                    })
+                    .collect();
+                if let Err(reason) = self.platform.as_shell().set_item_shortcuts(&bindings) {
+                    // 独立快捷键失败时平台保持旧注册；同时回滚本轮已改绑的全局键。
+                    if changed_global {
+                        let _ = self.platform.as_shell().rebind(&old.global);
+                        let status = self.platform.status();
+                        let label = status.shortcut.active.unwrap_or_else(|| old.global.clone());
+                        self.update_hide_shortcut_view(cx, &label);
+                    }
+                    return Err(PortError::new(
+                        "shortcut-conflict",
+                        format!("无法注册独立快捷键：{reason}"),
+                    ));
+                }
+                let current_status = self.platform.status();
+                let label = current_status
+                    .shortcut
+                    .active
+                    .clone()
+                    .unwrap_or_else(|| desired.global.clone());
+                if label != desired.global {
+                    let old_bindings: Vec<(String, String)> = old
+                        .item_shortcuts
+                        .iter()
+                        .map(|item| {
+                            (
+                                self.backend.resolve_settings_item_id(&item.item_id),
+                                item.shortcut.clone(),
+                            )
+                        })
+                        .collect();
+                    let _ = self.platform.as_shell().set_item_shortcuts(&old_bindings);
+                    return Err(PortError::new(
+                        "shortcut-mismatch",
+                        "全局快捷键回读与期望不一致，已回滚独立快捷键",
+                    ));
+                }
+                self.applied_settings.shortcut = desired.clone();
+                self.update_hide_shortcut_view(cx, &label);
+                Ok(HostReadback::Shortcut(ShortcutReadback {
+                    global: label,
+                    item_shortcuts: desired.item_shortcuts,
+                    conflict: None,
+                }))
             }
             SettingsSection::Search => {
+                if state.search.index_directories != self.applied_settings.search.index_directories
+                {
+                    return Err(PortError::new(
+                        "index-reload",
+                        "索引目录变更需要异步重载，未同步应用",
+                    ));
+                }
+                self.backend.apply_search_filters(&state.search);
                 self.applied_settings.search = state.search.clone();
                 Ok(HostReadback::Search(self.applied_settings.search.clone()))
             }
             SettingsSection::Custom => {
-                self.applied_settings.custom = state.custom.clone();
+                self.backend
+                    .apply_custom_settings(&state.custom)
+                    .map_err(|error| PortError::new("custom-apply", error))?;
                 self.backend.apply_settings_aliases(&state.custom.aliases);
+                self.applied_settings.custom = state.custom.clone();
                 Ok(HostReadback::Custom(self.applied_settings.custom.clone()))
             }
             SettingsSection::Privacy => {
@@ -580,34 +749,53 @@ impl LauncherRuntime {
         }
     }
 
-    /// 构造当前主线程实际生效的 P21 端口回读；快捷键以平台当前活跃键为准。
-    fn readback_current(&self, section: SettingsSection) -> HostReadback {
-        if section == SettingsSection::Shortcut {
-            let status = self.platform.status();
-            let global = status
-                .shortcut
-                .active
-                .clone()
-                .unwrap_or_else(|| status.shortcut.requested.clone());
-            HostReadback::Shortcut(ShortcutReadback {
-                global,
-                item_shortcuts: self.applied_settings.shortcut.item_shortcuts.clone(),
-                conflict: None,
-            })
-        } else {
-            readback_for(section, &self.applied_settings)
+    /// 构造当前主线程实际生效的 P21 端口回读；开机启动与全局快捷键读取真实状态。
+    fn readback_current(&self, section: SettingsSection) -> Result<HostReadback, PortError> {
+        match section {
+            SettingsSection::General => {
+                let start_on_boot = self.system.is_start_on_boot().map_err(|error| {
+                    PortError::new("boot-query", format!("无法读取开机启动状态：{error}"))
+                })?;
+                let mut general = self.applied_settings.general.clone();
+                general.start_on_boot = start_on_boot;
+                Ok(HostReadback::General(general))
+            }
+            SettingsSection::Shortcut => {
+                let status = self.platform.status();
+                let global = status
+                    .shortcut
+                    .active
+                    .clone()
+                    .unwrap_or_else(|| status.shortcut.requested.clone());
+                Ok(HostReadback::Shortcut(ShortcutReadback {
+                    global,
+                    item_shortcuts: self.applied_settings.shortcut.item_shortcuts.clone(),
+                    conflict: None,
+                }))
+            }
+            _ => Ok(readback_for(section, &self.applied_settings)),
         }
     }
 
-    /// 把外观设置同步到启动器视图/窗口宽度、插件中心与已打开面板。
+    /// 把外观设置同步到启动器视图宽度/字号/密度/动效、插件中心与已打开面板。
+    ///
+    /// 系统主题与减弱动效来自桌面系统端口：Test 环境为内存状态，生产环境在构造时
+    /// 读取真实系统设置，但保存设置时不会反复弹窗或读取插件内容。
     fn apply_appearance_settings(
         &mut self,
         cx: &mut AsyncApp,
         appearance: &runba_settings_view::AppearanceSettings,
     ) {
-        let kind = runba_settings_view::theme::resolve_theme(appearance.theme, true);
+        let kind = runba_settings_view::theme::resolve_theme(appearance.theme, self.system_dark);
         self.theme = kind;
         let width = appearance.window_width.pixels();
+        let font_scale = appearance.font_size.scale();
+        let fixed_columns = match appearance.icon_density {
+            runba_settings_view::IconDensity::Auto => None,
+            runba_settings_view::IconDensity::Six => Some(6),
+            runba_settings_view::IconDensity::Eight => Some(8),
+        };
+        let motion_enabled = appearance.motion.enabled(self.system_reduced_motion);
         let view = self.driver.view().clone();
         let center = self.center_window.as_ref().map(|state| state.view.clone());
         let panel = self.active_panel.as_ref().map(|panel| panel.entity.clone());
@@ -620,6 +808,9 @@ impl LauncherRuntime {
             view.update(app, |view, cx| {
                 view.set_theme(kind, cx);
                 view.set_logical_width(width, cx);
+                view.set_font_scale(font_scale, cx);
+                view.set_icon_density(fixed_columns, cx);
+                view.set_motion_enabled(motion_enabled, cx);
             });
             if let Some(center) = center {
                 center.update(app, |view, cx| view.set_theme(kind, cx));
@@ -635,7 +826,32 @@ impl LauncherRuntime {
         }
     }
 
-    /// 首次启动就绪后应用 P06 中持久化的主题/宽度/快捷键/别名/隐私设置。
+    /// 按设置值解析并应用启动器界面语言；不改变查询文本与当前选中项。
+    fn apply_language_settings(
+        &mut self,
+        cx: &mut AsyncApp,
+        setting: runba_settings_view::LanguageSetting,
+    ) {
+        let language = match runba_settings_view::resolve_language(setting, &self.system_locale) {
+            runba_settings_view::Lang::ZhCn => LanguageKind::ZhCn,
+            runba_settings_view::Lang::EnUs => LanguageKind::EnUs,
+        };
+        let view = self.driver.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| view.set_language(language, cx));
+        });
+    }
+
+    /// 更新启动器视图品牌菜单中的隐藏快捷键文案，不触发重新注册。
+    fn update_hide_shortcut_view(&mut self, cx: &mut AsyncApp, label: &str) {
+        let view = self.driver.view().clone();
+        let label = label.to_owned();
+        cx.update(|app| {
+            view.update(app, |view, cx| view.set_hide_shortcut(label, cx));
+        });
+    }
+
+    /// 首次启动就绪后应用 P06 中持久化的主题/宽度/快捷键/别名/自定义/搜索/隐私设置。
     fn maybe_apply_startup_settings(&mut self, cx: &mut AsyncApp) {
         if self.startup_settings_applied || !self.backend.ready() {
             return;
@@ -650,10 +866,24 @@ impl LauncherRuntime {
         };
         self.applied_settings = initial.clone();
         self.apply_appearance_settings(cx, &initial.appearance);
+        self.apply_language_settings(cx, initial.general.language);
         self.backend
             .set_history_enabled(initial.privacy.keep_search_history);
-        if !initial.custom.aliases.is_empty() {
-            self.backend.apply_settings_aliases(&initial.custom.aliases);
+        if !initial.custom.entries.is_empty()
+            && let Err(error) = self.backend.apply_custom_settings(&initial.custom)
+        {
+            self.backend.report_host_error(
+                "host:custom",
+                "自定义命令",
+                format!("无法恢复自定义命令：{error}"),
+            );
+        }
+        self.backend.apply_settings_aliases(&initial.custom.aliases);
+        if initial.search.index_directories.is_empty() {
+            self.backend.apply_search_filters(&initial.search);
+        } else {
+            self.backend
+                .reload_index_for_search(initial.search.clone(), None);
         }
         let status = self.platform.status();
         let active = status
@@ -667,15 +897,195 @@ impl LauncherRuntime {
                     .shortcut
                     .active
                     .unwrap_or_else(|| initial.shortcut.global.clone());
-                let view = self.driver.view().clone();
-                cx.update(|app| {
-                    view.update(app, |view, cx| view.set_hide_shortcut(label, cx));
-                });
+                self.update_hide_shortcut_view(cx, &label);
             } else {
-                self.applied_settings.shortcut.global = active;
+                self.applied_settings.shortcut.global = active.clone();
+                self.update_hide_shortcut_view(cx, &active);
             }
+        } else {
+            let label = self
+                .platform
+                .status()
+                .shortcut
+                .active
+                .unwrap_or_else(|| initial.shortcut.global.clone());
+            self.update_hide_shortcut_view(cx, &label);
+        }
+        let bindings: Vec<(String, String)> = initial
+            .shortcut
+            .item_shortcuts
+            .iter()
+            .map(|item| {
+                (
+                    self.backend.resolve_settings_item_id(&item.item_id),
+                    item.shortcut.clone(),
+                )
+            })
+            .collect();
+        if let Err(reason) = self.platform.as_shell().set_item_shortcuts(&bindings) {
+            self.applied_settings.shortcut.item_shortcuts.clear();
+            self.backend.report_host_error(
+                "host:shortcut",
+                "独立快捷键",
+                format!("无法恢复独立快捷键：{reason}"),
+            );
         }
         self.startup_settings_applied = true;
+        if let Some(error) = self.restore_error.take() {
+            self.backend
+                .report_host_error("host:restore", "配置恢复", error);
+            self.restore_reopen_settings = false;
+            self.show_launcher();
+        } else if self.restore_reopen_settings {
+            self.restore_reopen_settings = false;
+            self.request_settings_window();
+        }
+    }
+
+    /// 异步索引重载完成：成功时原子替换索引并回复设置回读，失败时保留旧索引并回滚。
+    fn finish_index_reload(
+        &mut self,
+        search: &runba_settings_view::SearchSettings,
+        result: Result<AppIndex, IndexError>,
+        reply: Option<std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>>,
+    ) {
+        let from_settings = reply.is_some();
+        let outcome = match result {
+            Ok(index) => {
+                self.backend.apply_reloaded_index(index, search);
+                if from_settings {
+                    self.applied_settings.search = search.clone();
+                }
+                Ok(HostReadback::Search(search.clone()))
+            }
+            Err(error) => {
+                let message = format!(
+                    "无法应用新的索引目录（{}）：{}",
+                    error.kind().as_str(),
+                    error.message()
+                );
+                if !from_settings {
+                    self.backend
+                        .report_host_error("host:index", "应用索引", message.clone());
+                }
+                Err(PortError::new("index-reload", message))
+            }
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(outcome);
+        }
+    }
+
+    /// 设置窗口打开期间按目录版本刷新名称候选，避免只显示旧插件/旧命令。
+    fn sync_settings_targets(&mut self, cx: &mut AsyncApp) {
+        let Some(state) = &self.settings_window else {
+            return;
+        };
+        let version = self.backend.catalog_version();
+        if version == self.settings_targets_version {
+            return;
+        }
+        let targets = self.backend.settings_command_targets();
+        let view = state.view.clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| view.set_command_targets(targets, cx));
+        });
+        self.settings_targets_version = version;
+    }
+
+    /// 根据已确认应用/导入的完整状态同步主窗口外观、语言与隐藏快捷键文案。
+    fn sync_view_state_from_settings(&mut self, cx: &mut AsyncApp, state: &SettingsState) {
+        self.apply_appearance_settings(cx, &state.appearance);
+        self.apply_language_settings(cx, state.general.language);
+        let status = self.platform.status();
+        let label = status
+            .shortcut
+            .active
+            .unwrap_or_else(|| state.shortcut.global.clone());
+        self.update_hide_shortcut_view(cx, &label);
+    }
+
+    /// 处理设置页发起的完整数据库备份恢复：释放全部连接 → 恢复文件 → 重开组合根。
+    ///
+    /// 恢复是不可逆的数据库替换，必须先通过主线程关闭窗口/面板并停止后台刷新、
+    /// flush 持久化队列，再释放桌面插件引擎和设置服务持有的 SQLite 连接；恢复成功后
+    /// 重新初始化并按恢复后的设置重新应用，最后重新打开设置窗口展示真实结果。
+    async fn process_pending_restore(&mut self, cx: &mut AsyncApp) {
+        if self.restore_in_progress {
+            return;
+        }
+        let Some(backup_path) = self.pending_restore.take() else {
+            return;
+        };
+        self.restore_in_progress = true;
+        self.close_panel(cx);
+        self.close_center_window(cx);
+        self.close_settings_window(cx);
+        self.pending_center = false;
+        self.pending_settings = false;
+        self.settings_targets_version = u64::MAX;
+        if let Some(host) = &self.settings_host {
+            host.discard_pending();
+        }
+        if self.platform.status().visible {
+            let _ = self.platform.as_shell().hide();
+        }
+        self.backend.cancel_work();
+        self.backend.flush_persistence();
+        self.backend.release_for_restore();
+        let Some(handle) = self.host.runtime_handle() else {
+            self.restore_error = Some("共享运行时不可用，无法恢复配置备份".to_owned());
+            self.restore_in_progress = false;
+            self.backend.reset_after_restore();
+            return;
+        };
+        let integration = Arc::clone(&self.integration);
+        let release_result = handle
+            .spawn_blocking(move || {
+                if let Some(live) = integration.as_live_plugins() {
+                    live.release_for_restore();
+                }
+            })
+            .await;
+        // 让 GPUI 完成已移除窗口实体的释放，避免旧 SettingsView 仍短暂持有 SQLite 连接。
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+        let paths = self.backend.storage_paths().clone();
+        let restore_handle = handle.clone();
+        let restore_result = handle
+            .spawn_blocking(move || {
+                runba_settings_view::restore_database_backup(
+                    restore_handle,
+                    paths,
+                    backup_path,
+                    SqliteConfig::default(),
+                )
+            })
+            .await;
+        self.restore_in_progress = false;
+        self.startup_settings_applied = false;
+        self.applied_settings = SettingsState::default();
+        let error_message = match release_result {
+            Err(join) => Some(format!("释放插件服务失败：{join}")),
+            Ok(()) => match restore_result {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(format!(
+                    "恢复配置备份失败（{}）：{}",
+                    error.code(),
+                    error.message()
+                )),
+                Err(join) => Some(format!("恢复配置后台任务异常终止：{join}")),
+            },
+        };
+        if let Some(error) = error_message {
+            self.restore_error = Some(error);
+            self.restore_reopen_settings = false;
+        } else {
+            self.restore_error = None;
+            self.restore_reopen_settings = true;
+        }
+        self.backend.reset_after_restore();
     }
 
     /// 打开页面数据准备完成后创建独立插件中心窗口。
@@ -751,9 +1161,8 @@ impl LauncherRuntime {
                     service,
                     initial,
                     SettingsViewOptions {
-                        // P17 以暗色为系统默认（与 P10 启动器一致），不读取用户注册表。
-                        system_dark: true,
-                        system_locale: "zh-CN".to_owned(),
+                        system_dark: self.system_dark,
+                        system_locale: self.system_locale.clone(),
                     },
                     cx,
                 )
@@ -775,6 +1184,7 @@ impl LauncherRuntime {
             view,
             _subscription: subscription,
         });
+        self.settings_targets_version = u64::MAX;
         Ok(())
     }
 
@@ -847,7 +1257,10 @@ impl LauncherRuntime {
         }
     }
 
-    /// 处理设置窗口事件：历史清除、导入/恢复默认、权限变化与窗口返回。
+    /// 处理设置窗口事件：历史清除、导入/恢复默认、权限变化、备份恢复与窗口返回。
+    ///
+    /// 应用/导入的实际宿主状态已在端口回调阶段生效并回读；这里只同步主窗口视图，
+    /// 不再重复写检索配置或统计状态，避免相同事务被执行两次。
     fn handle_settings_events(&mut self, cx: &mut AsyncApp) {
         let events = drain_queue(&self.settings_events);
         for event in events {
@@ -859,29 +1272,43 @@ impl LauncherRuntime {
                 SettingsViewEvent::HistoryCleared(_) => {
                     self.backend.clear_history_in_memory();
                 }
-                SettingsViewEvent::PluginPermissionsChanged(_) => {
+                SettingsViewEvent::PluginPermissionsChanged(outcome) => {
+                    if let Some(live) = self.integration.as_live_plugins() {
+                        live.revoke_explicit_resources_for(&outcome.plugin_id);
+                    }
                     self.backend.reload_plugin_commands();
+                    if self
+                        .active_panel
+                        .as_ref()
+                        .is_some_and(|panel| panel.plugin_id == outcome.plugin_id)
+                    {
+                        self.close_panel(cx);
+                        if self.driver.window().is_none() {
+                            self.show_launcher();
+                        }
+                    }
                 }
                 SettingsViewEvent::ConfigImported(outcome)
                 | SettingsViewEvent::DefaultsRestored(outcome) => {
                     self.applied_settings = outcome.state.clone();
-                    self.apply_appearance_settings(cx, &outcome.state.appearance);
-                    self.backend
-                        .set_history_enabled(outcome.state.privacy.keep_search_history);
-                    self.backend
-                        .apply_settings_aliases(&outcome.state.custom.aliases);
+                    self.sync_view_state_from_settings(cx, &outcome.state);
                 }
                 SettingsViewEvent::Applied(outcome) => {
-                    // 应用已通过端口在主线程执行并回读；事件阶段只同步面板主题，
-                    // 防止设置视图状态与启动器实际主题短暂不一致。
-                    self.apply_appearance_settings(cx, &outcome.state.appearance);
+                    self.applied_settings = outcome.state.clone();
+                    self.sync_view_state_from_settings(cx, &outcome.state);
+                }
+                SettingsViewEvent::RestoreBackupRequested { backup_path } => {
+                    self.pending_restore = Some(backup_path);
+                    self.restore_reopen_settings = true;
+                    self.close_panel(cx);
+                    self.close_center_window(cx);
+                    self.close_settings_window(cx);
                 }
                 SettingsViewEvent::ApplyFailed { .. }
                 | SettingsViewEvent::PluginDataCleared(_)
                 | SettingsViewEvent::ConfigExported(_)
                 | SettingsViewEvent::BackupCreated(_)
-                | SettingsViewEvent::PluginsRefreshed
-                | SettingsViewEvent::RestoreBackupRequested { .. } => {}
+                | SettingsViewEvent::PluginsRefreshed => {}
             }
         }
     }
@@ -917,6 +1344,9 @@ impl LauncherRuntime {
                         title: None,
                         reason: "新的插件面板请求替换了尚未打开的请求".to_owned(),
                     });
+                }
+                if self.driver.window().is_none() {
+                    self.show_launcher();
                 }
                 self.try_open_pending_panel(cx);
             }

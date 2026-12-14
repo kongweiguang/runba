@@ -4,7 +4,7 @@
 
 2026-12-14 · [主仓入口](../README.md) · [实施计划](../../../docs/实施计划.md) · [实施进度](../../../docs/实施进度.md) · [P17 宿主服务](P17-services.md) · [P17 端到端验收](P17-e2e.md) · [契约 v1](契约v1.md)
 
-本文记录 `crates/desktop/src/launcher/native_services/` 的真实系统 `HostServiceBindings` 适配器、隔离模式边界、桌面接线与依赖接线清单。**本轮只新增该模块目录和本文件**，未修改父模块、根/子仓清单或锁文件，未提交、推送、发布；`crates/desktop` 的正式编译与接线由下一步 Pi 完成。
+本文记录 `crates/desktop/src/launcher/native_services/` 的真实系统 `HostServiceBindings` 适配器、隔离模式边界、桌面接线与依赖接线清单。**首轮只新增该模块目录和本文件**，未修改父模块、根/子仓清单或锁文件，未提交、推送、发布；`crates/desktop` 的正式编译与接线已由后续 P21c 任务按第二节完成，见第八节。
 
 ## 一、交付物与公开入口
 
@@ -29,7 +29,7 @@ pub fn bindings(environment: StorageEnvironment) -> HostServiceBindings
 - `StorageEnvironment::Production` 与 `Development` 返回真实系统适配器：`arboard` 剪贴板、`rfd` 文件/确认对话框、`notify-rust` 通知、`open` 主动打开 HTTPS；网络沿用 P17h 默认 `UreqNetworkTransport`（仅 HTTPS、禁重定向、超时与字节上限）。
 - 构造绑定本身不进行任何系统 I/O：不在构造时打开剪贴板、弹窗、发通知、注册监听或启动线程。
 
-## 二、桌面接线（下一步 Pi）
+## 二、桌面接线（P21c 已完成，原始步骤保留作回查）
 
 1. 在 `crates/desktop/src/launcher/mod.rs` 增加模块声明（保持私有即可，`plugins.rs` 通过 `super::native_services` 访问）：
 
@@ -173,3 +173,26 @@ rustup run 1.100.0 rustfmt --edition 2024 --check `
 ## 七、清理与回滚
 
 本模块仅新增文件，删除 `crates/desktop/src/launcher/native_services/` 与 `docs/P17-native.md` 即可回滚，不影响既有父模块、清单和锁。隔离临时工程已清理；未创建正式数据、未改动用户配置、未提交/推送/发布。
+
+## 八、P21c 正式接线与复验（2026-12-14）
+
+P21c 已按第二节与第三节完成桌面接线，没有修改本模块适配器实现：
+
+- `crates/desktop/src/launcher/mod.rs` 声明 `mod native_services;`；`LivePlugins::initialize_services` 在移动 `paths` 前调用 `super::native_services::bindings(paths.environment())`，替换原来的 `HostServiceBindings::default()`，保留唯一 `PluginHostEngine`。
+- `crates/desktop/src/cli.rs` 通过 `LivePlugins::for_environment(environment)` 注入组合根：`--isolated-root` 使用 `StorageEnvironment::Test`，正式启动使用 `StorageEnvironment::Production`；隔离模式因此固定得到全部系统能力显式拒绝的绑定。
+- `crates/desktop/Cargo.toml` 已加入第三节所列精确版本依赖与 Windows 目标 `clipboard-win`，并加入工作区 `base64`（供受控资源句柄二进制结果编码）；根 `Cargo.lock` 已同步并通过 `cargo metadata --locked --offline --format-version 1`。桌面 `build.rs` 原有的 Common Controls v6 清单嵌入保持不变，`rfd` 链接通过。
+- `crates/desktop/src/launcher/resources.rs` 在 P17h 服务栈之上增加显式文件/图片资源句柄包装：只对用户拖入/选择的 `origin_paths` 签发绑定插件、版本与授权代次的句柄；P12 脚本经 `DesktopHostCalls`、P13 NSH 经 `DesktopHostServices` 读取 `files.readText`/`files.readBytes` 与 `clipboard.writeImage`，插件只收到句柄元数据，不接收真实路径；其余方法全部委托 P17h，权限、代次、命令级收窄与撤销仍由 P17h/P11 实时核验。作用域清理会在插件权限变化、禁用/卸载/升级或宿主退出时失效旧句柄。
+- CLI 生产端口另有 P21 系统端口（`launcher/system.rs`）：隔离 Test 使用内存端口，Development/Production 才调用平台系统语言/主题/动效与开机启动适配；与 P17k 的 `HostServiceBindings` 一样，构造阶段不进行系统写操作。
+
+复验证据（Windows 11 x64 私有桌面，`--locked --offline`）：
+
+```powershell
+cargo clippy --offline -p runba-platform -p runba-launcher-view -p runba-desktop --all-targets --no-deps -- -D warnings
+cargo build --locked --offline -p runba-script-runtime --bin runba-script-worker -p runba-desktop --bin runba --example p21_acceptance --example p10_acceptance --example p17_acceptance
+cargo run --locked --offline -p runba-desktop --example p21_acceptance -- --report target/p21-acceptance.json
+cargo run --locked --offline -p runba-desktop --example p17_acceptance -- --report target/p17-p21c-regression2.json
+```
+
+结果：clippy 0 警告；`p21_acceptance` **21/21 通过**（报告 `target/p21-acceptance.json`），其中隔离脚本插件调用 `clipboard.readText` 得到 `unsupported`，确认 Test 环境没有落入真实剪贴板；文件/图片显式句柄读取成功且上下文 JSON 不含真实目录路径。`p17_acceptance` **27/27 通过**，确认原生绑定接线没有破坏安装/执行/回滚/NSH 面板与重启流程。
+
+未覆盖边界不变：真实系统剪贴板/文件对话框/通知/浏览器与 Windows 注册表开机启动只完成生产代码路径和隔离拒绝验证，未在自动化验收中执行真实系统副作用；macOS/Linux 实现仍需 P23/P25 实机验证。P20 的剪贴板监听与历史属于独立任务，不在此模块或本次接线中实现。

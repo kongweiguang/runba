@@ -36,6 +36,15 @@ pub struct ClipboardImage {
     pub bytes: Vec<u8>,
 }
 
+/// 剪贴板文件载荷：`name` 用于展示，`path` 只在宿主内部复制文件时交给
+/// 平台后端，插件协议与历史列表都不暴露真实路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardFile {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub size_bytes: u64,
+}
+
 /// 系统剪贴板受控接口；实现方不得在宿主默认路径中自动调用。
 ///
 /// 敏感标记必须原样传给平台层，由平台层决定不进入系统剪贴板历史或普通历史；
@@ -66,6 +75,17 @@ pub trait ClipboardBackend: Send + Sync {
     ) -> HostServiceResult<()> {
         Err(HostServiceError::unsupported("clipboard.writeImage"))
     }
+
+    /// 写入历史中的文件列表；默认拒绝，桌面平台适配器实现后文件条目才能复制。
+    /// 实现必须只读取宿主传入的可信路径，不把路径回显给插件或日志。
+    fn write_files(
+        &self,
+        _context: &HostAccessContext,
+        _files: &[ClipboardFile],
+        _sensitive: bool,
+    ) -> HostServiceResult<()> {
+        Err(HostServiceError::unsupported("clipboard.writeFiles"))
+    }
 }
 
 /// 默认剪贴板后端：未注入平台实现时明确拒绝，避免误触系统剪贴板。
@@ -73,6 +93,189 @@ pub trait ClipboardBackend: Send + Sync {
 pub struct UnsupportedClipboardBackend;
 
 impl ClipboardBackend for UnsupportedClipboardBackend {}
+
+/// 系统剪贴板事件携带的图片元数据与原始字节；历史服务在宿主进程内保存，
+/// 列表只返回安全元信息，不把字节回传给插件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardHistoryImage {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// 系统事件源上报的剪贴板内容快照，只表示一次变化，不包含插件上下文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardHistoryContent {
+    Text(String),
+    Image(ClipboardHistoryImage),
+    Files(Vec<ClipboardFile>),
+}
+
+/// 系统事件源上报的一次剪贴板变化；`sensitive` 由平台层根据排除格式等
+/// 可信信号给出，历史服务还会叠加文本模式识别，不保证识别所有第三方密码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardHistoryEvent {
+    pub content: ClipboardHistoryContent,
+    pub source_app: Option<String>,
+    pub sensitive: bool,
+    pub timestamp_ms: Option<u64>,
+}
+
+/// 系统电源事件：睡眠期间丢弃变化，唤醒后恢复采集而不丢历史。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardSystemEvent {
+    Suspend,
+    Resume,
+}
+
+/// 系统事件源回调接收端；实现必须短小且不阻塞系统消息循环，历史服务负责
+/// 加锁、过滤、去重与持久化，事件源不得直接把内容写入日志。
+pub trait ClipboardHistoryEventSink: Send + Sync {
+    fn on_clipboard_event(&self, event: ClipboardHistoryEvent);
+    fn on_system_event(&self, event: ClipboardSystemEvent);
+}
+
+/// 真实系统事件源端口；桌面 Windows 适配器可独立实现并在 `start` 中注册
+/// 剪贴板/电源消息，在 `stop` 中同步移除监听，构造阶段不得启动线程或读写剪贴板。
+pub trait ClipboardHistoryEventSource: Send + Sync {
+    fn start(&self, sink: Arc<dyn ClipboardHistoryEventSink>) -> HostServiceResult<()>;
+    fn stop(&self) -> HostServiceResult<()>;
+}
+
+/// 默认事件源：未注入平台实现时明确拒绝启用历史监听，避免误触系统剪贴板。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnsupportedClipboardHistoryEventSource;
+
+impl ClipboardHistoryEventSource for UnsupportedClipboardHistoryEventSource {
+    /// 默认实现不创建监听线程，启用历史时返回稳定的 unsupported。
+    fn start(&self, _sink: Arc<dyn ClipboardHistoryEventSink>) -> HostServiceResult<()> {
+        Err(HostServiceError::unsupported("clipboard.history"))
+    }
+
+    /// 未启动时停止是幂等成功，避免宿主清理阶段误报。
+    fn stop(&self) -> HostServiceResult<()> {
+        Ok(())
+    }
+}
+
+/// 系统密钥服务可用性；不可用时历史只驻留内存并让状态明确提示仅会话。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardHistoryKeyStatus {
+    pub available: bool,
+    pub notice: Option<String>,
+}
+
+/// 系统密钥与认证加密端口：实现方从系统密钥库取得/创建受保护密钥，并使用
+/// 成熟 AEAD 完成 `seal`/`open`。宿主只负责调用与文件原子替换，绝不自造加密。
+pub trait ClipboardHistoryKeyService: Send + Sync {
+    fn status(&self) -> ClipboardHistoryKeyStatus;
+    fn seal(&self, plaintext: &[u8], aad: &[u8]) -> HostServiceResult<Vec<u8>>;
+    fn open(&self, ciphertext: &[u8], aad: &[u8]) -> HostServiceResult<Vec<u8>>;
+}
+
+/// 默认密钥服务：没有系统密钥实现时返回不可用，历史服务因此只保留会话数据。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableClipboardHistoryKeyService;
+
+impl ClipboardHistoryKeyService for UnavailableClipboardHistoryKeyService {
+    /// 明确报告不可用，供状态返回 sessionOnly 与提示，而不是静默写明文。
+    fn status(&self) -> ClipboardHistoryKeyStatus {
+        ClipboardHistoryKeyStatus {
+            available: false,
+            notice: Some("系统密钥服务不可用，剪贴板历史仅保留在本次会话".to_owned()),
+        }
+    }
+
+    /// 无密钥时拒绝任何加密请求，防止调用方误以为数据已落盘。
+    fn seal(&self, _plaintext: &[u8], _aad: &[u8]) -> HostServiceResult<Vec<u8>> {
+        Err(HostServiceError::unsupported("clipboard.history.key"))
+    }
+
+    /// 无密钥时拒绝解密请求，调用方必须保留原文件并回退会话模式。
+    fn open(&self, _ciphertext: &[u8], _aad: &[u8]) -> HostServiceResult<Vec<u8>> {
+        Err(HostServiceError::unsupported("clipboard.history.key"))
+    }
+}
+
+/// 自动粘贴端口：不可用或失败时历史服务退回复制并返回明确回执。
+/// `available` 不得触发系统输入或弹窗，构造阶段也不得发起粘贴。
+pub trait ClipboardAutoPasteBackend: Send + Sync {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn paste(&self, _context: &HostAccessContext) -> HostServiceResult<()> {
+        Err(HostServiceError::unsupported("clipboard.history.paste"))
+    }
+}
+
+/// 默认自动粘贴：明确不可用，`paste` 操作因此总退回复制而不是伪造粘贴成功。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnsupportedClipboardAutoPasteBackend;
+
+impl ClipboardAutoPasteBackend for UnsupportedClipboardAutoPasteBackend {}
+
+/// 历史服务时钟端口：生产使用系统时间，测试注入隔离时钟验证保留期与限额清理。
+pub trait ClipboardHistoryClock: Send + Sync {
+    fn now_unix_ms(&self) -> u64;
+}
+
+/// 默认系统时钟；只用于条目时间戳、重复计数与保留期清理。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClipboardHistoryClock;
+
+impl ClipboardHistoryClock for SystemClipboardHistoryClock {
+    /// 读取当前 Unix 毫秒；时钟倒退时返回 0，不 panic。
+    fn now_unix_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+/// 剪贴板历史宿主配置：通过 `PluginHostConfig` 注入，不改变既有
+/// `HostServiceBindings` 字段布局，保持桌面 P17 调用点源码兼容。
+#[derive(Clone)]
+pub struct ClipboardHistoryHostConfig {
+    pub event_source: Arc<dyn ClipboardHistoryEventSource>,
+    pub key_service: Arc<dyn ClipboardHistoryKeyService>,
+    pub auto_paste: Arc<dyn ClipboardAutoPasteBackend>,
+    pub clock: Arc<dyn ClipboardHistoryClock>,
+}
+
+impl std::fmt::Debug for ClipboardHistoryHostConfig {
+    /// 只输出实现类型名，避免调试格式暴露密钥服务内部状态。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClipboardHistoryHostConfig")
+            .field(
+                "event_source",
+                &std::any::type_name_of_val(&*self.event_source),
+            )
+            .field(
+                "key_service",
+                &std::any::type_name_of_val(&*self.key_service),
+            )
+            .field("auto_paste", &std::any::type_name_of_val(&*self.auto_paste))
+            .field("clock", &std::any::type_name_of_val(&*self.clock))
+            .finish()
+    }
+}
+
+impl Default for ClipboardHistoryHostConfig {
+    /// 默认全部安全拒绝，保证隔离模式/测试不接触系统剪贴板、密钥或输入。
+    fn default() -> Self {
+        Self {
+            event_source: Arc::new(UnsupportedClipboardHistoryEventSource),
+            key_service: Arc::new(UnavailableClipboardHistoryKeyService),
+            auto_paste: Arc::new(UnsupportedClipboardAutoPasteBackend),
+            clock: Arc::new(SystemClipboardHistoryClock),
+        }
+    }
+}
 
 /// 文件选择器返回的一个待读资源；路径只在宿主内部保存，不进入协议。
 #[derive(Debug, Clone, PartialEq, Eq)]

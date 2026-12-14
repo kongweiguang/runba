@@ -12,6 +12,7 @@
 pub mod placement;
 pub mod session;
 pub mod shortcut;
+pub mod system;
 
 #[cfg(unix)]
 pub mod unix;
@@ -31,6 +32,10 @@ pub use session::{
     SessionResponse, SessionStatus, StartOutcome, TrayStatus, profile_key, validate_profile,
 };
 pub use shortcut::{Shortcut, ShortcutKey, conflict_suggestions};
+pub use system::{
+    STARTUP_ENTRY_NAME, is_start_on_boot, set_start_on_boot, system_locale, system_prefers_dark,
+    system_reduced_motion,
+};
 
 /// 统一平台会话入口：`command` 为 start/toggle/quit，`profile` 隔离实例，`shortcut`
 /// 为默认全局唤起键。Unix 与 Windows 各自实现，桌面 CLI 与外部脚本只依赖此入口。

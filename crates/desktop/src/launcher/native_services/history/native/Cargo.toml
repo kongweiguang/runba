@@ -1,0 +1,26 @@
+# @author kongweiguang
+
+[package]
+name = "runba-clipboard-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+description = "Runba 剪贴板历史平台隔离层：受控 Windows 监听、按键粘贴与显式回退"
+
+# 该辅助 crate 位于 desktop 源码目录内，作为独立 workspace 成员隔离 Win32 FFI，
+# 桌面 crate 继续维持 #![forbid(unsafe_code)] 并由根锁统一锁定所有目标。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

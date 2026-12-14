@@ -10,6 +10,8 @@ import * as sdk from "../dist/index.js";
 const REQUEST_ID = "018f0c1e-7a2b-7c3d-8e4f-1234567890ab";
 const INSTANCE_ID = "018f0c1e-7a2b-7c3d-8e4f-1234567890ac";
 const HANDLE_ID = "018f0c1e-7a2b-7c3d-8e4f-1234567890ad";
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 /** 构造合法 v1 Request 样本；仅在测试内存中使用，不触碰任何宿主数据。 */
 function baseRequest(overrides = {}) {
@@ -40,8 +42,8 @@ function installScriptHost(handler) {
 }
 
 test("复用 @runba/contracts 的生成目录，宿主方法策略与强类型覆盖一致", () => {
-  assert.equal(sdk.HOST_METHOD_VALUES.length, 31);
-  assert.equal(sdk.HOST_METHOD_POLICIES.length, 31);
+  assert.equal(sdk.HOST_METHOD_VALUES.length, 34);
+  assert.equal(sdk.HOST_METHOD_POLICIES.length, 34);
   assert.deepEqual(
     sdk.HOST_METHOD_POLICIES.map((policy) => policy.method).sort(),
     [...sdk.HOST_METHOD_VALUES].sort(),
@@ -141,6 +143,21 @@ test("脚本 SDK 统一调用宿主、解包便捷方法并映射拒绝错误", 
         return { written: 2, sha256: "a".repeat(64) };
       case "clipboard.readText":
         return { text: "clip" };
+      case "clipboard.writePng":
+        return {};
+      case "app.openUrl":
+        return { opened: args.url === "https://example.com/allow" };
+      case "clipboard.history":
+        if (args.op === "clear") return { result: "not-json" };
+        if (args.op === "pause") return { result: "[]" };
+        return {
+          result: JSON.stringify({
+            ok: true,
+            ...(args.op === "list"
+              ? { items: [], total: 0, hasMore: false, echoed: JSON.parse(args.payload) }
+              : {}),
+          }),
+        };
       default:
         return {};
     }
@@ -149,6 +166,7 @@ test("脚本 SDK 统一调用宿主、解包便捷方法并映射拒绝错误", 
     permissions: [
       "storage",
       "clipboard.write",
+      "clipboard.watch",
       "files.open",
       "files.save",
       "random",
@@ -159,9 +177,55 @@ test("脚本 SDK 统一调用宿主、解包便捷方法并映射拒绝错误", 
   assert.deepEqual(info, { version: "1.0.0", platform: "windows" });
   await s.host.call("app.info", { timeoutMs: 50 });
   assert.deepEqual(calls.at(-1), { method: "app.info", args: {} });
+  await assert.rejects(
+    s.clipboard.history({ op: "clear" }),
+    (error) => error instanceof sdk.RunbaHostError && error.code === "internal",
+  );
+  await assert.rejects(
+    s.clipboard.history({ op: "pause" }),
+    (error) => error instanceof sdk.RunbaHostError && error.code === "internal",
+  );
+  assert.equal(calls.at(-1).method, "clipboard.history");
 
   assert.equal(await s.host.storage.get("draft"), "draft");
   assert.deepEqual(await s.host.storage.list("a"), ["a", "b"]);
+  assert.equal(s.clipboard, s.host.clipboard);
+  const historyResult = await s.clipboard.history({
+    op: "list",
+    payload: { query: "clip", limit: 2 },
+  });
+  assert.deepEqual(historyResult, {
+    ok: true,
+    items: [],
+    total: 0,
+    hasMore: false,
+    echoed: { query: "clip", limit: 2 },
+  });
+  assert.equal(calls.at(-1).method, "clipboard.history");
+  assert.equal(calls.at(-1).args.op, "list");
+  assert.equal(calls.at(-1).args.payload, JSON.stringify({ query: "clip", limit: 2 }));
+  const historyDefault = await s.host.call("clipboard.history", {
+    op: "status",
+    payload: "{}",
+  });
+  assert.deepEqual(historyDefault, { result: "{\"ok\":true}" });
+  const historyViaHost = await s.host.clipboard.history({ op: "status" });
+  assert.deepEqual(historyViaHost, { ok: true });
+  assert.equal(calls.at(-1).args.payload, "{}");
+  const beforeInvalid = calls.length;
+  await assert.rejects(
+    s.clipboard.history({ op: "not-an-op", payload: {} }),
+    (error) => error instanceof sdk.RunbaError && error.code === "invalid-request",
+  );
+  await assert.rejects(
+    s.clipboard.history({ op: "status", payload: [] }),
+    (error) => error instanceof sdk.RunbaError && error.code === "invalid-request",
+  );
+  await assert.rejects(
+    s.clipboard.history({ op: "status", payload: { huge: "x".repeat(70_000) } }),
+    (error) => error instanceof sdk.RunbaError && error.code === "invalid-request",
+  );
+  assert.equal(calls.length, beforeInvalid);
   assert.deepEqual(await s.host.call("storage.list", { prefix: "b" }), { keys: ["a", "b"] });
   await s.host.storage.set("draft", "v");
   assert.deepEqual(calls.at(-1), { method: "storage.set", args: { key: "draft", value: "v" } });
@@ -179,6 +243,47 @@ test("脚本 SDK 统一调用宿主、解包便捷方法并映射拒绝错误", 
   assert.deepEqual(calls.at(-1).args, { text: "secret", sensitive: true });
   await s.host.clipboard.writeImage(imageHandle, { sensitive: true });
   assert.deepEqual(calls.at(-1).args, { handleId: HANDLE_ID, sensitive: true });
+  assert.equal(s.app, s.host.app);
+  await s.clipboard.writePng(TINY_PNG_BASE64, { sensitive: true });
+  assert.deepEqual(calls.at(-1), {
+    method: "clipboard.writePng",
+    args: { base64: TINY_PNG_BASE64, sensitive: true },
+  });
+  assert.equal(await s.app.openUrl("https://example.com/allow"), true);
+  assert.deepEqual(calls.at(-1), {
+    method: "app.openUrl",
+    args: { url: "https://example.com/allow" },
+  });
+  assert.equal(await s.host.app.openUrl("https://example.com/deny"), false);
+
+  const beforeInvalidUrl = calls.length;
+  for (const badUrl of [
+    "http://example.com/x",
+    "https://user:pass@example.com/x",
+    "https://example.com:443/x",
+    "https://example.com/a b",
+    "",
+  ]) {
+    await assert.rejects(
+      s.app.openUrl(badUrl),
+      (error) => error instanceof sdk.RunbaError && error.code === "invalid-request",
+    );
+  }
+  await assert.rejects(
+    s.clipboard.writePng("not-base64"),
+    (error) => error instanceof sdk.RunbaError && error.code === "invalid-request",
+  );
+  await assert.rejects(
+    s.clipboard.writePng("AAAA"),
+    (error) => error instanceof sdk.RunbaError && error.code === "invalid-request",
+  );
+  assert.equal(calls.length, beforeInvalidUrl);
+  const limited = sdk.createSDK({ permissions: ["storage"] });
+  await assert.rejects(
+    limited.clipboard.writePng(TINY_PNG_BASE64),
+    (error) => error instanceof sdk.RunbaError && error.code === "permission-denied",
+  );
+  assert.equal(await limited.app.openUrl("https://example.com/allow"), true);
 
   const fileHandle = { ...imageHandle, kind: "file", name: "a.txt", mime: "text/plain" };
   const read = await s.host.files.readBytes(fileHandle, { offset: 0, maxBytes: 5 });

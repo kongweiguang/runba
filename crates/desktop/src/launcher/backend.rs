@@ -18,17 +18,21 @@ use runba_app_index::{
     AppIndex, IconMediaType, IndexConfig, IndexError, IndexErrorKind, LaunchOutcome, OpenReport,
     RefreshReport,
 };
-use runba_contracts::{AppId, ItemId};
+use runba_contracts::{Action, ActionKind, AppId, Icon, IconKind, IconName, ItemId, ResultSource};
 use runba_infrastructure::{
     DiagnosticField, DiagnosticLevel, LogConfig, SqliteConfig, StorageError, StoragePaths,
     StorageService,
 };
 use runba_launcher_view::{
-    IconSpec, InstantResult, LauncherContext, LauncherData, LauncherEvent, LauncherItem,
-    SearchOutcome,
+    IconSpec, InstantResult, ItemKind, ItemSource, LauncherContext, LauncherData, LauncherEvent,
+    LauncherItem, SearchOutcome,
 };
 use runba_platform::{HotkeyState, SessionStatus};
-use runba_search::{QuerySession, SearchEngine, SearchError};
+use runba_search::{CommandItem, QuerySession, SearchEngine, SearchError};
+use runba_settings_view::{
+    CommandTarget, CustomAction, CustomEntry, CustomSettings, HostReadback, PortError,
+    SearchSettings, expand_command_args, expand_text_template, web_search_url,
+};
 use tokio::runtime::Handle;
 
 use super::integration::{PluginCallResult, PluginCommand, PluginIntegration};
@@ -36,6 +40,7 @@ use super::state::{
     LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, LauncherPersistedState, build_catalog,
     build_launcher_data, convert_search_outcome, patch_search_icons,
 };
+use super::system::{DesktopSystemPort, TestSystemPort};
 
 /// 内部错误卡条目的稳定标识；视图用标题字段显示真实主题，重试事件按此路由。
 pub(super) const STARTUP_ERROR_ID: &str = "host:startup";
@@ -116,6 +121,16 @@ pub(super) enum UiMessage {
         generation: u64,
         instant: Option<InstantResult>,
     },
+    CustomFinished {
+        item_id: String,
+        query: String,
+        result: Result<(), String>,
+    },
+    IndexReloadFinished {
+        search: SearchSettings,
+        result: Result<AppIndex, IndexError>,
+        reply: Option<std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>>,
+    },
 }
 
 /// 持久化写队列命令；带 ack 的命令用于退出前 flush，写入任务按到达顺序串行落盘。
@@ -132,6 +147,20 @@ pub(super) trait HostShell {
     fn request_quit(&mut self);
     fn status(&self) -> SessionStatus;
     fn rebind(&mut self, shortcut: &str) -> Result<SessionStatus, String>;
+
+    /// 平台实现独立条目快捷键注册；缺省仅允许空集合，避免把不支持伪装成功。
+    fn set_item_shortcuts(&mut self, bindings: &[(String, String)]) -> Result<(), String> {
+        if bindings.is_empty() {
+            Ok(())
+        } else {
+            Err("当前平台尚未接入独立快捷键注册".to_owned())
+        }
+    }
+
+    /// 取出由独立快捷键触发的条目 ID；缺省平台没有触发事件。
+    fn take_item_triggers(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
@@ -165,6 +194,16 @@ impl HostShell for runba_platform::windows::PlatformRuntime {
     fn rebind(&mut self, shortcut: &str) -> Result<SessionStatus, String> {
         runba_platform::windows::PlatformRuntime::rebind_shortcut(self, shortcut)
     }
+
+    /// 复用 P05 Windows 运行时的独立热键表，与全局唤起键共用同一隐藏窗口消息循环。
+    fn set_item_shortcuts(&mut self, bindings: &[(String, String)]) -> Result<(), String> {
+        runba_platform::windows::PlatformRuntime::set_item_shortcuts(self, bindings)
+    }
+
+    /// 取出 WM_HOTKEY 翻译出的条目 ID，交由启动器后端执行真实条目。
+    fn take_item_triggers(&mut self) -> Vec<String> {
+        runba_platform::windows::PlatformRuntime::take_item_triggers(self)
+    }
 }
 
 /// 主线程排空的后台队列；用短临界区避免回调线程阻塞，tick 固定周期取出全部消息。
@@ -184,6 +223,166 @@ fn drain_messages(queue: &MessageQueue) -> Vec<UiMessage> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.drain(..).collect()
+}
+
+/// 判断 P07 应用条目是否被 P21 忽略规则命中；标题/路径/稳定 ID 任一匹配即隐藏。
+///
+/// 规则支持 `*`/`?` 通配与大小写不敏感子串；仅作用于应用条目，不误伤插件命令、
+/// 自定义条目或启动器内部错误卡。
+fn entry_ignored(entry: &runba_app_index::AppEntry, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let title = entry.title().to_lowercase();
+    let id = entry.id().as_str().to_lowercase();
+    let path = entry
+        .target_path()
+        .map(|path| path.to_string_lossy().to_lowercase());
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.trim().to_lowercase();
+        if pattern.is_empty() {
+            return false;
+        }
+        let matches = |value: &str| {
+            if pattern.contains('*') || pattern.contains('?') {
+                wildcard_match(&pattern, value)
+            } else {
+                value.contains(&pattern)
+            }
+        };
+        matches(&title) || matches(&id) || path.as_deref().is_some_and(&matches)
+    })
+}
+
+/// 简单通配匹配（`*` 任意序列、`?` 单字符）；用于设置页忽略规则，不引入正则依赖。
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(star_pos) = star {
+            pi = star_pos + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 自定义条目对应内置图标名；使用已注册图标避免空白格。
+fn custom_icon_name(action: &CustomAction) -> &'static str {
+    match action {
+        CustomAction::Command { .. } => "terminal",
+        CustomAction::WebSearch { .. } => "url",
+        CustomAction::Folder { .. } => "folder",
+        CustomAction::TextTemplate { .. } => "notes",
+    }
+}
+
+/// 自定义条目副标题：说明真实动作类型与触发词，便于设置/搜索核对。
+fn custom_subtitle(entry: &CustomEntry) -> String {
+    let kind = match entry.action {
+        CustomAction::Command { .. } => "命令",
+        CustomAction::WebSearch { .. } => "网址搜索",
+        CustomAction::Folder { .. } => "目录",
+        CustomAction::TextTemplate { .. } => "文本模板",
+    };
+    format!("自定义{kind} · 触发词 {}", entry.keyword)
+}
+
+/// 构造自定义条目的 P08 搜索项；占位动作仅满足契约，真实执行由后端按 user ID 路由。
+fn custom_search_item(entry: &CustomEntry) -> CommandItem {
+    let action = Action {
+        kind: ActionKind::CopyText,
+        app_id: None,
+        arguments: None,
+        command_id: None,
+        path: None,
+        plugin_id: None,
+        sensitive: None,
+        text: Some("runba".to_owned()),
+        url: None,
+    };
+    let icon_name = custom_icon_name(&entry.action);
+    let icon = Icon {
+        kind: IconKind::Builtin,
+        app_id: None,
+        handle: None,
+        name: Some(IconName(icon_name.to_owned())),
+    };
+    CommandItem::new(
+        ItemId(format!("user:{}", entry.id)),
+        entry.name.clone(),
+        ResultSource::User,
+        action,
+    )
+    .with_keywords([entry.keyword.clone()])
+    .with_subtitle(custom_subtitle(entry))
+    .with_icon(icon)
+}
+
+/// 构造自定义条目的启动器目录/上下文展示项；图标与搜索保持一致。
+fn custom_launcher_item(entry: &CustomEntry) -> LauncherItem {
+    LauncherItem {
+        id: format!("user:{}", entry.id),
+        title: entry.name.clone(),
+        subtitle: Some(custom_subtitle(entry)),
+        icon: IconSpec::Named(custom_icon_name(&entry.action).to_owned()),
+        kind: ItemKind::Custom,
+        source: ItemSource::User,
+        target: None,
+        accepts: Vec::new(),
+        highlights: Vec::new(),
+    }
+}
+
+/// 提取自定义条目参数：查询首词等于触发词时返回其余文本，否则保留整段查询。
+fn custom_query_argument(query: &str, keyword: &str) -> String {
+    let trimmed = query.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or_default();
+    if first.eq_ignore_ascii_case(keyword) {
+        parts.next().unwrap_or_default().trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 在后台执行一条自定义动作；只调用注入的系统端口，隔离模式不触达真实系统能力。
+fn execute_custom_action(
+    entry: &CustomEntry,
+    argument: &str,
+    system: &dyn DesktopSystemPort,
+) -> Result<(), String> {
+    match &entry.action {
+        CustomAction::Command { program, args } => {
+            let expanded = expand_command_args(args, argument);
+            system.run_command(program, &expanded)
+        }
+        CustomAction::WebSearch { url_template } => {
+            let url = web_search_url(url_template, argument);
+            system.open_url(&url)
+        }
+        CustomAction::Folder { path } => system.open_folder(path),
+        CustomAction::TextTemplate { content } => {
+            let text = expand_text_template(content, argument);
+            system.write_clipboard(&text)
+        }
+    }
 }
 
 /// 从拖入/粘贴上下文中找出本地 `.runba` 包路径；只读扩展名，不读取内容。
@@ -305,6 +504,11 @@ pub(super) struct LauncherBackend {
     context_matches: Vec<LauncherItem>,
     current_context: Option<LauncherContext>,
     plugin_commands: HashMap<String, PluginCommand>,
+    custom_entries: Vec<CustomEntry>,
+    custom_items: HashMap<String, CustomEntry>,
+    ignore_patterns: Vec<String>,
+    catalog_version: u64,
+    persist_task: Option<tokio::task::JoinHandle<()>>,
     query_session: QuerySession,
     current_query: String,
     current_search: Option<SearchOutcome>,
@@ -342,6 +546,11 @@ impl LauncherBackend {
     ) -> Self {
         let queue: MessageQueue = Arc::new(Mutex::new(VecDeque::new()));
         let mut backend = Self {
+            custom_entries: Vec::new(),
+            custom_items: HashMap::new(),
+            ignore_patterns: Vec::new(),
+            catalog_version: 0,
+            persist_task: None,
             handle,
             storage_paths,
             index_config,
@@ -528,7 +737,7 @@ impl LauncherBackend {
         };
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<PersistCommand>();
         let queue = self.queue.clone();
-        self.handle.spawn(async move {
+        let task = self.handle.spawn(async move {
             while let Some(mut command) = receiver.recv().await {
                 let mut acks: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
                 if let Some(ack) = command.ack.take() {
@@ -562,6 +771,7 @@ impl LauncherBackend {
                 }
             }
         });
+        self.persist_task = Some(task);
         self.persist_tx = Some(sender);
     }
 
@@ -588,7 +798,12 @@ impl LauncherBackend {
                 }
             }
         }
-        // sender 已随局部变量释放，写任务在写完最后状态后自然结束。
+        // 必须先释放 sender，写任务才能收到通道关闭并退出；否则等待任务会与仍存活的
+        // 发送句柄互相等待。任务退出后其 StorageService 克隆也释放，供数据库恢复重命名。
+        drop(sender);
+        if let Some(task) = self.persist_task.take() {
+            let _ = self.handle.block_on(task);
+        }
     }
 
     /// 取消进行中的查询与索引周期刷新，业务停止前不再派发新的后台工作。
@@ -598,10 +813,55 @@ impl LauncherBackend {
         if let Some(task) = self.refresh_task.take() {
             task.abort();
         }
+        self.integration.cancel_instant();
         self.launch_inflight = false;
     }
 
-    /// 由当前 P07 索引重建应用目录，同时保留未来插件命令的非 app 条目。
+    /// 完整数据库恢复前释放本后端持有的 SQLite/索引/消息状态。
+    ///
+    /// 调用方必须先完成 `flush_persistence` 并关闭插件引擎/设置服务；这里只释放
+    /// 启动器和索引连接，重置状态等待恢复后的数据库重新初始化，绝不写入旧状态。
+    pub(super) fn release_for_restore(&mut self) {
+        self.cancel_work();
+        self.query_session = QuerySession::new();
+        self.current_query.clear();
+        self.current_search = None;
+        self.pending_instant = None;
+        self.instant_generation = self.instant_generation.wrapping_add(1);
+        let _ = self.take_messages();
+        self.view_updates.clear();
+        self.ready = false;
+        self.initializing = false;
+        self.startup_error_shown = false;
+        self.storage = None;
+        self.index = None;
+        self.engine = None;
+        self.catalog.clear();
+        self.loaded_icons.clear();
+        self.icon_requested.clear();
+        self.context_matches.clear();
+        self.current_context = None;
+        self.plugin_commands.clear();
+        self.custom_entries.clear();
+        self.custom_items.clear();
+        self.ignore_patterns.clear();
+        self.catalog_version = 0;
+        self.state = LauncherPersistedState::default();
+        self.index_report = None;
+        self.applied_refresh_sequence = 0;
+        self.history_enabled = true;
+        self.launch_inflight = false;
+        self.last_persist_error = None;
+        self.current_error_item = None;
+    }
+
+    /// 数据库恢复完成后重新打开 P06/P07/插件组合，由主线程重新载入恢复后的设置。
+    pub(super) fn reset_after_restore(&mut self) {
+        self.startup_error_shown = false;
+        self.spawn_initialize();
+    }
+
+    /// 由当前 P07 索引重建应用目录（应用忽略规则），同时保留插件/自定义非 app 条目。
     fn rebuild_catalog(&mut self) {
         let Some(index) = self.index.clone() else {
             return;
@@ -616,36 +876,91 @@ impl LauncherBackend {
         let guard = index
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.catalog = build_catalog(&guard, &self.loaded_icons);
+        let allowed: HashSet<String> = guard
+            .entries()
+            .filter(|entry| !entry_ignored(entry, &self.ignore_patterns))
+            .map(|entry| format!("app:{}", entry.id().as_str()))
+            .collect();
+        let mut fresh = build_catalog(&guard, &self.loaded_icons);
+        fresh.retain(|id, _| allowed.contains(id));
         drop(guard);
+        self.catalog = fresh;
         for (id, item) in preserved {
             self.catalog.entry(id).or_insert(item);
         }
+        self.catalog_version = self.catalog_version.wrapping_add(1);
     }
 
-    /// 以当前插件命令刷新 P08 命令索引、目录条目、固定/最近与界面数据。
+    /// 当前目录版本号；设置窗口据此只在真实索引/命令变化时刷新名称候选。
+    pub(super) fn catalog_version(&self) -> u64 {
+        self.catalog_version
+    }
+
+    /// 存储路径副本；完整数据库恢复需要原路径重新打开存储。
+    pub(super) fn storage_paths(&self) -> &StoragePaths {
+        &self.storage_paths
+    }
+
+    /// 以当前插件命令与自定义条目刷新 P08 命令索引、目录条目、固定/最近与界面数据。
     ///
-    /// 安装、禁用、升级、卸载或启停后都走这里：旧命令从搜索和目录消失，被移除的
-    /// 最近/固定引用同步清理并持久化；仍活动的命令保留选中与图标字段，不重编宿主。
+    /// 安装、禁用、升级、卸载或设置保存后都走这里：旧命令从搜索和目录消失，被移除的
+    /// 最近/固定引用同步清理并持久化；仍活动的条目保留选中与图标字段，不重编宿主。
     pub(super) fn reload_plugin_commands(&mut self) {
-        let commands = self.integration.commands();
-        let new_ids: HashSet<String> = commands.iter().map(|cmd| cmd.item.id.clone()).collect();
+        if let Err(error) = self.reload_commands_internal() {
+            self.spawn_diagnostic(
+                DiagnosticLevel::Warn,
+                "commands-reload-failed",
+                vec![DiagnosticField::redacted("error")],
+            );
+            let _ = error;
+        }
+    }
+
+    /// 内部重建命令与自定义条目；失败时不修改目录，供设置回滚保留上一份可用快照。
+    fn reload_commands_internal(&mut self) -> Result<(), String> {
+        let plugin_commands = self.integration.commands();
+        let mut custom_commands: Vec<(PluginCommand, CustomEntry)> = Vec::new();
+        for entry in &self.custom_entries {
+            if !entry.enabled {
+                continue;
+            }
+            let search = custom_search_item(entry);
+            let item = custom_launcher_item(entry);
+            custom_commands.push((
+                PluginCommand {
+                    search,
+                    item,
+                    accepts: Vec::new(),
+                    mode: runba_contracts::CommandMode::Instant,
+                    plugin_id: String::new(),
+                    command_id: entry.id.clone(),
+                },
+                entry.clone(),
+            ));
+        }
+        let new_ids: HashSet<String> = plugin_commands
+            .iter()
+            .map(|cmd| cmd.item.id.clone())
+            .chain(custom_commands.iter().map(|(cmd, _)| cmd.item.id.clone()))
+            .collect();
         let removed: Vec<String> = self
             .catalog
             .keys()
             .filter(|id| !id.starts_with("app:") && !new_ids.contains(*id))
             .cloned()
             .collect();
+        let search_items: Vec<CommandItem> = plugin_commands
+            .iter()
+            .map(|command| command.search.clone())
+            .chain(custom_commands.iter().map(|(cmd, _)| cmd.search.clone()))
+            .collect();
         if let Some(engine) = &self.engine {
             let mut guard = engine
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = guard.replace_commands(
-                commands
-                    .iter()
-                    .map(|command| command.search.clone())
-                    .collect(),
-            );
+            if let Err(error) = guard.replace_commands(search_items) {
+                return Err(format!("刷新命令索引失败：{error}"));
+            }
         }
         self.rebuild_catalog();
         for id in &removed {
@@ -653,15 +968,26 @@ impl LauncherBackend {
             self.loaded_icons.remove(id);
             self.icon_requested.remove(id);
         }
-        for command in &commands {
+        for command in &plugin_commands {
             self.catalog
                 .insert(command.item.id.clone(), command.item.clone());
             self.icon_requested.insert(command.item.id.clone());
         }
-        self.plugin_commands = commands
+        for (command, _) in &custom_commands {
+            self.catalog
+                .insert(command.item.id.clone(), command.item.clone());
+        }
+        self.plugin_commands = plugin_commands
             .into_iter()
             .map(|command| (command.item.id.clone(), command))
             .collect();
+        self.custom_items = custom_commands
+            .into_iter()
+            .map(|(command, entry)| (command.item.id.clone(), entry))
+            .collect();
+        if let Some(live) = self.integration.as_live_plugins() {
+            live.prune_resources_from_manager();
+        }
         if !removed.is_empty() {
             let refs: Vec<&str> = removed.iter().map(String::as_str).collect();
             if self.state.remove_items(refs) {
@@ -672,6 +998,165 @@ impl LauncherBackend {
         if self.current_query.trim().is_empty() {
             self.instant_generation = self.instant_generation.wrapping_add(1);
             self.integration.cancel_instant();
+        } else {
+            let query = self.current_query.clone();
+            self.start_search(&query);
+        }
+        Ok(())
+    }
+
+    /// 应用 P21 自定义条目快照；校验失败时恢复上一份条目并重建索引，不把失败呈现为成功。
+    pub(super) fn apply_custom_settings(&mut self, custom: &CustomSettings) -> Result<(), String> {
+        let previous = self.custom_entries.clone();
+        self.custom_entries = custom.entries.clone();
+        if let Err(error) = self.reload_commands_internal() {
+            self.custom_entries = previous;
+            let _ = self.reload_commands_internal();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 把设置页保存的条目 ID 映射回启动器稳定 ID：自定义条目 custom:1 对应
+    /// P08 契约要求的 user:custom:1；应用/插件 ID 保持不变。
+    pub(super) fn resolve_settings_item_id(&self, item_id: &str) -> String {
+        if self.custom_entries.iter().any(|entry| entry.id == item_id) {
+            format!("user:{item_id}")
+        } else {
+            item_id.to_owned()
+        }
+    }
+
+    /// 生成设置页快捷键/别名候选：来自当前真实应用目录与活动插件命令。
+    pub(super) fn settings_command_targets(&self) -> Vec<CommandTarget> {
+        let mut entries: Vec<(&String, &LauncherItem)> = self.catalog.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut targets = Vec::with_capacity(entries.len());
+        for (id, item) in entries {
+            let source = match item.source {
+                ItemSource::AppIndex => "应用",
+                ItemSource::Plugin => "插件命令",
+                ItemSource::Builtin => "内置",
+                ItemSource::User => "自定义命令",
+            };
+            if item.source == ItemSource::User {
+                // 自定义条目由设置视图按当前 custom.entries 追加名称候选（ID 为持久化
+                // 的 entry.id，如 custom:1）；这里不重复投递 user:<id>，避免界面出现
+                // 同名双候选，也保证快捷键/别名绑定 ID 与设置模型一致。
+                continue;
+            }
+            let mut keywords = Vec::new();
+            if let Some(command) = self.plugin_commands.get(id) {
+                keywords.push(command.plugin_id.clone());
+                keywords.push(command.command_id.clone());
+                keywords.extend(command.accepts.iter().cloned());
+            } else if let Some(entry) = self.custom_items.get(id) {
+                keywords.push(entry.keyword.clone());
+            } else if let Some(app) = id.strip_prefix("app:") {
+                keywords.push(app.to_owned());
+            }
+            targets.push(CommandTarget {
+                id: id.clone(),
+                name: item.title.clone(),
+                source: source.to_owned(),
+                keywords,
+            });
+        }
+        targets
+    }
+
+    /// 应用搜索忽略规则并重建目录/搜索引擎；目录列表不变时无需重开索引。
+    pub(super) fn apply_search_filters(&mut self, search: &SearchSettings) {
+        self.ignore_patterns = search.ignore_patterns.clone();
+        if let Some(index) = self.index.clone() {
+            let filtered: Vec<runba_app_index::AppEntry> = {
+                let guard = index
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .entries()
+                    .filter(|entry| !entry_ignored(entry, &self.ignore_patterns))
+                    .cloned()
+                    .collect()
+            };
+            if let Some(engine) = &self.engine {
+                let mut guard = engine
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.replace_apps(filtered.iter());
+            }
+            self.icon_requested.retain(|id| !id.starts_with("app:"));
+            self.rebuild_catalog();
+        }
+        self.current_search = None;
+        self.rebuild_and_push_data();
+        if self.current_query.trim().is_empty() {
+            self.query_session.cancel_current();
+        } else {
+            let query = self.current_query.clone();
+            self.start_search(&query);
+        }
+    }
+
+    /// 在后台按新增索引目录重新打开 P07 `AppIndex`；结果带回主线程后再原子替换旧索引。
+    ///
+    /// 设置页目录变更不能只写配置：先成功打开新索引，再由调用方确认并回读；打开失败时
+    /// 旧索引继续服务，设置服务会回滚持久化值，不把失败的目录列表伪装成已生效。
+    pub(super) fn reload_index_for_search(
+        &mut self,
+        search: SearchSettings,
+        reply: Option<std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>>,
+    ) {
+        let mut config = self.index_config.clone();
+        for directory in &search.index_directories {
+            config = config.with_custom_directory(directory);
+        }
+        let paths = self.storage_paths.clone();
+        let queue = self.queue.clone();
+        let handle = self.handle.clone();
+        handle.spawn_blocking(move || {
+            // P07 打开已有快照时只恢复旧条目，不会按新来源计划重扫；额外目录设置
+            // 变化后必须显式 refresh，才能让新增目录/移除目录即时进入或退出索引。
+            let result = AppIndex::open(paths, config).and_then(|(mut index, report)| {
+                if report.restored_from_snapshot {
+                    index.refresh().map(|_| index)
+                } else {
+                    Ok(index)
+                }
+            });
+            send_message(
+                &queue,
+                UiMessage::IndexReloadFinished {
+                    search,
+                    result,
+                    reply,
+                },
+            );
+        });
+    }
+
+    /// 索引重载成功后在主线程替换索引、应用忽略规则并刷新目录/搜索；失败不改旧索引。
+    pub(super) fn apply_reloaded_index(&mut self, index: AppIndex, search: &SearchSettings) {
+        self.ignore_patterns = search.ignore_patterns.clone();
+        let filtered: Vec<runba_app_index::AppEntry> = index
+            .entries()
+            .filter(|entry| !entry_ignored(entry, &self.ignore_patterns))
+            .cloned()
+            .collect();
+        self.index = Some(Arc::new(Mutex::new(index)));
+        if let Some(engine) = &self.engine {
+            let mut guard = engine
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.replace_apps(filtered.iter());
+        }
+        self.loaded_icons.retain(|id, _| !id.starts_with("app:"));
+        self.icon_requested.retain(|id| !id.starts_with("app:"));
+        self.rebuild_catalog();
+        self.current_search = None;
+        self.rebuild_and_push_data();
+        if self.current_query.trim().is_empty() {
+            self.query_session.cancel_current();
         } else {
             let query = self.current_query.clone();
             self.start_search(&query);
@@ -981,9 +1466,69 @@ impl LauncherBackend {
             });
             return;
         }
+        if item.id.starts_with("user:") {
+            let entry_id = item.id.trim_start_matches("user:").to_owned();
+            // `custom_items` 以启动器稳定条目 ID（含 user: 前缀）为键；不能拿去掉前缀
+            // 后的设置条目 ID 去查，否则真实执行会误报“条目不存在”。
+            let Some(entry) = self.custom_items.get(&item.id).cloned() else {
+                let reason = if self
+                    .custom_entries
+                    .iter()
+                    .any(|candidate| candidate.id == entry_id && !candidate.enabled)
+                {
+                    "该自定义条目已禁用，请在设置中启用后再试".to_owned()
+                } else {
+                    "该自定义条目已不存在，请在设置中重新检查".to_owned()
+                };
+                self.emit_error(&item.id, Some(&item.title), reason);
+                return;
+            };
+            self.launch_inflight = true;
+            let argument = custom_query_argument(&self.current_query, &entry.keyword);
+            let system = self
+                .integration
+                .system_port()
+                .or_else(|| {
+                    self.integration
+                        .as_live_plugins()
+                        .map(|live| live.system_port())
+                })
+                .unwrap_or_else(|| Arc::new(TestSystemPort::new()));
+            let queue = self.queue.clone();
+            let item_id = item.id.clone();
+            let query = self.current_query.clone();
+            self.handle.spawn_blocking(move || {
+                let result = execute_custom_action(&entry, &argument, system.as_ref());
+                send_message(
+                    &queue,
+                    UiMessage::CustomFinished {
+                        item_id,
+                        query,
+                        result,
+                    },
+                );
+            });
+            return;
+        }
         let context = self.current_context.clone();
         let query = self.current_query.clone();
         self.start_plugin_execute(item, context, &query);
+    }
+
+    /// 执行独立快捷键绑定的条目；平台热键事件只在主线程触发，失败显示可恢复错误卡。
+    pub(super) fn execute_shortcut_item(&mut self, item_id: &str, shell: &mut dyn HostShell) {
+        if let Some(item) = self.catalog.get(item_id).cloned() {
+            self.execute_item(&item, shell);
+            return;
+        }
+        self.emit_error(
+            item_id,
+            Some("独立快捷键"),
+            "绑定的条目已不存在，请在设置中更新或移除该快捷键".to_owned(),
+        );
+        if !shell.status().visible {
+            let _ = shell.show();
+        }
     }
 
     /// 成功启动后的统一收尾：记录学习、重排当前查询、持久化并让启动器无焦点恢复地隐藏。
@@ -1064,7 +1609,12 @@ impl LauncherBackend {
     pub(super) fn apply_settings_aliases(&mut self, aliases: &[runba_settings_view::AliasBinding]) {
         let desired: std::collections::BTreeMap<String, String> = aliases
             .iter()
-            .map(|binding| (binding.item_id.clone(), binding.alias.clone()))
+            .map(|binding| {
+                (
+                    self.resolve_settings_item_id(&binding.item_id),
+                    binding.alias.clone(),
+                )
+            })
             .collect();
         let old_ids: Vec<String> = self.state.aliases.keys().cloned().collect();
         let mut changed = false;
@@ -1513,6 +2063,32 @@ impl LauncherBackend {
                     }
                 }
             }
+            UiMessage::CustomFinished {
+                item_id,
+                query,
+                result,
+            } => {
+                self.launch_inflight = false;
+                match result {
+                    Ok(()) => self.record_successful_launch(&item_id, query, shell, true),
+                    Err(reason) => {
+                        self.spawn_diagnostic(
+                            DiagnosticLevel::Warn,
+                            "custom-execute-failed",
+                            vec![DiagnosticField::redacted("item_id")],
+                        );
+                        let title = self.catalog.get(&item_id).map(|item| item.title.clone());
+                        self.emit_error(
+                            &item_id,
+                            title.as_deref(),
+                            format!("自定义命令执行失败：{reason}"),
+                        );
+                    }
+                }
+            }
+            UiMessage::IndexReloadFinished { .. } => {
+                // 主线程运行时在派发后端前拦截异步索引结果，以便同时回写设置回读。
+            }
             UiMessage::InstantFinished {
                 query,
                 generation,
@@ -1604,7 +2180,11 @@ impl LauncherBackend {
                     let guard = index
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.entries().cloned().collect::<Vec<_>>()
+                    guard
+                        .entries()
+                        .filter(|entry| !entry_ignored(entry, &self.ignore_patterns))
+                        .cloned()
+                        .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
@@ -2530,6 +3110,11 @@ mod tests {
             .expect("创建隔离 Tokio 运行时");
         let mut backend = LauncherBackend {
             handle: runtime.handle().clone(),
+            custom_entries: Vec::new(),
+            custom_items: HashMap::new(),
+            ignore_patterns: Vec::new(),
+            catalog_version: 0,
+            persist_task: None,
             storage_paths: StoragePaths::under_root(
                 StorageEnvironment::Test,
                 &std::env::temp_dir(),
