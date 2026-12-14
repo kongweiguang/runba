@@ -1,0 +1,186 @@
+<!-- @author kongweiguang -->
+
+# P24m macOS 发行打包与门禁
+
+2026-12-15 · [实施计划](../../../docs/实施计划.md) · [实施进度](../../../docs/实施进度.md) · [P23 macOS 准备与修复](P23-macos.md) · [主仓入口](../README.md)
+
+本文件记录 P24 主仓 macOS 发行接口 v1、应用包布局、正式签名/公证门禁、资源与 sidecar 核查、首装零插件与升级/卸载路径，以及本机实际执行过的静态与隔离负测。任务基线为 P23o 桌面源已合入当前工作树，但当前执行机是 Windows 11 x64，没有 macOS 实机、未安装 macOS Rust 目标、未执行 Cargo 编译或真实打包。**本轮没有生成真实 `.app`/DMG，没有执行真实签名、公证或实机启动；任何 macOS 发行仍须在真实 Darwin 环境重跑并留下证据。**
+
+## 一、发行接口 v1
+
+### 命令与输入
+
+```bash
+bash packaging/macos/package.sh <BinDir绝对路径> <OutDir绝对路径> <版本> <arm64|x64>
+```
+
+- `BinDir`：已编译 Release 二进制所在绝对目录，必须包含三个普通可执行文件且不能是符号链接：`runba`、`runba-script-worker`、`runba-plugin-host`（无 `.exe` 后缀）。脚本不调用 Cargo/npm，不下载源码或资源。
+- `OutDir`：绝对输出目录；不存在时在 macOS 上创建。中间文件只写 `OutDir/.runba-package.XXXXXX` 隐藏暂存目录，退出时清理。
+- `<版本>`：只接受纯数字 `X.Y.Z`（例如 `1.0.0`），同时写入 `Info.plist` 的 `CFBundleShortVersionString` / `CFBundleVersion` 与产物文件名。
+- `<arm64|x64>`：`arm64` 要求 Mach-O 为 `arm64`；`x64` 要求 Mach-O 为 `x86_64`。三个二进制必须各自精确等于请求的单一架构，错架构、通用二进制（`arm64 x86_64`）和 `arm64e` 都被拒绝。
+
+在真实 macOS 上由前段构建后调用：
+
+```bash
+cargo build --release --locked \
+  -p runba-desktop -p runba-plugin-host -p runba-script-runtime --bins
+bash packaging/macos/package.sh \
+  "$PWD/target/release" "$PWD/dist/macos-arm64" 1.0.0 arm64
+# Intel 目标把架构参数与输出目录换成 x64
+bash packaging/macos/package.sh \
+  "$PWD/target/release" "$PWD/dist/macos-x64" 1.0.0 x64
+```
+
+### 输出文件（全部门禁通过后才写出）
+
+| 文件 | 说明 |
+|---|---|
+| `Runba-1.0.0-macos-arm64.dmg` | 压缩 UDZO DMG，内含 `Runba.app` 与 `/Applications` 拖放符号链接；x64 同理为 `Runba-1.0.0-macos-x64.dmg` |
+| `Runba-1.0.0-macos-arm64.dmg.sha256` | 标准 `shasum -a 256 -c` 格式：`<64位sha256>  <DMG文件名>` |
+| `Runba-1.0.0-macos-arm64.manifest.json` | 机器可读清单：`format=runba-macos-package-v1`、版本、接口架构与 Mach-O 架构、`bundleId`、`minimumMacOS`、真实 `mode`/`formalRelease`/`signing`/`notarization`、DMG 与三个最终二进制的字节数和 SHA-256 |
+
+退出码：`0` 全部通过并写出文件；`2` 参数或正式发行配置错误（未创建输出目录）；`1` 非 Darwin 宿主、缺工具、架构/依赖/结构校验、签名、公证、staple、Gatekeeper 或构建失败（暂存被清理，不更新同名最终产物）。脚本失败时不会把旧文件改写成“本次成功”，也不会打印正式通过。
+
+### 本地测试模式与正式发行模式
+
+**默认未设置任何 `RUNBA_MACOS_*` 正式配置时为 `local-test`**：只对包内三个二进制和 `Runba.app` 做 ad-hoc 签名（`codesign --sign -`）并校验；不向 Apple 公证、不执行 `spctl` 正式验收；manifest 固定写入：
+
+```json
+"mode": "local-test",
+"formalRelease": false,
+"signing": "adhoc",
+"notarization": "not-run"
+```
+
+日志与汇总明确打印“仅 ad-hoc 签名、未公证；不得称正式发行通过”。该产物只用于本地流程与结构验证；拿到其他 Mac 上会因未公证被 Gatekeeper 拦截，不能通过移除 quarantine 等方式当作可分发版本。
+
+**设置任一正式变量即进入 `formal-release`**；任一必需项缺失直接失败，绝不静默回退 `local-test`：
+
+| 环境变量 | 要求 |
+|---|---|
+| `RUNBA_MACOS_RELEASE` | 可选，只接受 `0` 或 `1`；`1` 可显式要求正式门禁，但单独设置仍因缺证书/公证配置失败 |
+| `RUNBA_MACOS_SIGN_IDENTITY` | 正式发行必填；必须包含 `Developer ID Application`（接受证书身份全名）；拒绝 `-`、`Apple Development` 等 |
+| `RUNBA_MACOS_NOTARY_PROFILE` | 公证凭据二选一之一：`xcrun notarytool` 的钥匙串 profile 名 |
+| `RUNBA_MACOS_NOTARY_KEY_PATH`、`RUNBA_MACOS_NOTARY_KEY_ID`、`RUNBA_MACOS_NOTARY_ISSUER_ID` | 公证凭据二选一之二：App Store Connect API `.p8` 密钥路径、Key ID、Issuer ID；三个必须同时提供，不能与 profile 混用 |
+| `RUNBA_MACOS_ENTITLEMENTS` | 可选；正式签名时传给 `codesign --entitlements`，必须是存在的绝对文件路径；当前仓库未提供 entitlements 文件，默认不启用任何额外授权 |
+
+`formal-release` 顺序：逐层签名（`runba-script-worker`、`runba-plugin-host`、`runba`，再 `Runba.app`，均 `--options runtime --timestamp --sign`）→ 打包 app ZIP → `notarytool submit --wait --output-format json` 并核对 `status == Accepted` → `stapler staple/validate` app → 生成含 app 与 `/Applications` 链接的 DMG，并复核复制进 DMG 暂存目录的 app 签名与公证票据 → 用同一 Developer ID 身份签名 DMG → 再次公证 DMG 并核对 `Accepted` → staple/validate DMG → 复核三个二进制与 app 的 `codesign --verify --deep --strict`、证书 `Authority=Developer ID Application`、`TeamIdentifier`、hardened runtime、非 adhoc → `hdiutil verify` → `spctl --assess --type execute`（app）与 `spctl --assess --type open --context context:primary-signature`（DMG）通过。只有全部通过，manifest 才写 `formalRelease: true`、`signing: developer-id`、`notarization: accepted-stapled`，才把三个文件移入 `OutDir`。
+
+对 app 与 DMG 各做一次公证是为了让用户拖出的 app 与 DMG 自身都能离线 staple 验证；代价是正式发布需要两次公证等待与 Apple 网络访问。脚本不打印也不读取密钥内容；使用 API 密钥时只检查路径存在并把参数传给 `notarytool`。
+
+## 二、应用包布局与资源/sidecar 核查
+
+`package.sh` 在暂存目录组装如下精确最小布局并执行硬校验：
+
+```text
+Runba.app/                         # 以下为签名前由脚本校验的最小布局
+└── Contents/
+    ├── Info.plist                 # 由 Info.plist.in 替换版本/最低系统版本
+    ├── PkgInfo                    # APPL????
+    ├── MacOS/
+    │   ├── runba                  # 桌面组合根
+    │   ├── runba-script-worker    # 脚本工作进程 sidecar
+    │   └── runba-plugin-host      # CLI 安装桥可执行文件
+    └── Resources/                 # 必须为空
+```
+
+签名后 `codesign` 会在 `Contents/` 下增加 `_CodeSignature/CodeResources`，这是正常签名封存内容；脚本的精确文件白名单在签名前执行，用来保证组装阶段没有夹带资源或插件。
+
+`Info.plist` 关键字段：`CFBundleIdentifier = dev.runba.app`、`CFBundleExecutable = runba`、`CFBundleShortVersionString = CFBundleVersion = 版本`、`LSUIElement = true`（菜单栏代理形态，不占 Dock）、`NSHighResolutionCapable = true`、`NSPrincipalClass = NSApplication`、`LSMinimumSystemVersion = 11.0`。当前不声明摄像头/麦克风/定位/Apple Events/Accessibility 等隐私用途键，因为现有功能未使用这些受 TCC 保护的 API；若后续功能引入，需同步补 `UsageDescription` 并重新验收。当前仓库没有 `.icns` 资产，模板未设置 `CFBundleIconFile`，Finder/Dock 会使用通用图标，这是正式交付前的非功能性视觉缺口。
+
+脚本在暂存目录内强制检查：
+
+1. `plutil -lint` 通过，并回读 `CFBundleExecutable`、`CFBundleIdentifier`、两个版本键、`LSMinimumSystemVersion`、`LSUIElement`、`NSHighResolutionCapable` 与期望一致。
+2. 三个二进制在源目录与包内均为普通可执行文件、非符号链接；`lipo -archs` 精确匹配请求架构；复制后 `cmp` 逐字节一致。
+3. `Runba.app` 文件集合恰好为上述 5 个普通文件，无符号链接、无 `.runba`/`plugin.json`；`Contents/Resources` 必须为空。
+4. 对包内三个二进制执行 `otool -L`：只允许 `/System/Library/`、`/Library/Apple/System/Library/`、`/usr/lib/` 系统依赖，或指向包内实际存在文件的 `@executable_path/`、`@loader_path/`；拒绝 Homebrew `/opt/homebrew`、`/usr/local`、`@rpath` 和带 `..` 的相对依赖。
+
+与源码静态核对结论（本轮未编译、未链接，仅读源码）：
+
+- **脚本工作进程**：`crates/script-runtime/src/runtime.rs` 的 `resolve_worker_program` 在未显式配置 `worker_program` 时，从当前可执行文件同目录及最多两级上级查找 `runba-script-worker`；放进 `Contents/MacOS` 与 `runba` 同目录即满足。工作进程以 `env_clear()` 启动，不依赖外部环境变量；实际启动与健康检查仍需真实 Mac 验收。
+- **CLI 宿主安装桥**：桌面主程序把 `runba-plugin-host` 作为库链接，不启动独立桥进程；但 `sdk/packages/cli/src/host-bridge.ts` 的已安装固定候选中包含 `/Applications/Runba.app/Contents/MacOS/runba-plugin-host` 与 `Contents/Resources/runba-plugin-host`。本包把可执行文件放在 `Contents/MacOS`，满足第一个候选且与桌面二进制同目录；不复制第二份到 `Resources`，避免包体翻倍和签名对象歧义。若装入 `~/Applications`，CLI 需显式 `--host-bridge` 或 `RUNBA_HOST_BRIDGE`；正式独立 CLI 发行不在本包范围。
+- **外部资源**：`crates/launcher-view/src/icons.rs` 通过 `include_bytes!` 把图标与空态插画编入二进制；未发现桌面启动路径需要外置字体、模板、图标或 `Resources` 文件（`p01-prototype` 与测试夹具读取仓库 `fixtures` 不属于正式产品路径）。因此最小包把 `Resources` 留空，并由脚本拒绝任何未列入白名单的文件；未来若新增外置资源，必须同步更新布局白名单与签名后校验。
+- **最低系统版本**：11.0 是 Apple Silicon 的起始版本并覆盖 Intel Big Sur；本机无法检查实际 `LC_BUILD_VERSION minos`，真实 Mac 必须用 `otool -l` 核对三个二进制不高于 11.0，若工具链抬高了最低版本则调整模板并重验。
+
+## 三、首装零插件、升级与卸载路径
+
+### 首装零插件
+
+- **包层面**：应用包不包含任何 `.runba`、`plugin.json`、预置插件目录或 `Resources` 文件；脚本对文件集合和空 `Resources` 做硬门禁，任何夹带都会使打包失败。
+- **运行层面**：桌面组合根 `crates/desktop/src/launcher/plugins.rs` 的 `LivePlugins` 按存储打开 `PluginHostEngine`，未发现内置六款插件的自动安装或种子数据；插件管理器在 `data/plugins/` 下以 `registry.json` 为权威状态，缺失视为空注册表（`crates/plugin-manager/src/registry.rs`）。市场在 1.0 未配置正式站点/公钥（P16 记录），首装不会自动拉取插件。因此全新数据目录首装为 0 插件，六款官方工具均从市场或本地导入获得。
+- **真实 Mac 待验**：本轮没有运行图形界面，P25 需在一次性 macOS 用户/虚拟机中确认首启首页无六款插件命令、插件中心已安装为 0、`~/Library/Application Support/Runba/data/plugins` 无插件记录，再做市场/本地导入。
+
+### 升级路径
+
+本包是拖放式 `.app`，不使用 `pkg` 安装、LaunchAgent/LaunchDaemon、系统扩展或特权 helper：
+
+1. 通过菜单栏“退出 Runba”或 `Runba.app/Contents/MacOS/runba quit`（默认 profile）有序退出；确认没有残留 `runba`/`runba-script-worker`。
+2. 用新版 `Runba.app` 整体替换 `/Applications/Runba.app`（或用 `~/Applications/Runba.app`）；用户数据完全位于应用包外，不会随替换丢失：
+   - `~/Library/Application Support/Runba/config`
+   - `~/Library/Application Support/Runba/data`（`runba.sqlite3`、`backups/`、`migrations/`、`quarantine/`、`recovery/`、`index/`、`plugins/` 与插件数据）
+   - `~/Library/Caches/Runba`（可重建图标等缓存）
+   - `~/Library/Logs/Runba`
+3. 首次启动新版打开同一数据目录；SQLite Schema 升级沿用 P06：已有用户数据先在线备份到 `data/backups/`，中断可幂等重试；遇到较新版本数据库保留原件并进入可见恢复流程。替换 app 本身不执行迁移、不删除数据；旧版 app 可保留作回退，但降级遇到较新 Schema 时仍受 P06 保护。
+4. `runba-plugin-host` 与 `runba-script-worker` 随 app 一起替换，保证与主程序同批次；升级不改写用户插件数据目录。
+
+真实 Mac 上需由 P25 验证：退出后替换、配置/历史/六插件与数据保留、版本号更新、首次启动不丢焦点/不重新预置插件、旧 app 回退与备份恢复。
+
+### 卸载路径
+
+- 退出 Runba，删除 `/Applications/Runba.app`（或 `~/Applications/Runba.app`）即可移除程序；包不注册系统级组件，`start_on_boot` 在 macOS 仍是 P21/P23 记录的功能缺口，当前不会写入登录项。
+- 默认卸载保留用户数据；如用户明确要求彻底清除，需要自行删除以下目录（这是数据删除操作，发行包脚本不会自动执行）：
+  - `~/Library/Application Support/Runba`（同时包含 `config` 与 `data`）
+  - `~/Library/Caches/Runba`
+  - `~/Library/Logs/Runba`
+- 若用户启用过剪贴板历史加密，钥匙串可能保存服务 `Runba.ClipboardHistory`、账号 `history-key-v1` 的密钥（只在 P20 剪贴板历史启用并创建时存在）；删除 app 不会删除它，彻底清除数据时应在“钥匙串访问”中按服务名检查并仅删除该项。不要为此读取或导出其他钥匙串条目。
+- AppKit/菜单栏自动保存可能在 `~/Library/Preferences/dev.runba.app.plist` 或 `~/Library/Saved Application State/dev.runba.app.savedState` 留下应用偏好/状态；彻底清理用户痕迹时可一并检查，但这不是程序必需数据。
+
+## 四、本轮实际执行的静态验证与隔离负测
+
+环境：Windows 11 x64 + PowerShell 7.7.0，WSL Ubuntu 22.04 `bash 5.1.16`（**不是 macOS bash 3.2**）。未执行 Cargo 编译、npm、网络、提权、系统修改、全局追踪，未访问密钥或用户数据，未触碰仓库 `target/soak` 及其进程。WSL 每次启动有 localhost 代理配置提示，不影响命令结果。
+
+| 命令（均在主仓 `C:\kong\personal-projects\runba\code\runba` 下） | 实际结果 |
+|---|---|
+| `wsl.exe -e bash -lc 'cd /mnt/c/kong/personal-projects/runba/code/runba && bash -n packaging/macos/package.sh && bash -n packaging/macos/tests/negative_tests.sh && echo bash-syntax-ok'` | 输出 `bash-syntax-ok`，退出 0；`shellcheck` 未安装，未执行 shellcheck |
+| `wsl.exe -e bash /mnt/c/kong/personal-projects/runba/code/runba/packaging/macos/tests/negative_tests.sh` | **33 项通过，0 项失败**，退出 0；临时目录自动清理 |
+| PowerShell `[xml](Get-Content -Raw packaging\macos\Info.plist.in)` 与 Python `plistlib.load` 读取模板 | XML 合法；模板可按 plist 解析，含 `CFBundleExecutable`、`CFBundleIdentifier`、`CFBundleShortVersionString`、`CFBundleVersion`、`LSMinimumSystemVersion`、`LSUIElement`、`NSHighResolutionCapable` 等键（占位符替换前） |
+| 文件字节检查（Python 读取三个新文件） | `package.sh` 757 行、`Info.plist.in` 34 行、`tests/negative_tests.sh` 360 行；均为 LF、0 个 CRLF、无 UTF-8 BOM |
+| `git status --short -- packaging docs/P24-macos.md` | 仅新增/修改任务允许路径，未提交、未暂存 |
+
+隔离负测覆盖（`packaging/macos/tests/negative_tests.sh`）：
+
+- 参数契约（退出 2，不创建 OutDir）：0/3/5 个参数、相对 BinDir/OutDir、根目录 OutDir、非法版本 `1.0` / `1.0.0-rc1` / `v1.0.0`、非法架构 `amd64` / `x86_64` / `arm64e`。
+- 输入预检（退出 1，不创建 OutDir）：缺 BinDir、缺 `runba-script-worker`、符号链接二进制、不可执行二进制。
+- 正式发行门禁（退出 2，不回退本地模式）：仅 `RUNBA_MACOS_RELEASE=1`、Apple Development 身份、有 Developer ID 缺公证、有公证 profile 缺身份、API 凭据缺 issuer、profile 与 API 密钥混用、相对 entitlements 路径；并确认未创建/读取测试用 `.p8` 文件。
+- Darwin 门禁：当前非 Darwin 宿主运行合法输入被拒绝且不创建 OutDir。
+- 临时 PATH 桩工具负测（仅触发拒绝分支，**不代表真实 macOS 工具、签名、公证或 DMG 通过**）：arm64 任务中 sidecar 返回 `x86_64` 被拒、通用二进制被拒、Homebrew 动态依赖与 `@rpath` 依赖被拒、公证返回 `status=Invalid`（即使进程退出 0）被拒且不覆盖 OutDir 中既有同名旧文件、不留下校验/清单/隐藏暂存目录、公证命令非零退出被拒、Gatekeeper `spctl` 拒绝 app 时正式流程失败且暂存被清理不产出正式文件。
+
+未执行：真实 macOS 上的 bash 3.2 运行、任何 `lipo`/`otool`/`plutil`/`codesign`/`ditto`/`hdiutil`/`xcrun`/`spctl` 调用、真实 Mach-O 检查、真实 `.app`/DMG 组装与挂载、Developer ID 签名与公证、Gatekeeper 验收、应用启动与升级/卸载。
+
+## 五、真实 macOS 待验步骤与缺口
+
+以下命令均未在本机执行，留给真实 Mac / P25；必须使用隔离的临时目录或一次性系统账户，不读取正式用户数据。
+
+1. **本机工具与构建**：确认 `xcode-select -p`、`bash --version`（3.2 兼容路径）、Rust 1.100.0 与三个 Release 二进制架构；执行 `bash packaging/macos/package.sh <abs BinDir> <abs OutDir> 1.0.0 arm64`（无密钥本地测试模式），核对退出 0、manifest `mode=local-test`/`formalRelease=false`、`.sha256` 可用 `shasum -a 256 -c` 校验，且脚本打印“不得称正式发行通过”。x64 在 Intel 机器或对应二进制上重复。
+2. **包布局与依赖独立复核**：挂载/复制 DMG 后确认 `Runba.app/Contents/MacOS` 恰好三个可执行文件、`Resources` 无文件、`Info.plist` 通过 `plutil -lint`，`lipo -archs` 与 `otool -L` 符合第 2 节；核对 `otool -l` 的 `LC_BUILD_VERSION minos` 不高于 11.0；检查 `codesign --verify --deep --strict --verbose=2 Runba.app` 通过且本地模式仅 adhoc。
+3. **sidecar 与零插件实机检查**：从隔离临时副本执行 `Runba.app/Contents/MacOS/runba --version`、`--smoke`（使用系统临时目录，不开窗口）；按 P23 门禁的隔离 profile/`--isolated-root` 启动打包后的 app 再 `quit`，检查临时 `runba-test/data/plugins` 无插件记录且首页/搜索无插件命令；用打包的 `runba-plugin-host plugin-bridge --isolated-root <临时目录>` 发一条 `shutdown` 请求验证桥可执行；用 SDK 模板生成的临时 script 插件经真实宿主桥在隔离根安装，确认实际拉起同目录 `runba-script-worker` 并健康检查通过。不得把本机桩测试当作这些结果。
+4. **正式签名与公证**：在配置好 Developer ID Application 证书与 notary 凭据的 Mac 上执行 `RUNBA_MACOS_RELEASE=1` 完整流程；核对两次 `notarytool` 均 `Accepted`、app 与 DMG `stapler validate` 通过、`spctl` 对 app 与 DMG 均通过、manifest `formalRelease=true`。另做负测：故意移除/错用身份或让公证失败，必须非零且不产出/不覆盖正式文件，不能出现 local-test 成功被当正式发行。
+5. **P25 全链路**：干净 macOS 账户/临时 HOME 首装、拖入 `/Applications`（或 `~/Applications`）、首次启动零插件、市场/本地导入六款包、配置与历史持久化、退出后替换新版 app 升级保留数据、卸载并分别验证保留数据与显式清理（含可选钥匙串项）。
+
+已知缺口/阻塞：
+
+- 无 macOS 实机与 macOS 工具链，无法给出真实 `.app`/DMG、签名、公证、启动或 UI 结果；P24 macOS 只能记“打包脚本与门禁已实现，静态/隔离负测通过，真实发行待验”。
+- 仓库没有 `.icns` 源文件，当前包无应用图标；`LSMinimumSystemVersion=11.0` 与真实二进制 minos 的一致性未测。
+- 正式公证需要 Apple 开发者证书、钥匙串 profile 或 App Store Connect API 密钥与网络；本轮未访问这些凭据，也未配置 CI 签名。
+- 真实 Mac 的 `runner` 是否使用 bash 3.2、`ditto`/`hdiutil`/`notarytool` 输出格式与 `spctl` 本地化差异未实测；脚本按失败即中止设计，首次实机运行需主控复核输出。
+- P23 macOS 实机缺口（菜单栏/热键/拼音/多屏/剪贴板/Keychain 等）仍是前置风险；本包只保证布局与门禁，不替代 P23/P25 交互验收。
+
+## 六、CI 与 xtask 对接摘要
+
+本轮未修改 `.github/`、CI yml、`crates/xtask` 或共享文档，供负责方按以下接口接线：
+
+- **调用**：仅在 `Darwin` runner 上从主仓根执行 `bash packaging/macos/package.sh "$PWD/target/release" "$PWD/dist/macos-${ARCH}" "${VERSION}" "${ARCH}"`；`ARCH` 为 `arm64` 或 `x64`。`BinDir`/`OutDir` 必须由调用方转成绝对路径；脚本不读 `Cargo.toml`，版本号由发布流水线校验后作为第三参传入（当前接口示例 `1.0.0`）。
+- **产物上传**：上传 `Runba-<VERSION>-macos-<ARCH>.dmg`、`.dmg.sha256`、`.manifest.json` 三个文件；校验可在任意 macOS/Linux 用 `shasum -a 256 -c`（或 `sha256sum -c`）复核，Windows 可用 `Get-FileHash` 对比 manifest/校验行。
+- **模式门禁**：CI 普通冒烟/PR 打包不传正式变量，得到 manifest `formalRelease=false`、`mode=local-test`，不得当作可发布制品；正式发布 job 必须传 `RUNBA_MACOS_RELEASE=1`、`RUNBA_MACOS_SIGN_IDENTITY` 和一种公证凭据（`RUNBA_MACOS_NOTARY_PROFILE` 或三件套 `RUNBA_MACOS_NOTARY_KEY_PATH`/`KEY_ID`/`ISSUER_ID`）。缺少任一项脚本返回 2 或 1，不能降级成 local-test；CI 应只在 formal job 成功且 manifest `formalRelease=true` 时继续发布。
+- **密钥与权限**：证书/钥匙串 profile/API 密钥只通过 CI secret/临时钥匙串注入，脚本不打印值、不写密钥文件、不访问仓库外用户数据。Apple 公证需要网络；`notarytool` 若用 API 密钥，`RUNBA_MACOS_NOTARY_KEY_PATH` 必须在 job 内指向临时文件且步骤结束后清理。
+- **xtask**：`cargo xtask package` 当前仍是未实现入口（`crates/xtask/src/main.rs` 显式返回 2）；后续接入时可在 macOS 分支调用上述 bash 入口并透传退出码，非 macOS 分支按现有跨平台缺口风格明确报未执行/非零，不要伪造 DMG 或把 local-test 标成正式发行。共享接口版本为 P24 发行接口 v1（四个位置参数 + 本文件列出的环境变量与三个输出文件）。
