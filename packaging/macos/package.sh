@@ -8,15 +8,17 @@
 #   不在本脚本内调用 Cargo/npm，也不从网络下载代码或资源；CI 与 xtask 负责构建前段。
 # - 应用包固定为最小布局：Contents/MacOS 三个可执行文件同目录，满足
 #   runba-script-worker 的同目录 sidecar 解析和 SDK 的
-#   /Applications/Runba.app/Contents/MacOS/runba-plugin-host 固定路径；Resources 为空，
-#   首装不夹带任何 .runba 包、插件清单或预置插件数据。
+#   /Applications/Runba.app/Contents/MacOS/runba-plugin-host 固定路径；Resources 仅包含
+#   由仓库 packaging/linux/icons/runba-*.png 只读派生的 AppIcon.icns，首装不夹带任何
+#   .runba 包、插件清单或预置插件数据。
 # - 正式发行必须先显式进入 formal-release，并同时具备 Developer ID Application 身份、
 #   公证凭据、公证 Accepted、app/DMG staple 与 Gatekeeper 检查全部通过；任一缺失或失败
 #   立即非零退出并清理暂存，绝不静默降级为本地测试或留下正式产物。
 # - 未提供任何正式签名/公证配置时只进入 local-test：app 仅 ad-hoc 签名、不公证，
 #   产物清单明确标记 formalRelease=false；日志不得称为正式发行通过。
-# - 所有中间文件位于 OutDir 下的随机隐藏目录，只有全部检查通过后才移入最终文件名；
-#   失败时清理暂存，旧产物不会被误当作本次成功结果。
+# - 所有中间文件位于 OutDir 下的随机隐藏目录，只有全部检查通过后才成组提升到最终文件名；
+#   提升前拒绝目录/符号链接等非预期目标并保留无关文件，旧版三件套先备份，任一 rename 失败、
+#   回读校验失败或可捕获信号都会逆序恢复旧版，避免留下新旧混合产物。
 # - 兼容 macOS 自带 bash 3.2：不使用关联数组、mapfile 或 bash 4+ 语法。
 #
 # 退出码：0 全部通过并产出；1 构建/校验/签名/公证/门禁失败；2 参数或正式发行配置错误。
@@ -25,10 +27,13 @@ set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 TEMPLATE="$SCRIPT_DIR/Info.plist.in"
+# 直接只读引用 Linux 包既有原创 PNG，不复制或改写其源文件；macOS 打包阶段再派生 iconset/icns。
+ICON_SOURCE_DIR="$SCRIPT_DIR/../linux/icons"
 APP_NAME="Runba.app"
 BUNDLE_ID="dev.runba.app"
 MIN_MACOS="11.0"
 BIN_NAMES="runba runba-script-worker runba-plugin-host"
+ICON_SIZES="16 32 48 64 128 256 512"
 
 BIN_DIR=""
 OUT_DIR=""
@@ -46,10 +51,16 @@ ENTITLEMENTS=""
 DMG_NAME=""
 SHA_NAME=""
 MANIFEST_NAME=""
+OUTPUT_LIST=""
 DMG_PATH=""
 DMG_SHA=""
 STAGE=""
 APP_DIR=""
+PROMOTION_ACTIVE=0
+PROMOTION_BACKUP_DIR=""
+PROMOTION_BACKED_UP=""
+PROMOTION_INSTALLED=""
+ROLLBACK_INCOMPLETE=0
 
 # 打印用法、环境变量与退出码；正式参数名同时作为 CI/xtask 的稳定接口文档。
 usage() {
@@ -98,20 +109,33 @@ usage_error() {
 	exit 2
 }
 
-# 退出清理只删除本脚本在 OutDir 下创建的随机暂存目录，不触碰旧产物或用户数据。
+# 退出清理：只删除本脚本在 OutDir 下创建的随机暂存目录；若发布中途退出或收到可捕获信号，
+# 先回滚已提升的产物组。回滚不完整时保留暂存与旧文件备份，绝不把旧版留在会被清理的位置。
 cleanup() {
 	status=$?
 	trap - EXIT INT TERM HUP
+	if [ "${PROMOTION_ACTIVE:-0}" = "1" ]; then
+		if ! rollback_promoted_group; then
+			ROLLBACK_INCOMPLETE=1
+		fi
+	fi
 	if [ -n "${STAGE:-}" ] && [ -n "${OUT_DIR:-}" ]; then
 		case "$STAGE" in
 			"$OUT_DIR"/.runba-package.*)
-				rm -rf "$STAGE" 2>/dev/null || true
+				if [ "${ROLLBACK_INCOMPLETE:-0}" = "1" ]; then
+					printf '[ERROR] 发布回滚未完成，保留暂存与旧版备份供人工恢复：%s\n' "$STAGE" >&2
+				else
+					rm -rf "$STAGE" 2>/dev/null || true
+				fi
 				;;
-		esac
+			esac
 	fi
 	exit "$status"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # 输出阶段信息，便于在 CI 日志中定位失败发生在参数、架构、依赖、签名还是公证阶段。
 log() {
@@ -179,6 +203,44 @@ require_input_binary() {
 	fi
 }
 
+# 校验图标源仅来自仓库 packaging/linux/icons 的普通只读 PNG；不跟随符号链接、不写入源目录。
+validate_icon_sources_exist() {
+	for size in $ICON_SIZES; do
+		path="$ICON_SOURCE_DIR/runba-$size.png"
+		if [ -L "$path" ]; then
+			die "图标源不能是符号链接：$path"
+		fi
+		if [ ! -f "$path" ]; then
+			die "缺少图标源：$path"
+		fi
+		if [ ! -r "$path" ]; then
+			die "图标源不可读：$path"
+		fi
+		if [ ! -s "$path" ]; then
+			die "图标源为空：$path"
+		fi
+	done
+}
+
+# 提前拒绝 OutDir 中不可被本组替换的非预期目标（子目录、符号链接、特殊文件等）；
+# 仅检查固定三个最终文件名，OutDir 中其他无关文件全部保留，不做清理或覆盖。
+preflight_out_targets() {
+	if [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; then
+		die "OutDir 已存在但不是目录：$OUT_DIR"
+	fi
+	if [ -d "$OUT_DIR" ]; then
+		for name in $OUTPUT_LIST; do
+			target="$OUT_DIR/$name"
+			if [ -L "$target" ]; then
+				die "拒绝非预期目标（符号链接）：$target"
+			fi
+			if [ -e "$target" ] && [ ! -f "$target" ]; then
+				die "拒绝非预期目标（不是普通文件）：$target"
+			fi
+		done
+	fi
+}
+
 # 在接触 macOS 工具前校验参数与输入，使非 macOS 环境和 CI 配置错误尽早失败且不写盘。
 validate_inputs() {
 	require_absolute_path "$BIN_DIR" "BinDir"
@@ -191,9 +253,11 @@ validate_inputs() {
 	for name in $BIN_NAMES; do
 		require_input_binary "$name"
 	done
+	validate_icon_sources_exist
 	DMG_NAME="Runba-$VERSION-macos-$ARCH.dmg"
 	SHA_NAME="$DMG_NAME.sha256"
 	MANIFEST_NAME="Runba-$VERSION-macos-$ARCH.manifest.json"
+	OUTPUT_LIST="$DMG_NAME $SHA_NAME $MANIFEST_NAME"
 }
 
 # 解析正式发行门禁：任何正式变量出现就必须完整配置；缺失即失败，绝不回退 local-test。
@@ -283,7 +347,7 @@ require_tool() {
 
 # 按模式检查所需工具；local-test 不需要 ditto/xcrun/spctl，但仍需真实 macOS 二进制与 DMG 工具。
 require_tools() {
-	for tool in lipo otool plutil codesign hdiutil ditto awk sed grep find sort cmp cp chmod mkdir mktemp mv rm ln wc tr head; do
+	for tool in lipo otool plutil codesign hdiutil ditto sips iconutil dd awk sed grep find sort cmp cp chmod mkdir mktemp mv rm ln wc tr head; do
 		require_tool "$tool"
 	done
 	if [ "$MODE" = "formal-release" ]; then
@@ -308,6 +372,21 @@ sha256_file() {
 # 跨 macOS BSD wc 与 GNU wc 输出文件字节数，供 manifest 记录实际产物大小。
 file_size() {
 	wc -c < "$1" | tr -d '[:space:]'
+}
+
+# 逐个核对 PNG 图标源实际像素尺寸，防止 Linux 图标被替换错尺寸后悄悄打进 macOS 包。
+validate_icon_dimensions() {
+	for size in $ICON_SIZES; do
+		path="$ICON_SOURCE_DIR/runba-$size.png"
+		if ! info=$(sips -g pixelWidth -g pixelHeight "$path" 2>/dev/null); then
+			die "无法读取图标源尺寸：$path"
+		fi
+		width=$(printf '%s\n' "$info" | awk '/pixelWidth:/ {print $2; exit}')
+		height=$(printf '%s\n' "$info" | awk '/pixelHeight:/ {print $2; exit}')
+		if [ "$width" != "$size" ] || [ "$height" != "$size" ]; then
+			die "图标源尺寸不符：runba-$size.png 期望 ${size}x${size}，实际 ${width:-?}x${height:-?}"
+		fi
+	done
 }
 
 # 规整 lipo 输出为单行单词序列，便于精确拒绝多架构或额外空格噪声。
@@ -354,28 +433,73 @@ verify_plist() {
 	check_plist_value "$plist" CFBundleIdentifier "$BUNDLE_ID"
 	check_plist_value "$plist" CFBundleShortVersionString "$VERSION"
 	check_plist_value "$plist" CFBundleVersion "$VERSION"
+	check_plist_value "$plist" CFBundleIconFile "AppIcon"
 	check_plist_value "$plist" LSMinimumSystemVersion "$MIN_MACOS"
 	check_plist_value "$plist" LSUIElement "true"
 	check_plist_value "$plist" NSHighResolutionCapable "true"
 }
 
-# 校验应用包恰好是最小文件集合且 Resources 为空；这是首装零插件和资源自包含的硬门禁。
+# 从只读 Linux 原创 PNG 派生 AppIcon.iconset 并生成 AppIcon.icns；仅写暂存目录，不改源文件。
+# 512@2x（1024px）由现有最大 512px 源在暂存副本上 sips 放大，保留原始源尺寸校验。
+build_app_icon() {
+	iconset="$STAGE/AppIcon.iconset"
+	mkdir -p "$iconset"
+	cp "$ICON_SOURCE_DIR/runba-16.png" "$iconset/icon_16x16.png"
+	cp "$ICON_SOURCE_DIR/runba-32.png" "$iconset/icon_16x16@2x.png"
+	cp "$ICON_SOURCE_DIR/runba-32.png" "$iconset/icon_32x32.png"
+	cp "$ICON_SOURCE_DIR/runba-64.png" "$iconset/icon_32x32@2x.png"
+	cp "$ICON_SOURCE_DIR/runba-128.png" "$iconset/icon_128x128.png"
+	cp "$ICON_SOURCE_DIR/runba-256.png" "$iconset/icon_128x128@2x.png"
+	cp "$ICON_SOURCE_DIR/runba-256.png" "$iconset/icon_256x256.png"
+	cp "$ICON_SOURCE_DIR/runba-512.png" "$iconset/icon_256x256@2x.png"
+	cp "$ICON_SOURCE_DIR/runba-512.png" "$iconset/icon_512x512.png"
+	if ! sips -z 1024 1024 "$iconset/icon_512x512.png" --out "$iconset/icon_512x512@2x.png" >/dev/null; then
+		die "生成 1024 图标派生失败"
+	fi
+	if [ ! -s "$iconset/icon_512x512@2x.png" ]; then
+		die "生成 1024 图标派生为空"
+	fi
+	icon_out="$APP_DIR/Contents/Resources/AppIcon.icns"
+	if ! iconutil -c icns "$iconset" -o "$icon_out" >/dev/null; then
+		die "iconutil 生成 AppIcon.icns 失败"
+	fi
+	if [ -L "$icon_out" ] || [ ! -f "$icon_out" ] || [ ! -s "$icon_out" ]; then
+		die "AppIcon.icns 未生成为非空普通文件"
+	fi
+	magic=$(dd if="$icon_out" bs=1 count=4 2>/dev/null || true)
+	if [ "$magic" != "icns" ]; then
+		die "AppIcon.icns 文件头无效"
+	fi
+	chmod 0644 "$icon_out"
+}
+
+# 校验应用包恰好是最小文件与目录集合；资源只允许 AppIcon.icns，不允许插件包或额外文件。
 verify_app_layout() {
 	resources="$APP_DIR/Contents/Resources"
 	if [ ! -d "$resources" ]; then
 		die "应用包缺少 Contents/Resources：$APP_DIR"
-	fi
-	if [ -n "$(ls -A "$resources")" ]; then
-		die "Contents/Resources 必须为空：当前发行不携带外部资源或预置插件，发现 $(ls -A "$resources" | tr '\n' ' ')"
 	fi
 	symlinks=$(find "$APP_DIR" -type l -print)
 	if [ -n "$symlinks" ]; then
 		die "应用包内不允许符号链接：$symlinks"
 	fi
 	actual_files=$(cd "$APP_DIR" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort)
-	expected_files=$(printf '%s\n' 'Contents/Info.plist' 'Contents/MacOS/runba' 'Contents/MacOS/runba-plugin-host' 'Contents/MacOS/runba-script-worker' 'Contents/PkgInfo' | LC_ALL=C sort)
+	expected_files=$(printf '%s\n' 'Contents/Info.plist' 'Contents/MacOS/runba' 'Contents/MacOS/runba-plugin-host' 'Contents/MacOS/runba-script-worker' 'Contents/PkgInfo' 'Contents/Resources/AppIcon.icns' | LC_ALL=C sort)
 	if [ "$actual_files" != "$expected_files" ]; then
 		die "应用包文件集合不符合最小布局：实际=[$actual_files] 期望=[$expected_files]"
+	fi
+	actual_dirs=$(cd "$APP_DIR" && find . -type d ! -path . -print | sed 's|^\./||' | LC_ALL=C sort)
+	expected_dirs=$(printf '%s\n' 'Contents' 'Contents/MacOS' 'Contents/Resources' | LC_ALL=C sort)
+	if [ "$actual_dirs" != "$expected_dirs" ]; then
+		die "应用包目录集合不符合最小布局：实际=[$actual_dirs] 期望=[$expected_dirs]"
+	fi
+	icon="$resources/AppIcon.icns"
+	if [ ! -f "$icon" ] || [ ! -s "$icon" ]; then
+		die "应用包缺少有效 AppIcon.icns"
+	fi
+	icon_magic=$(dd if="$icon" bs=1 count=4 2>/dev/null || true)
+	if [ "$icon_magic" != "icns" ]; then
+		die "应用包 AppIcon.icns 文件头无效"
 	fi
 	bundled=$(find "$APP_DIR" \( -name '*.runba' -o -name 'plugin.json' \) -print)
 	if [ -n "$bundled" ]; then
@@ -419,6 +543,7 @@ assemble_app() {
 			die "复制后二进制字节不一致：$name"
 		fi
 	done
+	build_app_icon
 	verify_plist
 	verify_app_layout
 }
@@ -683,14 +808,149 @@ write_release_metadata() {
 EOF
 }
 
-# 仅在全部门禁通过后按固定文件名移入 OutDir；同卷 mv 原子替换单个文件。
+# 反转以空格分隔的文件名列表，用于发布失败时按逆序恢复旧产物。
+reverse_words() {
+	reversed=""
+	for item in $1; do
+		reversed="$item $reversed"
+	done
+	printf '%s' "$reversed"
+}
+
+# 校验 OutDir 中最终产物组完整、均为普通文件且 DMG 与校验/清单一致；发布后回读失败也触发回滚。
+verify_published_group() {
+	for name in $OUTPUT_LIST; do
+		target="$OUT_DIR/$name"
+		if [ -L "$target" ] || [ ! -f "$target" ]; then
+			return 1
+		fi
+	done
+	if ! actual_sha=$(sha256_file "$OUT_DIR/$DMG_NAME"); then
+		return 1
+	fi
+	if [ "$actual_sha" != "$DMG_SHA" ]; then
+		return 1
+	fi
+	if command -v shasum >/dev/null 2>&1; then
+		(cd "$OUT_DIR" && shasum -a 256 -c "$SHA_NAME" >/dev/null) || return 1
+	else
+		(cd "$OUT_DIR" && sha256sum -c "$SHA_NAME" >/dev/null) || return 1
+	fi
+	if ! grep -Fq "\"sha256\": \"$DMG_SHA\"" "$OUT_DIR/$MANIFEST_NAME"; then
+		return 1
+	fi
+	if ! grep -Fq "\"file\": \"$DMG_NAME\"" "$OUT_DIR/$MANIFEST_NAME"; then
+		return 1
+	fi
+	return 0
+}
+
+# 发布失败时删除本次已提升的新文件并按逆序恢复备份旧文件；只触碰三个目标文件名，
+# 不删除 OutDir 中任何无关文件。回滚无法完成时保留备份目录并标记，交由 cleanup 保留现场。
+rollback_promoted_group() {
+	failed=0
+	for name in $(reverse_words "$PROMOTION_INSTALLED"); do
+		target="$OUT_DIR/$name"
+		if [ -L "$target" ]; then
+			printf '[ERROR] 回滚拒绝删除非预期符号链接：%s\n' "$target" >&2
+			failed=1
+			continue
+		fi
+		if [ -e "$target" ]; then
+			if [ -f "$target" ]; then
+				if ! rm -f "$target"; then
+					printf '[ERROR] 回滚无法删除新产物：%s\n' "$target" >&2
+					failed=1
+				fi
+			else
+				printf '[ERROR] 回滚遇到非普通目标，拒绝删除：%s\n' "$target" >&2
+				failed=1
+			fi
+		fi
+	done
+	if [ -n "$PROMOTION_BACKUP_DIR" ] && [ -d "$PROMOTION_BACKUP_DIR" ]; then
+		for name in $(reverse_words "$PROMOTION_BACKED_UP"); do
+			backup="$PROMOTION_BACKUP_DIR/$name"
+			target="$OUT_DIR/$name"
+			if [ -L "$backup" ] || [ ! -f "$backup" ]; then
+				printf '[ERROR] 旧产物备份缺失或异常：%s\n' "$backup" >&2
+				failed=1
+				continue
+			fi
+			if [ -e "$target" ] || [ -L "$target" ]; then
+				printf '[ERROR] 回滚目标被占用，拒绝覆盖并保留备份：%s\n' "$target" >&2
+				failed=1
+				continue
+			fi
+			if ! mv "$backup" "$target"; then
+				printf '[ERROR] 恢复旧产物失败：%s\n' "$target" >&2
+				failed=1
+			fi
+		done
+	fi
+	if [ "$failed" -eq 0 ]; then
+		printf '[p24m] 发布失败，已恢复旧版产物组\n' >&2
+		PROMOTION_INSTALLED=""
+		PROMOTION_BACKED_UP=""
+		PROMOTION_ACTIVE=0
+		return 0
+	fi
+	ROLLBACK_INCOMPLETE=1
+	return 1
+}
+
+# 成组提升最终产物：先备份旧版本三件套并确认目标无占用，再逐项移入同卷新文件，
+# 回读校验整组一致后才清理备份；任何一步失败或可捕获信号都由 trap 逆序恢复旧版。
 promote_outputs() {
 	if [ ! -w "$OUT_DIR" ]; then
 		die "OutDir 不可写：$OUT_DIR"
 	fi
-	mv -f "$STAGE/$DMG_NAME" "$OUT_DIR/$DMG_NAME" || die "写入最终 DMG 失败"
-	mv -f "$STAGE/$SHA_NAME" "$OUT_DIR/$SHA_NAME" || die "写入校验文件失败"
-	mv -f "$STAGE/$MANIFEST_NAME" "$OUT_DIR/$MANIFEST_NAME" || die "写入发行清单失败"
+	preflight_out_targets
+	backup_dir="$STAGE/previous"
+	if ! mkdir "$backup_dir"; then
+		die "无法创建旧产物备份目录"
+	fi
+	PROMOTION_BACKUP_DIR="$backup_dir"
+	PROMOTION_BACKED_UP=""
+	PROMOTION_INSTALLED=""
+	PROMOTION_ACTIVE=1
+	for name in $OUTPUT_LIST; do
+		target="$OUT_DIR/$name"
+		if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+			die "拒绝非预期目标：$target"
+		fi
+		if [ -f "$target" ]; then
+			if ! mv "$target" "$backup_dir/$name"; then
+				die "备份旧产物失败：$name"
+			fi
+			PROMOTION_BACKED_UP="$PROMOTION_BACKED_UP $name"
+		fi
+	done
+	for name in $OUTPUT_LIST; do
+		target="$OUT_DIR/$name"
+		if [ -e "$target" ] || [ -L "$target" ]; then
+			die "拒绝非预期目标（发布前出现占用）：$target"
+		fi
+	done
+	for name in $OUTPUT_LIST; do
+		target="$OUT_DIR/$name"
+		staged="$STAGE/$name"
+		if [ -L "$staged" ] || [ ! -f "$staged" ]; then
+			die "暂存产物缺失或非普通文件：$staged"
+		fi
+		if [ -e "$target" ] || [ -L "$target" ]; then
+			die "拒绝非预期目标（发布时出现占用）：$target"
+		fi
+		PROMOTION_INSTALLED="$PROMOTION_INSTALLED $name"
+		if ! mv "$staged" "$target"; then
+			die "写入最终产物失败：$name"
+		fi
+	done
+	if ! verify_published_group; then
+		die "最终产物组回读校验失败"
+	fi
+	PROMOTION_ACTIVE=0
+	PROMOTION_BACKUP_DIR=""
 	DMG_PATH="$OUT_DIR/$DMG_NAME"
 }
 
@@ -721,9 +981,12 @@ main() {
 	VERSION=$3
 	ARCH=$4
 	validate_inputs
+	preflight_out_targets
 	parse_formal_config
 	require_darwin
 	require_tools
+	log "校验图标源像素尺寸：$ICON_SOURCE_DIR"
+	validate_icon_dimensions
 	log "开始检查输入二进制架构：$BIN_DIR -> $MACHO_ARCH"
 	check_architecture
 	log "组装 $APP_NAME（$MODE）"

@@ -10,6 +10,8 @@
 	<string>Runba</string>
 	<key>CFBundleExecutable</key>
 	<string>runba</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.runba.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

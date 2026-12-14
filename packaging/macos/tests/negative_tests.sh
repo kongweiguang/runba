@@ -15,6 +15,7 @@ set -o pipefail
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PACKAGE_SH="$SCRIPT_DIR/../package.sh"
+ICON_SOURCE_DIR="$SCRIPT_DIR/../../linux/icons"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/runba-p24m-neg.XXXXXX")
 PASS=0
 FAIL=0
@@ -27,7 +28,10 @@ cleanup() {
 	rm -rf "$WORK"
 	exit "$status"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 unset RUNBA_MACOS_RELEASE RUNBA_MACOS_SIGN_IDENTITY RUNBA_MACOS_NOTARY_PROFILE
 unset RUNBA_MACOS_NOTARY_KEY_PATH RUNBA_MACOS_NOTARY_KEY_ID RUNBA_MACOS_NOTARY_ISSUER_ID
@@ -107,8 +111,86 @@ make_fixture_bin() {
 	done
 }
 
+# 计算单文件摘要，供图标源只读断言与产物组快照比较使用。
+file_sha() {
+	if command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$1" | awk '{print $1}'
+	else
+		sha256sum "$1" | awk '{print $1}'
+	fi
+}
+
+# 递归生成目录内容摘要快照（相对路径+类型/内容摘要），用于断言失败回滚与无关文件原样保留。
+dir_snapshot() {
+	root=$1
+	(
+		cd "$root" || exit 1
+		find . -type d -print | LC_ALL=C sort | while IFS= read -r entry; do
+			[ "$entry" = "." ] && continue
+			printf 'D %s\n' "$entry"
+		done
+		find . -type f -print | LC_ALL=C sort | while IFS= read -r entry; do
+			printf 'F %s %s\n' "$entry" "$(file_sha "$root/${entry#./}")"
+		done
+		find . -type l -print | LC_ALL=C sort | while IFS= read -r entry; do
+			printf 'L %s\n' "$entry"
+		done
+	)
+}
+
+# 比较目录快照与基准完全一致；不一致时记录失败并给出差异首行。
+assert_snapshot_equal() {
+	dir=$1
+	expected_snapshot=$2
+	label=$3
+	actual_snapshot=$(dir_snapshot "$dir")
+	if [ "$actual_snapshot" = "$expected_snapshot" ]; then
+		record_pass "$label"
+		return 0
+	fi
+	CASE_OUT=""
+	CASE_ERR=""
+	record_fail "$label（目录内容发生变化）"
+	printf '%s\n' "$actual_snapshot" > "$WORK/actual-snapshot-$CASE_NO.txt"
+	printf '%s\n' "$expected_snapshot" > "$WORK/expected-snapshot-$CASE_NO.txt"
+	diff -u "$WORK/expected-snapshot-$CASE_NO.txt" "$WORK/actual-snapshot-$CASE_NO.txt" | sed -n '1,20p' | sed 's/^/       diff: /'
+	return 1
+}
+
+# 运行预期成功的桩流程；仅用于验证成组发布/备份清理逻辑，不代表真实 DMG 产物。
+run_success() {
+	label=$1
+	shift
+	CASE_NO=$((CASE_NO + 1))
+	CASE_OUT="$WORK/stdout-$CASE_NO"
+	CASE_ERR="$WORK/stderr-$CASE_NO"
+	"$@" >"$CASE_OUT" 2>"$CASE_ERR"
+	code=$?
+	if [ "$code" -ne 0 ]; then
+		record_fail "$label（期望退出 0，实际 $code）"
+		return 1
+	fi
+	return 0
+}
+
 BIN_OK="$WORK/bin-ok"
 make_fixture_bin "$BIN_OK"
+DMG_NAME="Runba-1.0.0-macos-arm64.dmg"
+SHA_NAME="$DMG_NAME.sha256"
+MANIFEST_NAME="Runba-1.0.0-macos-arm64.manifest.json"
+if [ ! -d "$ICON_SOURCE_DIR" ]; then
+	printf '[FAIL] 找不到只读图标源目录：%s\n' "$ICON_SOURCE_DIR" >&2
+	exit 2
+fi
+ICON_HASH_BEFORE=""
+for size in 16 32 48 64 128 256 512; do
+	icon_path="$ICON_SOURCE_DIR/runba-$size.png"
+	if [ ! -f "$icon_path" ]; then
+		printf '[FAIL] 缺少图标源：%s\n' "$icon_path" >&2
+		exit 2
+	fi
+	ICON_HASH_BEFORE="$ICON_HASH_BEFORE $(file_sha "$icon_path")"
+done
 
 # 1. 参数数量/路径/版本/架构契约错误均返回 2，且不创建 OutDir。
 check_failure "无参数返回用法错误" 2 "需要 4 个参数" bash "$PACKAGE_SH"
@@ -153,6 +235,39 @@ make_fixture_bin "$BIN_NOEXEC"
 chmod 0644 "$BIN_NOEXEC/runba-plugin-host"
 check_failure "不可执行二进制被拒绝" 1 "输入二进制不可执行" bash "$PACKAGE_SH" "$BIN_NOEXEC" "$WORK/out-noexec" 1.0.0 arm64
 assert_out_clean "$WORK/out-noexec" "不可执行二进制不创建输出目录"
+
+# 2b. 图标源严格检查：缺少仓库只读图标源时拒绝，且不创建 OutDir。
+NO_ICON_ROOT="$WORK/no-icons"
+mkdir -p "$NO_ICON_ROOT/packaging/macos"
+cp "$PACKAGE_SH" "$NO_ICON_ROOT/packaging/macos/package.sh"
+cp "$SCRIPT_DIR/../Info.plist.in" "$NO_ICON_ROOT/packaging/macos/Info.plist.in"
+check_failure "缺少只读图标源被拒绝" 1 "缺少图标源" \
+	bash "$NO_ICON_ROOT/packaging/macos/package.sh" "$BIN_OK" "$WORK/out-noicon" 1.0.0 arm64
+assert_out_clean "$WORK/out-noicon" "缺少图标源不创建输出目录"
+
+# 2c. 非预期目标预检：三个最终文件名位置若是目录/符号链接，在改动任何文件前拒绝。
+OUT_BAD_DIR="$WORK/out-bad-dir"
+mkdir -p "$OUT_BAD_DIR/Runba-1.0.0-macos-arm64.dmg"
+printf 'unrelated-dir\n' > "$OUT_BAD_DIR/keep.txt"
+SNAP_BAD_DIR=$(dir_snapshot "$OUT_BAD_DIR")
+check_failure "OutDir 目标为目录时拒绝非预期目标" 1 "拒绝非预期目标" \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_BAD_DIR" 1.0.0 arm64
+assert_snapshot_equal "$OUT_BAD_DIR" "$SNAP_BAD_DIR" "拒绝目录目标且未改动无关内容"
+
+OUT_BAD_LINK="$WORK/out-bad-link"
+mkdir -p "$OUT_BAD_LINK"
+printf 'symlink-sentinel\n' > "$WORK/link-target.txt"
+ln -s "$WORK/link-target.txt" "$OUT_BAD_LINK/Runba-1.0.0-macos-arm64.dmg.sha256"
+printf 'unrelated-link\n' > "$OUT_BAD_LINK/keep.txt"
+check_failure "OutDir 目标为符号链接时拒绝非预期目标" 1 "拒绝非预期目标" \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_BAD_LINK" 1.0.0 arm64
+if [ -L "$OUT_BAD_LINK/Runba-1.0.0-macos-arm64.dmg.sha256" ] && [ "$(cat "$OUT_BAD_LINK/keep.txt")" = "unrelated-link" ] && [ "$(cat "$WORK/link-target.txt")" = "symlink-sentinel" ]; then
+	record_pass "拒绝符号链接目标且未改动链接/无关文件"
+else
+	CASE_OUT=""
+	CASE_ERR=""
+	record_fail "符号链接目标被改写或无关文件变化"
+fi
 
 # 3. 正式发行门禁配置不完整时统一 exit 2，绝不因为无密钥而降级为 local-test。
 check_failure "仅 RUNBA_MACOS_RELEASE=1 被拒绝" 2 "缺少 RUNBA_MACOS_SIGN_IDENTITY" \
@@ -237,6 +352,7 @@ if [ "${1:-}" = "-extract" ]; then
 	key=${2:-}
 	case "$key" in
 		CFBundleExecutable) printf 'runba\n' ;;
+		CFBundleIconFile) printf 'AppIcon\n' ;;
 		CFBundleIdentifier) printf 'dev.runba.app\n' ;;
 		CFBundleShortVersionString|CFBundleVersion) printf '%s\n' "${FAKE_PLIST_VERSION:-1.0.0}" ;;
 		LSMinimumSystemVersion) printf '11.0\n' ;;
@@ -261,9 +377,101 @@ exit 0
 SHIM
 cat > "$SHIMS/ditto" <<'SHIM'
 #!/usr/bin/env bash
+zip_mode=0
+for arg in "$@"; do
+	if [ "$arg" = "-c" ]; then zip_mode=1; fi
+done
+if [ "$zip_mode" = "1" ]; then
+	out=""
+	for arg in "$@"; do out=$arg; done
+	printf 'fake-notary-zip\n' > "$out"
+	exit 0
+fi
+prev=""
+last=""
+for arg in "$@"; do
+	prev=$last
+	last=$arg
+done
+cp -R "$prev" "$last"
+SHIM
+cat > "$SHIMS/sips" <<'SHIM'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-g" ]; then
+	path=""
+	for arg in "$@"; do path=$arg; done
+	base=${path##*/}
+	size=$(printf '%s' "$base" | sed -n 's/^runba-\([0-9][0-9]*\)\.png$/\1/p')
+	if [ -z "$size" ]; then
+		printf 'fake sips unknown icon: %s\n' "$path" >&2
+		exit 1
+	fi
+	width=$size
+	if [ -n "${FAKE_SIPS_WRONG_DIM:-}" ] && [ "$size" = "512" ]; then
+		width=511
+	fi
+	printf '%s\n' "$path"
+	printf '  pixelWidth: %s\n' "$width"
+	printf '  pixelHeight: %s\n' "$size"
+	exit 0
+fi
+if [ "${1:-}" = "-z" ]; then
+	if [ "$#" -lt 6 ] || [ "${5:-}" != "--out" ]; then
+		printf 'fake sips unexpected args\n' >&2
+		exit 1
+	fi
+	cp "$4" "$6"
+	exit 0
+fi
+printf 'fake sips unsupported args\n' >&2
+exit 1
+SHIM
+cat > "$SHIMS/iconutil" <<'SHIM'
+#!/usr/bin/env bash
 out=""
-for arg in "$@"; do out=$arg; done
-printf 'fake-notary-zip\n' > "$out"
+prev=""
+for arg in "$@"; do
+	if [ "$prev" = "-o" ]; then out=$arg; fi
+	if [ "$arg" = "-o" ]; then prev="-o"; else prev=""; fi
+done
+if [ -z "$out" ]; then
+	printf 'fake iconutil missing -o\n' >&2
+	exit 1
+fi
+if [ -n "${FAKE_ICONUTIL_BAD:-}" ]; then
+	printf 'bad!' > "$out"
+	exit 0
+fi
+printf 'icns' > "$out"
+printf 'fake-icns-payload\n' >> "$out"
+if [ -n "${FAKE_ICONUTIL_EXTRA:-}" ]; then
+	printf 'unexpected\n' > "$(dirname "$out")/unexpected.txt"
+fi
+exit 0
+SHIM
+cat > "$SHIMS/mv" <<'SHIM'
+#!/usr/bin/env bash
+prev=""
+last=""
+for arg in "$@"; do
+	prev=$last
+	last=$arg
+done
+if [ -n "${FAKE_MV_FAIL_BASENAME:-}" ] && [ "$(basename "$last")" = "$FAKE_MV_FAIL_BASENAME" ] && [ "$(dirname "$last")" = "${FAKE_MV_OUT_DIR:-}" ]; then
+	if [ -n "${FAKE_MV_MARKER:-}" ] && [ ! -e "$FAKE_MV_MARKER" ]; then
+		: > "$FAKE_MV_MARKER"
+		printf 'fake mv failure\n' >&2
+		exit 1
+	fi
+fi
+if [ -x /usr/bin/mv ]; then
+	exec /usr/bin/mv "$@"
+fi
+if [ -x /bin/mv ]; then
+	exec /bin/mv "$@"
+fi
+printf 'real mv unavailable\n' >&2
+exit 127
 SHIM
 cat > "$SHIMS/hdiutil" <<'SHIM'
 #!/usr/bin/env bash
@@ -352,6 +560,107 @@ check_failure "桩环境：Gatekeeper spctl 拒绝必须失败且不产出正式
 	RUNBA_MACOS_NOTARY_PROFILE="fake-profile" \
 	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-spctl" 1.0.0 arm64
 assert_out_clean "$WORK/out-stub-spctl" "Gatekeeper 拒绝后清理暂存且不提升产物"
+
+# 7. 图标派生与资源严格检查（仍为隔离桩工具，不代表真实 iconutil/sips 结果）。
+check_failure "桩环境：图标源像素尺寸不符被拒绝" 1 "图标源尺寸不符" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_SIPS_WRONG_DIM=1 \
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-dim" 1.0.0 arm64
+assert_out_clean "$WORK/out-icon-dim" "图标尺寸不符不创建输出目录"
+
+check_failure "桩环境：AppIcon.icns 文件头异常被拒绝" 1 "AppIcon.icns 文件头无效" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_ICONUTIL_BAD=1 \
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-bad" 1.0.0 arm64
+assert_out_clean "$WORK/out-icon-bad" "坏 icns 失败后清理暂存"
+
+check_failure "桩环境：Resources 额外文件被拒绝" 1 "应用包文件集合不符合最小布局" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_ICONUTIL_EXTRA=1 \
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-extra" 1.0.0 arm64
+assert_out_clean "$WORK/out-icon-extra" "Resources 额外文件失败后清理暂存"
+
+# 8. 成组发布：成功替换旧三件套并保留无关文件；每次产物均为桩文件，不是真实 DMG。
+OUT_PUBLISH="$WORK/out-publish"
+mkdir -p "$OUT_PUBLISH/sub"
+printf 'old-dmg\n' > "$OUT_PUBLISH/$DMG_NAME"
+printf 'old-sha\n' > "$OUT_PUBLISH/$SHA_NAME"
+printf 'old-manifest\n' > "$OUT_PUBLISH/$MANIFEST_NAME"
+printf 'keep-root\n' > "$OUT_PUBLISH/keep.txt"
+printf 'keep-sub\n' > "$OUT_PUBLISH/sub/keep2.txt"
+if run_success "桩环境：成组发布成功" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_PUBLISH" 1.0.0 arm64; then
+	pub_ok=1
+	if [ "$(cat "$OUT_PUBLISH/$DMG_NAME")" = "fake-dmg" ] && [ "$(cat "$OUT_PUBLISH/keep.txt")" = "keep-root" ] && [ "$(cat "$OUT_PUBLISH/sub/keep2.txt")" = "keep-sub" ]; then :; else pub_ok=0; fi
+	if grep -Fq '"mode": "local-test"' "$OUT_PUBLISH/$MANIFEST_NAME" && grep -Fq '"formalRelease": false' "$OUT_PUBLISH/$MANIFEST_NAME"; then :; else pub_ok=0; fi
+	if (cd "$OUT_PUBLISH" && if command -v shasum >/dev/null 2>&1; then shasum -a 256 -c "$SHA_NAME" >/dev/null; else sha256sum -c "$SHA_NAME" >/dev/null; fi); then :; else pub_ok=0; fi
+	entries=$(ls -A "$OUT_PUBLISH" | LC_ALL=C sort | tr '\n' ' ')
+	expected_entries=$(printf '%s\n' "$DMG_NAME" "$MANIFEST_NAME" "$SHA_NAME" keep.txt sub | LC_ALL=C sort | tr '\n' ' ')
+	if [ "$entries" = "$expected_entries" ]; then :; else pub_ok=0; fi
+	if [ "$pub_ok" = "1" ]; then
+		record_pass "桩环境：成组替换三件产物并保留无关文件/目录"
+	else
+		record_fail "桩环境：成组发布后内容、校验或无关文件不符合预期"
+	fi
+fi
+
+# 9. 注入发布中途失败：旧三件套逐字节恢复，无关文件保持，暂存清理；仅为桩测试。
+make_old_out() {
+	dir=$1
+	mkdir -p "$dir/notes"
+	printf 'old-dmg-content\n' > "$dir/$DMG_NAME"
+	printf 'old-sha-content\n' > "$dir/$SHA_NAME"
+	printf 'old-manifest-content\n' > "$dir/$MANIFEST_NAME"
+	printf 'unrelated-root\n' > "$dir/keep.txt"
+	printf 'unrelated-note\n' > "$dir/notes/keep2.txt"
+}
+
+OUT_RB_SHA="$WORK/out-rollback-sha"
+make_old_out "$OUT_RB_SHA"
+SNAP_RB_SHA=$(dir_snapshot "$OUT_RB_SHA")
+check_failure "桩环境：发布到校验文件时注入失败并恢复旧版" 1 "写入最终产物失败" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_MV_FAIL_BASENAME="$SHA_NAME" \
+	FAKE_MV_OUT_DIR="$OUT_RB_SHA" FAKE_MV_MARKER="$WORK/mv-rb-sha.marker" \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_SHA" 1.0.0 arm64
+if grep -Fq "已恢复旧版产物组" "$WORK/stderr-$CASE_NO"; then
+	record_pass "中途失败输出回滚完成日志"
+else
+	CASE_OUT=""
+	CASE_ERR=""
+	record_fail "中途失败缺少回滚完成日志"
+fi
+assert_snapshot_equal "$OUT_RB_SHA" "$SNAP_RB_SHA" "校验文件注入失败后旧版与无关文件完全恢复"
+
+OUT_RB_MANIFEST="$WORK/out-rollback-manifest"
+make_old_out "$OUT_RB_MANIFEST"
+SNAP_RB_MANIFEST=$(dir_snapshot "$OUT_RB_MANIFEST")
+check_failure "桩环境：发布到清单时注入失败并恢复旧版" 1 "写入最终产物失败" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_MV_FAIL_BASENAME="$MANIFEST_NAME" \
+	FAKE_MV_OUT_DIR="$OUT_RB_MANIFEST" FAKE_MV_MARKER="$WORK/mv-rb-manifest.marker" \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_MANIFEST" 1.0.0 arm64
+assert_snapshot_equal "$OUT_RB_MANIFEST" "$SNAP_RB_MANIFEST" "清单注入失败后旧版与无关文件完全恢复"
+
+OUT_RB_NEW="$WORK/out-rollback-new"
+mkdir -p "$OUT_RB_NEW"
+printf 'unrelated-only\n' > "$OUT_RB_NEW/keep.txt"
+SNAP_RB_NEW=$(dir_snapshot "$OUT_RB_NEW")
+check_failure "桩环境：无旧产物时注入失败清理半成品" 1 "写入最终产物失败" \
+	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_MV_FAIL_BASENAME="$SHA_NAME" \
+	FAKE_MV_OUT_DIR="$OUT_RB_NEW" FAKE_MV_MARKER="$WORK/mv-rb-new.marker" \
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_NEW" 1.0.0 arm64
+assert_snapshot_equal "$OUT_RB_NEW" "$SNAP_RB_NEW" "无旧版回滚清除已提升半成品并保留无关文件"
+
+# 10. 只读图标源在整个测试与打包脚本执行后保持原字节不变。
+ICON_HASH_AFTER=""
+for size in 16 32 48 64 128 256 512; do
+	icon_path="$ICON_SOURCE_DIR/runba-$size.png"
+	ICON_HASH_AFTER="$ICON_HASH_AFTER $(file_sha "$icon_path")"
+done
+if [ "$ICON_HASH_BEFORE" = "$ICON_HASH_AFTER" ]; then
+	record_pass "packaging/linux/icons 图标源只读未改写"
+else
+	CASE_OUT=""
+	CASE_ERR=""
+	record_fail "图标源被改写"
+fi
 
 printf '\n[p24m-tests] 通过 %s 项，失败 %s 项\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
