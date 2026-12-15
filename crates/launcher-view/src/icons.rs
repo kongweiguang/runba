@@ -8,7 +8,7 @@
 //! `text_color` 着色；卡片底色与选中底仍由 GPUI 原生样式绘制。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gpui_kit::{Image, ImageFormat};
 
@@ -94,9 +94,31 @@ pub fn cached_empty_art(dark: bool) -> Arc<Image> {
         .clone()
 }
 
-/// 由宿主提供的 PNG 字节构造 GPUI 图片；相同字节得到相同图片 ID，可命中资产缓存。
+/// 由宿主提供的 PNG 字节构造 GPUI 图片，并按字节 Arc 标识复用 `Image`。
+///
+/// 视图每帧重建元素时若重复克隆/哈希整张 PNG，会在长图标列表下放大 UI 线程开销；
+/// 这里用 Weak 绑定原字节生命周期，只在同一份宿主字节仍存活时命中，避免指针复用误用，
+/// 并在规模超限时清理已失效条目，不长期持有已卸载应用的图标字节。
 pub fn custom_png_image(bytes: &Arc<[u8]>) -> Arc<Image> {
-    Arc::new(Image::from_bytes(ImageFormat::Png, bytes.as_ref().to_vec()))
+    type CustomImageCache = HashMap<usize, (Weak<[u8]>, Arc<Image>)>;
+    static CACHE: OnceLock<Mutex<CustomImageCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = bytes.as_ptr() as usize;
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 每次调用都按原字节 Weak 回收已失效条目，避免应用被移除/刷新替换图标后仍长期
+    // 强持有对应解码 Image；条目数等于当前仍存活的宿主图标字节数，不再依赖 512 阈值。
+    guard.retain(|_, (weak, _)| weak.strong_count() > 0);
+    if let Some((existing, image)) = guard.get(&key)
+        && let Some(existing) = existing.upgrade()
+        && Arc::ptr_eq(&existing, bytes)
+    {
+        return image.clone();
+    }
+    let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.as_ref().to_vec()));
+    guard.insert(key, (Arc::downgrade(bytes), image.clone()));
+    image
 }
 
 /// 生成带统一描边属性的 24px 线性界面 SVG，供 GPUI `svg().data()` 渲染。
@@ -188,6 +210,10 @@ mod tests {
         let image = cached_icon_image("calculator");
         let again = cached_icon_image("calculator");
         assert_eq!(image.id(), again.id());
+        let bytes: Arc<[u8]> = Arc::from(icon_png("calculator").unwrap_or_default());
+        let custom = custom_png_image(&bytes);
+        let custom_again = custom_png_image(&bytes);
+        assert!(Arc::ptr_eq(&custom, &custom_again));
         assert!(mono_svg("close").starts_with("<svg"));
     }
 }

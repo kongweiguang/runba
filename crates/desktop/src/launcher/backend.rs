@@ -97,7 +97,11 @@ pub(super) enum UiMessage {
     IconLoaded {
         item_id: String,
         icon: Option<IconSpec>,
+        /// 发起请求时分配的图标代次；刷新/重载后旧任务结果必须被丢弃。
+        generation: u64,
     },
+    /// 周期索引无变化时的轻量唤醒：只重试此前暂时失败的图标，不重建视图。
+    RetryFailedIcons,
     LaunchFinished {
         item_id: String,
         query: String,
@@ -834,7 +838,12 @@ async fn initialize_services(
     let index_paths = paths.clone();
     let open_config = index_config.clone();
     let index_result = handle
-        .spawn_blocking(move || AppIndex::open(index_paths, open_config))
+        .spawn_blocking(move || {
+            let (index, report) = AppIndex::open(index_paths, open_config)?;
+            // 打开旧快照时同时清理不再被引用的旧版/失效图标缓存，避免无条目变化时永久残留。
+            let _ = index.prune_icon_cache();
+            Ok::<_, IndexError>((index, report))
+        })
         .await
         .map_err(|error| ("index", format!("应用索引后台任务异常终止：{error}")))?;
     let (index, report) = index_result.map_err(|error| {
@@ -882,7 +891,11 @@ pub(super) struct LauncherBackend {
     engine: Option<Arc<RwLock<SearchEngine>>>,
     catalog: HashMap<String, LauncherItem>,
     loaded_icons: HashMap<String, IconSpec>,
-    icon_requested: HashSet<String>,
+    /// 在途图标请求代次；值变化/移除使旧后台结果失效，成功或失败后移除。
+    icon_requested: HashMap<String, u64>,
+    /// 暂时加载失败、等待下一次搜索/刷新重试的条目；不阻塞当前兜底显示。
+    icon_failed: HashSet<String>,
+    next_icon_generation: u64,
     context_matches: Vec<LauncherItem>,
     current_context: Option<LauncherContext>,
     plugin_commands: HashMap<String, PluginCommand>,
@@ -962,7 +975,9 @@ impl LauncherBackend {
             engine: None,
             catalog: HashMap::new(),
             loaded_icons: HashMap::new(),
-            icon_requested: HashSet::new(),
+            icon_requested: HashMap::new(),
+            icon_failed: HashSet::new(),
+            next_icon_generation: 0,
             context_matches: Vec::new(),
             current_context: None,
             plugin_commands: HashMap::new(),
@@ -1445,6 +1460,7 @@ impl LauncherBackend {
         self.catalog.clear();
         self.loaded_icons.clear();
         self.icon_requested.clear();
+        self.icon_failed.clear();
         self.context_matches.clear();
         self.current_context = None;
         self.plugin_commands.clear();
@@ -1578,11 +1594,12 @@ impl LauncherBackend {
             self.catalog.remove(id);
             self.loaded_icons.remove(id);
             self.icon_requested.remove(id);
+            self.icon_failed.remove(id);
         }
         for command in &plugin_commands {
             self.catalog
                 .insert(command.item.id.clone(), command.item.clone());
-            self.icon_requested.insert(command.item.id.clone());
+            self.icon_requested.insert(command.item.id.clone(), 0);
         }
         for (command, _) in &custom_commands {
             self.catalog
@@ -1709,7 +1726,8 @@ impl LauncherBackend {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.replace_apps(filtered.iter());
             }
-            self.icon_requested.retain(|id| !id.starts_with("app:"));
+            self.icon_requested.retain(|id, _| !id.starts_with("app:"));
+            self.icon_failed.retain(|id| !id.starts_with("app:"));
             self.rebuild_catalog();
         }
         self.current_search = None;
@@ -1827,7 +1845,8 @@ impl LauncherBackend {
             guard.replace_apps(filtered.iter());
         }
         self.loaded_icons.retain(|id, _| !id.starts_with("app:"));
-        self.icon_requested.retain(|id| !id.starts_with("app:"));
+        self.icon_requested.retain(|id, _| !id.starts_with("app:"));
+        self.icon_failed.retain(|id| !id.starts_with("app:"));
         self.rebuild_catalog();
         self.current_search = None;
         self.rebuild_and_push_data();
@@ -1882,6 +1901,8 @@ impl LauncherBackend {
     }
 
     /// 通过 P07 `load_icon` 在共享阻塞池按需读取图标；只缓存 PNG 字节，其余回退占位。
+    /// 每次请求带单调代次，刷新/重载后的旧结果因代次不匹配被丢弃；失败请求移除在途标记并
+    /// 记入可重试集合，让后续搜索/刷新能恢复而非永久停留在通用占位。
     fn request_icons(&mut self, ids: Vec<String>) {
         let Some(index) = self.index.clone() else {
             return;
@@ -1892,15 +1913,18 @@ impl LauncherBackend {
                 continue;
             };
             if app_id.is_empty()
-                || self.icon_requested.contains(&id)
+                || self.icon_requested.contains_key(&id)
                 || self.loaded_icons.contains_key(&id)
             {
                 continue;
             }
-            self.icon_requested.insert(id.clone());
-            newly_requested.push((id, AppId(app_id)));
+            self.next_icon_generation = self.next_icon_generation.wrapping_add(1).max(1);
+            let generation = self.next_icon_generation;
+            self.icon_requested.insert(id.clone(), generation);
+            self.icon_failed.remove(&id);
+            newly_requested.push((id, AppId(app_id), generation));
         }
-        for (item_id, app_id) in newly_requested {
+        for (item_id, app_id, generation) in newly_requested {
             let index = Arc::clone(&index);
             let queue = self.queue.clone();
             self.handle.spawn_blocking(move || {
@@ -1916,7 +1940,14 @@ impl LauncherBackend {
                     }
                     _ => None,
                 };
-                send_message(&queue, UiMessage::IconLoaded { item_id, icon });
+                send_message(
+                    &queue,
+                    UiMessage::IconLoaded {
+                        item_id,
+                        icon,
+                        generation,
+                    },
+                );
             });
         }
     }
@@ -2523,6 +2554,7 @@ impl LauncherBackend {
         self.catalog.remove(item_id);
         self.loaded_icons.remove(item_id);
         self.icon_requested.remove(item_id);
+        self.icon_failed.remove(item_id);
         if let Some(search) = self.current_search.as_mut() {
             search.results.retain(|hit| hit.item.id != item_id);
             search.matches.retain(|item| item.id != item_id);
@@ -2601,7 +2633,9 @@ impl LauncherBackend {
         let interval = self.refresh_interval;
         let handle = self.handle.clone();
         let task = handle.spawn(async move {
-            let mut refresh_now = false;
+            // 启动时窗口已可见则立即在后台做一次增量刷新：让旧快照中的 Store
+            // 图标来源、新版快捷方式字段与失效缓存尽快修正，而不必等首个周期。
+            let mut refresh_now = visible.load(Ordering::SeqCst);
             loop {
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -2643,7 +2677,11 @@ impl LauncherBackend {
                 }
                 let result = match refresh_result {
                     Ok(Ok(Some(report))) => Some(Ok(report)),
-                    Ok(Ok(None)) => None,
+                    Ok(Ok(None)) => {
+                        // 索引没有变化也要给暂时失败的图标一次重试机会，不重建整页。
+                        send_message(&queue, UiMessage::RetryFailedIcons);
+                        None
+                    }
                     Ok(Err(error)) => Some(Err(error)),
                     Err(_) => Some(Err(IndexError::new(
                         IndexErrorKind::Io,
@@ -2748,8 +2786,25 @@ impl LauncherBackend {
                     self.push_update(ViewUpdate::Search(converted));
                 }
             }
-            UiMessage::IconLoaded { item_id, icon } => {
+            UiMessage::IconLoaded {
+                item_id,
+                icon,
+                generation,
+            } => {
+                // 代次校验先于所有写入：刷新/更新/重载或重新发起请求后到达的旧结果一律丢弃。
+                if self.icon_requested.get(&item_id).copied() != Some(generation) {
+                    return;
+                }
+                self.icon_requested.remove(&item_id);
+                // 刷新/忽略规则可能已移除条目；迟到图标不能重新写回已不存在的目录项。
+                if !self.catalog.contains_key(&item_id) {
+                    self.loaded_icons.remove(&item_id);
+                    self.icon_failed.remove(&item_id);
+                    return;
+                }
+                let mut changed = false;
                 if let Some(icon) = icon {
+                    self.icon_failed.remove(&item_id);
                     self.loaded_icons.insert(item_id.clone(), icon.clone());
                     if let Some(item) = self.catalog.get_mut(&item_id) {
                         item.icon = icon;
@@ -2759,8 +2814,21 @@ impl LauncherBackend {
                         let updated = search.clone();
                         self.push_update(ViewUpdate::Search(updated));
                     }
+                    changed = true;
+                } else {
+                    // 暂时失败不重建页面避免抖动，但清除在途标记并记入重试集合；
+                    // 下一次搜索、手动重扫或周期刷新都会重新尝试。
+                    self.icon_failed.insert(item_id);
                 }
-                self.rebuild_and_push_data();
+                if changed {
+                    self.rebuild_and_push_data();
+                }
+            }
+            UiMessage::RetryFailedIcons => {
+                if !self.icon_failed.is_empty() {
+                    let failed: Vec<String> = self.icon_failed.drain().collect();
+                    self.request_icons(failed);
+                }
             }
             UiMessage::LaunchFinished {
                 item_id,
@@ -3003,11 +3071,13 @@ impl LauncherBackend {
                         self.catalog.remove(id);
                         self.loaded_icons.remove(id);
                         self.icon_requested.remove(id);
+                        self.icon_failed.remove(id);
                     }
                 }
                 for id in &updated_ids {
                     self.loaded_icons.remove(id);
                     self.icon_requested.remove(id);
+                    self.icon_failed.remove(id);
                 }
                 if state_changed {
                     self.persist_state();
@@ -3560,6 +3630,261 @@ mod tests {
         drop(backend);
         let shutdown = host.shutdown();
         assert!(shutdown.is_ok(), "宿主有序退出失败");
+    }
+
+    /// 用单帧 PNG 包装成最小 ICO，供后端隔离回归覆盖 `.ico` 解码与异步回填。
+    #[cfg(windows)]
+    fn ico_from_png(png: &[u8]) -> Vec<u8> {
+        let mut ico = vec![0u8, 0, 1, 0, 1, 0];
+        let mut entry = [0u8; 16];
+        entry[6..8].copy_from_slice(&32u16.to_le_bytes());
+        entry[8..12].copy_from_slice(&(png.len() as u32).to_le_bytes());
+        entry[12..16].copy_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&entry);
+        ico.extend_from_slice(png);
+        ico
+    }
+
+    /// 暂时失败的图标不能被永久当作占位：修复来源后再次搜索应重新请求成功；
+    /// 同时验证无对应代次的旧异步结果即使携带图标也不会覆盖当前结果。
+    #[cfg(windows)]
+    #[test]
+    fn transient_icon_failure_retries_and_stale_generation_is_ignored() {
+        let root = TestRoot::new("p25-icons-retry-stale");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let icon_file = root.root.join("retry.png");
+        fs::write(&icon_file, b"not-a-png").expect("写入损坏图标源");
+        let fixture = create_app_fixture(
+            &apps,
+            &root.root,
+            "Retry Tool",
+            "Retry Tool",
+            "--list",
+            &icon_file,
+        );
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths, apps);
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+        ));
+        let item_id = backend
+            .catalog()
+            .iter()
+            .find(|(_, item)| item.title == "Retry Tool")
+            .map(|(id, _)| id.clone())
+            .expect("应用已发现");
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| backend.icon_requested.is_empty()
+                    && backend.icon_failed.contains(&item_id)
+                    && matches!(
+                        backend.catalog().get(&item_id).map(|item| &item.icon),
+                        Some(IconSpec::Named(name)) if name == "file"
+                    )
+            ),
+            "首次失败应进入重试集合且仍显示兜底"
+        );
+        fs::write(&icon_file, TEST_ICON_PNG).expect("修复图标源");
+        backend.handle_message(UiMessage::RetryFailedIcons, &mut shell);
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| matches!(
+                    backend.catalog().get(&item_id).map(|item| &item.icon),
+                    Some(IconSpec::Png(bytes)) if bytes.as_ref() == TEST_ICON_PNG
+                )
+            ),
+            "周期重试唤醒后必须重新请求并拿到真实图标"
+        );
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "retry".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| {
+                    backend.current_search().is_some_and(|search| {
+                    search.results.iter().any(|hit| {
+                        hit.item.id == item_id
+                            && matches!(&hit.item.icon, IconSpec::Png(bytes) if bytes.as_ref() == TEST_ICON_PNG)
+                    })
+                })
+                }
+            ),
+            "重试成功后搜索结果也必须拿到真实图标"
+        );
+        // 迟到旧代次（错误代次）即使携带另一张图也不能覆盖当前真实图标。
+        backend.handle_message(
+            UiMessage::IconLoaded {
+                item_id: item_id.clone(),
+                icon: Some(IconSpec::Png(
+                    include_bytes!("../../../launcher-view/assets/icons/chrome.png")
+                        .to_vec()
+                        .into(),
+                )),
+                generation: 0,
+            },
+            &mut shell,
+        );
+        backend.handle_message(
+            UiMessage::IconLoaded {
+                item_id: item_id.clone(),
+                icon: None,
+                generation: 0,
+            },
+            &mut shell,
+        );
+        assert!(
+            matches!(
+                backend.catalog().get(&item_id).map(|item| &item.icon),
+                Some(IconSpec::Png(bytes)) if bytes.as_ref() == TEST_ICON_PNG
+            ),
+            "无匹配代次的迟到消息不得覆盖图标"
+        );
+        let _ = fixture;
+        stop_backend(backend, host);
+    }
+
+    /// 手动重新扫描即使索引条目没有变化，也必须清除此前图标失败的在途标记并
+    /// 重新请求成功，不能继续停留在通用占位直到重启。
+    #[cfg(windows)]
+    #[test]
+    fn manual_rescan_retries_failed_icon_without_entry_changes() {
+        let root = TestRoot::new("p25-icons-rescan-retry");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let icon_file = root.root.join("rescan.png");
+        fs::write(&icon_file, b"bad").expect("写入损坏图标源");
+        let fixture = create_app_fixture(
+            &apps,
+            &root.root,
+            "Rescan Tool",
+            "Rescan Tool",
+            "--list",
+            &icon_file,
+        );
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths, apps);
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+        ));
+        let item_id = backend
+            .catalog()
+            .iter()
+            .find(|(_, item)| item.title == "Rescan Tool")
+            .map(|(id, _)| id.clone())
+            .expect("应用已发现");
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.icon_requested.is_empty() && backend.icon_failed.contains(&item_id)
+        ));
+        fs::write(&icon_file, TEST_ICON_PNG).expect("修复图标源");
+        backend.handle_event(
+            LauncherEvent::RescanRequested {
+                failed_item_id: None,
+            },
+            &mut shell,
+        );
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(10),
+                |backend| matches!(
+                    backend.catalog().get(&item_id).map(|item| &item.icon),
+                    Some(IconSpec::Png(bytes)) if bytes.as_ref() == TEST_ICON_PNG
+                )
+            ),
+            "无条目变化的手动重扫仍应重试图标"
+        );
+        let _ = fixture;
+        stop_backend(backend, host);
+    }
+
+    /// `.ico` 图标来源必须在后台解码为 PNG，并通过 IconLoaded 同时更新目录与
+    /// 当前搜索结果；验证异步回调不会让搜索网格继续停留在通用文件占位。
+    #[cfg(windows)]
+    #[test]
+    fn ico_shortcut_icon_arrives_async_in_catalog_and_search() {
+        let root = TestRoot::new("p25-icons-ico-async");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let ico = ico_from_png(TEST_ICON_PNG);
+        let icon_file = root.root.join("real.ico");
+        fs::write(&icon_file, ico).expect("写入隔离 ICO");
+        let fixture = create_app_fixture(
+            &apps, &root.root, "Ico Tool", "Ico Tool", "--list", &icon_file,
+        );
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths, apps);
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+        ));
+        let item_id = backend
+            .catalog()
+            .iter()
+            .find(|(_, item)| item.title == "Ico Tool")
+            .map(|(id, _)| id.clone())
+            .expect("应用已发现");
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend
+                .catalog()
+                .get(&item_id)
+                .is_some_and(|item| matches!(item.icon, IconSpec::Png(_)))
+        ));
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "ico".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.current_search().is_some_and(|search| {
+                search.query == "ico"
+                    && search.results.iter().any(|hit| {
+                        hit.item.id == item_id && matches!(hit.item.icon, IconSpec::Png(_))
+                    })
+            })
+        ));
+        let _ = fixture;
+        stop_backend(backend, host);
     }
 
     /// 真实 P06/P07/P08/P09 数据链路：索引/懒图标、查询取消、别名/固定/历史跨重启、
@@ -5385,7 +5710,9 @@ mod tests {
             engine: None,
             catalog: HashMap::new(),
             loaded_icons: HashMap::new(),
-            icon_requested: HashSet::new(),
+            icon_requested: HashMap::new(),
+            icon_failed: HashSet::new(),
+            next_icon_generation: 0,
             context_matches: Vec::new(),
             current_context: None,
             plugin_commands: HashMap::new(),

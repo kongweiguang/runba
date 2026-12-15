@@ -15,11 +15,11 @@ use std::sync::Arc;
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, ClickEvent, ClipboardItem,
     Context, DragMoveEvent, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle,
-    HoverListenerMode, Hsla, Image, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, img, linear_color_stop,
-    linear_gradient, point, px, rgba, size, svg,
+    HoverListenerMode, Hsla, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, Render, ScrollDelta,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, img,
+    linear_color_stop, linear_gradient, point, px, rgba, size, svg,
 };
 
 use crate::controller::{
@@ -38,9 +38,9 @@ use crate::model::{
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, FIRST_NOTE_HEIGHT, GROUP_GAP,
-    GROUP_HEAD_HEIGHT, ICON_BOX, INSTANT_ROW_HEIGHT, LanguageKind, NOTICE_GAP, NOTICE_HEIGHT,
-    RADIUS_TILE, RADIUS_WINDOW, TOPBAR_HEIGHT, ThemeKind, ThemePalette, display_font, mono_font,
-    ui_font,
+    GROUP_HEAD_HEIGHT, ICON_BOX, ICON_VISIBLE, INSTANT_ROW_HEIGHT, LanguageKind, NOTICE_GAP,
+    NOTICE_HEIGHT, RADIUS_TILE, RADIUS_WINDOW, TOPBAR_HEIGHT, ThemeKind, ThemePalette,
+    display_font, mono_font, ui_font,
 };
 
 /// 透明色；用于未选中格子的透明边框，保持网格几何一致。
@@ -2310,17 +2310,12 @@ impl LauncherView {
                 clear_color()
             })
             .child(icon_el)
-            .child(
-                div()
-                    .w_full()
-                    .line_clamp(if rendered.alias.is_some() { 1 } else { 2 })
-                    .text_align(TextAlign::Center)
-                    .font(ui_font(450.0))
-                    .text_size(px(13.0 * scale))
-                    .line_height(px(16.0 * scale))
-                    .text_color(name_color)
-                    .child(StyledText::new(title).with_runs(runs)),
-            );
+            .child(cell_title_element(
+                StyledText::new(title).with_runs(runs),
+                rendered.alias.is_some(),
+                scale,
+                name_color,
+            ));
         if let Some(alias) = rendered.alias.clone() {
             let alias_runs = cell_alias_runs(&alias, &rendered.alias_highlights, theme, selected);
             cell = cell.child(
@@ -3611,30 +3606,79 @@ fn mono_icon_svg(svg_data: &str, size: f32, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// 绘制条目图标：应用图标使用内嵌 PNG 瓦片（含阴影留白共 46 逻辑像素），
-/// 宿主提供的 PNG 字节走同一 GPUI 图片管线，未知图标回退到中性文件图标。
+/// 绘制条目图标：内嵌原型资产保持 46px 瓦片尺寸；宿主提供的真实应用 PNG
+/// 在 46px 占位内按 38px 可见尺寸居中、保留透明与比例，不额外包裹底色或圆角裁切。
 fn render_item_icon(icon: &crate::model::IconSpec) -> AnyElement {
-    let image: std::sync::Arc<Image> = match icon {
-        crate::model::IconSpec::Named(name) => cached_icon_image(name),
-        crate::model::IconSpec::Png(bytes) => custom_png_image(bytes),
-    };
-    img(ImageSource::Image(image))
-        .w(px(ICON_BOX))
-        .h(px(ICON_BOX))
-        .flex_none()
-        .into_any_element()
+    match icon {
+        crate::model::IconSpec::Named(name) => img(ImageSource::Image(cached_icon_image(name)))
+            .w(px(ICON_BOX))
+            .h(px(ICON_BOX))
+            .flex_none()
+            .into_any_element(),
+        crate::model::IconSpec::Png(bytes) => div()
+            .w(px(ICON_BOX))
+            .h(px(ICON_BOX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .child(
+                img(ImageSource::Image(custom_png_image(bytes)))
+                    .object_fit(ObjectFit::Contain)
+                    .w(px(ICON_VISIBLE))
+                    .h(px(ICON_VISIBLE))
+                    .flex_none(),
+            )
+            .into_any_element(),
+    }
 }
 
-/// 即时结果行左侧 38px 图标：与网格图标共用资产，外围容器负责圆角裁切。
+/// 即时结果行左侧 38px 图标：内嵌资产沿用原瓦片尺寸，真实应用 PNG 按比例
+/// 绘制在 38px 容器内，不叠加额外底色包裹。
 fn render_item_icon_tile(icon: &crate::model::IconSpec) -> AnyElement {
-    let image: std::sync::Arc<Image> = match icon {
-        crate::model::IconSpec::Named(name) => cached_icon_image(name),
-        crate::model::IconSpec::Png(bytes) => custom_png_image(bytes),
-    };
-    img(ImageSource::Image(image))
-        .w(px(44.0))
-        .h(px(44.0))
-        .flex_none()
+    match icon {
+        crate::model::IconSpec::Named(name) => img(ImageSource::Image(cached_icon_image(name)))
+            .w(px(44.0))
+            .h(px(44.0))
+            .flex_none()
+            .into_any_element(),
+        crate::model::IconSpec::Png(bytes) => div()
+            .w(px(ICON_VISIBLE))
+            .h(px(ICON_VISIBLE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .child(
+                img(ImageSource::Image(custom_png_image(bytes)))
+                    .object_fit(ObjectFit::Contain)
+                    .w(px(ICON_VISIBLE))
+                    .h(px(ICON_VISIBLE))
+                    .flex_none(),
+            )
+            .into_any_element(),
+    }
+}
+
+/// 构建网格标题元素：`line_clamp` 只限制行数，必须同时设置 `text_ellipsis` 才会在
+/// 第二行按容器宽度截断并追加省略号；否则剩余尾行会居中溢出并被左右裁掉。
+fn cell_title_element(
+    text: StyledText,
+    has_alias: bool,
+    scale: f32,
+    name_color: Hsla,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .line_clamp(if has_alias { 1 } else { 2 })
+        .text_ellipsis()
+        .text_align(TextAlign::Center)
+        .font(ui_font(450.0))
+        .text_size(px(13.0 * scale))
+        .line_height(px(16.0 * scale))
+        .text_color(name_color)
+        .child(text)
         .into_any_element()
 }
 
@@ -3750,4 +3794,118 @@ fn floor_char_boundary(text: &str, byte: usize) -> usize {
         byte -= 1;
     }
     byte
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TextHighlight;
+    use crate::theme::ThemeKind;
+    use gpui_kit::{TestApp, TextLayout};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// 与网格单元实际标题相同的渲染探针：保留 StyledText 布局引用，待测试帧
+    /// 测量后检查软换行文本是否按宽度截断并带省略号。
+    struct TitleProbe {
+        title: String,
+        highlights: Vec<TextHighlight>,
+        layout: Rc<RefCell<Option<TextLayout>>>,
+    }
+
+    impl Render for TitleProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = ThemePalette::for_kind(ThemeKind::Dark);
+            let runs = cell_title_runs(&self.title, &self.highlights, theme, true);
+            let styled = StyledText::new(self.title.clone()).with_runs(runs);
+            *self.layout.borrow_mut() = Some(styled.layout().clone());
+            div()
+                .w(px(85.0))
+                .child(cell_title_element(styled, false, 1.0, theme.text))
+        }
+    }
+
+    /// 长英文网格标题两行渲染回归：第一行从开头清晰显示，第二行必须按宽度带
+    /// 省略号而不是把剩余整行居中溢出后被左右裁掉；两行都不超过单元格宽度。
+    #[test]
+    fn long_cell_title_wraps_two_lines_with_ellipsis_and_keeps_highlight() {
+        let title = "Openbox Configuration Manager (Ubuntu-22.04)".to_owned();
+        let highlights = vec![TextHighlight::new(8, 13)];
+        let layout = Rc::new(RefCell::new(None));
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| TitleProbe {
+            title: title.clone(),
+            highlights: highlights.clone(),
+            layout: layout.clone(),
+        });
+        window.draw();
+        let measured = layout.borrow().clone().expect("标题已完成布局");
+        let wrapped = measured.wrapped_text();
+        let lines: Vec<&str> = wrapped.split('\n').collect();
+        assert_eq!(lines.len(), 2, "长标题应换为两行：{wrapped:?}");
+        assert!(
+            lines[0].starts_with("Openbox"),
+            "第一行必须从开头清晰显示：{lines:?}"
+        );
+        assert!(
+            !lines[0].starts_with('…') && wrapped.ends_with('…'),
+            "截断只能追加在第二行末尾：{lines:?}"
+        );
+        // Noop 测试文本系统 ASCII 字符宽 13px * 0.6 = 7.8px，85px 宽最多容纳 10 个字符；
+        // 旧实现第二行会保留超长剩余字符串（>10 字符）并被左右裁切。
+        for line in &lines {
+            assert!(
+                line.chars().count() <= 10,
+                "标题行超出 85px 宽度：{line:?} ({wrapped:?})"
+            );
+        }
+        assert!(
+            wrapped.contains("Config") || wrapped.contains("Confi"),
+            "第二行应继续显示开头可容纳字符：{wrapped:?}"
+        );
+        // 高亮 run 仍覆盖原始字节范围并保留命中色，截断由 GPUI 在保留 run 基础上完成。
+        let theme = ThemePalette::for_kind(ThemeKind::Dark);
+        let runs = cell_title_runs(&title, &highlights, theme, true);
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), title.len());
+        let highlight_run = runs
+            .iter()
+            .find(|run| run.len == 13 && run.color == theme.match_color)
+            .expect("命中字符应保留独立暖橙 run");
+        assert_eq!(highlight_run.len, "Configuration".len());
+    }
+
+    /// 带别名时标题限制为单行，省略号同样由 text_ellipsis 触发，不能只裁切
+    /// 行数而保留超宽文本。
+    #[test]
+    fn aliased_cell_title_clamps_to_single_ellipsized_line() {
+        let layout = Rc::new(RefCell::new(None));
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| AliasTitleProbe {
+            layout: layout.clone(),
+        });
+        window.draw();
+        let measured = window
+            .read(|view, _| view.layout.borrow().clone())
+            .expect("别名标题已测量");
+        let wrapped = measured.wrapped_text();
+        assert!(!wrapped.contains('\n'), "别名标题只能一行：{wrapped:?}");
+        assert!(wrapped.ends_with('…'), "单行超宽必须省略号：{wrapped:?}");
+        assert!(wrapped.chars().count() <= 10, "单行超宽被裁切：{wrapped:?}");
+    }
+
+    struct AliasTitleProbe {
+        layout: Rc<RefCell<Option<TextLayout>>>,
+    }
+
+    impl Render for AliasTitleProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = ThemePalette::for_kind(ThemeKind::Dark);
+            let text =
+                StyledText::new("VLC media player - reset preferences and cache files".to_owned());
+            *self.layout.borrow_mut() = Some(text.layout().clone());
+            div()
+                .w(px(85.0))
+                .child(cell_title_element(text, true, 1.0, theme.text))
+        }
+    }
 }

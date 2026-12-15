@@ -15,11 +15,14 @@ runba-infrastructure = { path = "../infrastructure" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "=0.11.3"
+# Windows 图标解码与缓存统一输出压缩 PNG，复用工作区已锁定的 png 0.18.1。
+png = "=0.18.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Registry",
     "Win32_UI_Shell",

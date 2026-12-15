@@ -438,8 +438,60 @@ pub(crate) fn resolve_shortcut_program(
     None
 }
 
+/// 读取 `.url` 互联网快捷方式的 IconFile/IconIndex：资源管理器按该字段显示
+/// 自定义图标，直接解析可避免只拿到通用网页图标或回退为文件兜底。
+fn resolve_url_icon(
+    url_path: &std::path::Path,
+    vars: &BTreeMap<String, String>,
+) -> Option<IconSource> {
+    if !url_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("url"))
+    {
+        return None;
+    }
+    let metadata = fs::metadata(url_path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 64 * 1024 {
+        return None;
+    }
+    let text = fs::read_to_string(url_path).ok()?;
+    let mut icon_file: Option<String> = None;
+    let mut icon_index: Option<i32> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("IconFile") {
+            icon_file = (!value.is_empty()).then(|| value.to_owned());
+        } else if key.eq_ignore_ascii_case("IconIndex")
+            && let Ok(parsed) = value.parse::<i32>()
+        {
+            icon_index = Some(parsed);
+        }
+    }
+    let raw = icon_file?;
+    let expanded = expand_windows_env(&raw, vars);
+    let parent = url_path.parent().map(|dir| dir.to_string_lossy());
+    let candidate = normalize_absolute_path(&expanded, IndexPlatform::Windows).or_else(|| {
+        let parent = parent?;
+        normalize_absolute_path(
+            &format!("{}\\{}", parent.trim_end_matches(['\\', '/']), expanded),
+            IndexPlatform::Windows,
+        )
+    })?;
+    candidate.is_file().then_some(IconSource::File {
+        path: candidate,
+        index: icon_index,
+    })
+}
+
 /// 解析图标位置：图标路径可能相对快捷方式目录或带环境变量；路径不存在时
-/// 回退到目标程序本身，确保有效快捷方式不会因图标缺失而失去图标来源。
+/// 优先读取 `.url` 的 IconFile，再回退到目标程序本身，确保有效快捷方式不会
+/// 因图标缺失而失去图标来源。
 fn resolve_shortcut_icon(
     data: &ShortcutData,
     program: &std::path::Path,
@@ -470,6 +522,9 @@ fn resolve_shortcut_icon(
         {
             return Some(IconSource::File { path, index });
         }
+    }
+    if let Some(url_icon) = resolve_url_icon(program, vars) {
+        return Some(url_icon);
     }
     Some(IconSource::File {
         path: program.to_path_buf(),
@@ -704,5 +759,52 @@ mod tests {
             other => panic!("不期望的启动目标：{other:?}"),
         }
         assert!(matches!(candidate.icon, Some(IconSource::File { .. })));
+    }
+
+    /// `.url` 快捷方式应解析 IconFile/IconIndex 指向真实系统图标文件，
+    /// 缺失或非法 IconFile 时回退到 `.url` 自身交给 Shell 获取系统图标。
+    #[cfg(windows)]
+    #[test]
+    fn resolves_url_icon_file_and_falls_back_to_url_target() {
+        let env = TestEnv::new("p07-url-icon");
+        let icon_dir = env.root().join("icons");
+        std::fs::create_dir_all(&icon_dir).expect("创建图标目录");
+        let icon_path = icon_dir.join("site.ico");
+        std::fs::write(&icon_path, b"placeholder ico").expect("写图标占位");
+        let url_path = env.root().join("Site.url");
+        let content = format!(
+            "[InternetShortcut]\r\nURL=https://example.invalid\r\nIconFile={}\r\nIconIndex=2\r\n",
+            icon_path.display()
+        );
+        std::fs::write(&url_path, content).expect("写 .url");
+        let vars = BTreeMap::new();
+        let icon = resolve_url_icon(&url_path, &vars).expect("应解析 IconFile");
+        assert_eq!(
+            icon,
+            IconSource::File {
+                path: icon_path.clone(),
+                index: Some(2),
+            }
+        );
+        let missing_url = env.root().join("Missing.url");
+        std::fs::write(
+            &missing_url,
+            "[InternetShortcut]\r\nURL=https://example.invalid\r\nIconFile=C:\\missing\\no.ico\r\n",
+        )
+        .expect("写缺失图标 .url");
+        assert!(resolve_url_icon(&missing_url, &vars).is_none());
+        let lnk_path = env.root().join("Link.lnk");
+        let data = ShortcutData {
+            icon_location: None,
+            ..ShortcutData::default()
+        };
+        let resolved = resolve_shortcut_icon(&data, &url_path, &lnk_path, &vars).expect("回退");
+        assert_eq!(
+            resolved,
+            IconSource::File {
+                path: icon_path,
+                index: Some(2),
+            }
+        );
     }
 }
