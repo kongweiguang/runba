@@ -204,17 +204,21 @@ impl HostShell for UnixHostShell {
     fn take_item_triggers(&mut self) -> Vec<String> {
         self.session.take_item_triggers()
     }
-
-    /// 取出 Unix 会话从 argv、IPC 或 Finder Apple Event 收到的插件包路径。
-    fn take_open_files(&mut self) -> Vec<PathBuf> {
-        self.session.take_open_files()
-    }
 }
 
 impl RuntimeHost for UnixHostShell {
     /// 调用 P05 Unix 非阻塞 poll；收到退出请求时返回 true 交给主循环清理。
     fn poll_events(&mut self) -> Result<bool, String> {
         Ok(self.session.poll()? == UnixSessionPoll::QuitRequested)
+    }
+
+    /// 取出 Linux IPC/argv 与 macOS Finder 共用路径收集到的插件包路径。
+    ///
+    /// 该方法属于 `RuntimeHost` 而非 `HostShell`：运行时在每 tick 先 `poll_events`
+    /// 排空原生事件和 IPC，再通过 `RuntimeHost::take_open_files` 取走路径进入统一
+    /// 预检/确认链路，因此必须与 Windows 侧保持同一 trait 归属。
+    fn take_open_files(&mut self) -> Vec<PathBuf> {
+        self.session.take_open_files()
     }
 
     /// 把 GPUI 主循环的 Notify 回调接入 Unix 唤醒槽；IPC/热键/托盘事件立即唤醒主循环。
@@ -284,5 +288,22 @@ pub(super) fn start_platform(
             shared,
             config.clone(),
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RuntimeHost;
+    use super::UnixHostShell;
+
+    /// 编译期确认 `UnixHostShell` 通过 `RuntimeHost` 暴露打开文件队列，而非误放到
+    /// `HostShell`；Linux 桌面 lib 编译和 libtest 会共同覆盖该接线约束。
+    #[test]
+    fn unix_host_shell_exposes_runtime_open_file_queue() {
+        fn require_take_open_files<T: RuntimeHost>() -> fn(&mut T) -> Vec<std::path::PathBuf> {
+            RuntimeHost::take_open_files
+        }
+        let _: fn(&mut UnixHostShell) -> Vec<std::path::PathBuf> =
+            require_take_open_files::<UnixHostShell>();
     }
 }
