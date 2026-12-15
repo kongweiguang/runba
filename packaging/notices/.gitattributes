@@ -1,0 +1,4 @@
+# @author kongweiguang
+# 上游许可快照按原始字节保存（其中 Inno Setup 许可文件含 CRLF），禁止 Git 换行转换，
+# 避免暂存/检出改变许可原文及 manifest 中的 SHA-256。
+upstream/** -text

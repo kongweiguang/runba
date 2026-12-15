@@ -1,0 +1,2296 @@
+{
+  "schemaVersion": 2,
+  "capturedOn": "2026-12-15",
+  "note": "上游许可文本快照：锁定 crate 缺失许可证文件时按 .cargo_vcs_info.json commit 从官方公开仓库抓取；另存官方公开标准许可原文与 runtime/SDK/Inno 文本。生成器离线只读本目录，核对 sha256 与来源记录；不联网。",
+  "standardLicenses": [
+    {
+      "id": "MIT",
+      "file": "licenses/MIT.txt",
+      "url": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt",
+      "source": "SPDX license-list-data (official SPDX license text)",
+      "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
+      "size": 1078,
+      "capturedOn": "2026-12-15"
+    },
+    {
+      "id": "Apache-2.0",
+      "file": "licenses/Apache-2.0.txt",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "source": "Apache Software Foundation official license text",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "size": 11358,
+      "capturedOn": "2026-12-15"
+    }
+  ],
+  "previousDefaultBranchReview": {
+    "compared": 63,
+    "identical": 40,
+    "changedOrUnavailable": [
+      {
+        "crate": "objc2@0.6.5",
+        "commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-encode@4.1.0",
+        "commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-app-kit@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "block2@0.6.2",
+        "commit": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-cloud-kit@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-foundation@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-core-foundation@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-core-data@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-core-graphics@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-core-image@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-core-text@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-core-video@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-metal@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "dispatch2@0.3.1",
+        "commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-quartz-core@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-uniform-type-identifiers@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2@0.5.3",
+        "commit": "5237cbf081d04ef75a1f6a207b4018e7c1ae7438",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.txt"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.txt",
+            "matchesDefaultBranchSnapshot": null
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc-sys@0.3.5",
+        "commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.txt"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.txt",
+            "matchesDefaultBranchSnapshot": null
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-app-kit@0.2.2",
+        "commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.txt"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.txt",
+            "matchesDefaultBranchSnapshot": null
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-foundation@0.2.2",
+        "commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.txt"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.txt",
+            "matchesDefaultBranchSnapshot": null
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-security@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-user-notifications@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      },
+      {
+        "crate": "objc2-io-surface@0.3.2",
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "oldFiles": [
+          "LICENSE.md"
+        ],
+        "resolvedFiles": [
+          "LICENSE.md"
+        ],
+        "matches": [
+          {
+            "name": "LICENSE.md",
+            "matchesDefaultBranchSnapshot": false
+          }
+        ],
+        "note": "另参上方特殊条目"
+      }
+    ]
+  },
+  "crates": [
+    {
+      "crate": "accesskit_atspi_common@0.19.1",
+      "name": "accesskit_atspi_common",
+      "version": "0.19.1",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "commit": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "pathInVcs": "platforms/atspi-common",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/accesskit_atspi_common@0.19.1/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "size": 1023,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/accesskit_atspi_common@0.19.1/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "size": 9723,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "accesskit_consumer@0.38.0",
+      "name": "accesskit_consumer",
+      "version": "0.38.0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "commit": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "pathInVcs": "consumer",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/accesskit_consumer@0.38.0/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "size": 1023,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/accesskit_consumer@0.38.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "size": 9723,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "accesskit_macos@0.26.3",
+      "name": "accesskit_macos",
+      "version": "0.26.3",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "commit": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "pathInVcs": "platforms/macos",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/accesskit_macos@0.26.3/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "size": 1023,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/accesskit_macos@0.26.3/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "size": 9723,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "accesskit_unix@0.22.1",
+      "name": "accesskit_unix",
+      "version": "0.22.1",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "commit": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "pathInVcs": "platforms/unix",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/accesskit_unix@0.22.1/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "size": 1023,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/accesskit_unix@0.22.1/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "size": 9723,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "accesskit_windows@0.34.0",
+      "name": "accesskit_windows",
+      "version": "0.34.0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "commit": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "pathInVcs": "platforms/windows",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/accesskit_windows@0.34.0/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "size": 1023,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/accesskit_windows@0.34.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "size": 9723,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "accesskit@0.24.1",
+      "name": "accesskit",
+      "version": "0.24.1",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "commit": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "pathInVcs": "common",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/accesskit@0.24.1/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "size": 1023,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/accesskit@0.24.1/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "size": 9723,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "alloc-stdlib@0.3.0",
+      "name": "alloc-stdlib",
+      "version": "0.3.0",
+      "repository": "https://github.com/dropbox/rust-alloc-no-stdlib",
+      "commit": "0a81fd6928ea3b33c8cd484aa4575d50ffb98012",
+      "pathInVcs": "alloc-stdlib",
+      "dirty": null,
+      "licenseExpression": "BSD-3-Clause",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/alloc-stdlib@0.3.0/LICENSE",
+          "url": "https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE",
+          "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
+          "size": 1483,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "base64-simd@0.8.0",
+      "name": "base64-simd",
+      "version": "0.8.0",
+      "repository": "https://github.com/Nugine/simd",
+      "commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "pathInVcs": "crates/base64-simd",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/base64-simd@0.8.0/LICENSE",
+          "url": "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE",
+          "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+          "size": 1062,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "block2@0.6.2",
+      "name": "block2",
+      "version": "0.6.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+      "pathInVcs": "crates/block2",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/block2@0.6.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "clipboard-win@5.5.0",
+      "name": "clipboard-win",
+      "version": "5.5.0",
+      "repository": "https://github.com/DoumanAsh/clipboard-win",
+      "commit": "a71229f8eab05000491982a0e6b4b3e66b3e0c6c",
+      "pathInVcs": "",
+      "dirty": null,
+      "licenseExpression": "BSL-1.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/clipboard-win@5.5.0/LICENSE",
+          "url": "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE",
+          "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+          "size": 1338,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "dispatch2@0.3.1",
+      "name": "dispatch2",
+      "version": "0.3.1",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+      "pathInVcs": "crates/dispatch2",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/dispatch2@0.3.1/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "gpui-kit@0.13.0",
+      "name": "gpui-kit",
+      "version": "0.13.0",
+      "repository": "https://github.com/longbridge/gpui-kit",
+      "commit": "24bbe05a8345e463355792e6d070f2269aec2e7a",
+      "pathInVcs": "crates/kit",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/gpui-kit@0.13.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/gpui-kit/24bbe05a8345e463355792e6d070f2269aec2e7a/LICENSE-APACHE",
+          "sha256": "d1b0449e5478c574ba4f686c2656df7fe77d66821a61f8b6ed3378a58ed9a811",
+          "size": 10305,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "harfrust@0.5.2",
+      "name": "harfrust",
+      "version": "0.5.2",
+      "repository": "https://github.com/harfbuzz/harfrust",
+      "commit": "efdae3142ab76a2f1524d72cff9e3dfdc5afd7ca",
+      "pathInVcs": "harfrust",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/harfrust@0.5.2/LICENSE",
+          "url": "https://raw.githubusercontent.com/harfbuzz/harfrust/efdae3142ab76a2f1524d72cff9e3dfdc5afd7ca/LICENSE",
+          "sha256": "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2",
+          "size": 1117,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "hex-simd@0.8.0",
+      "name": "hex-simd",
+      "version": "0.8.0",
+      "repository": "https://github.com/Nugine/simd",
+      "commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "pathInVcs": "crates/hex-simd",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/hex-simd@0.8.0/LICENSE",
+          "url": "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE",
+          "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+          "size": 1062,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "lyon_geom@1.0.20",
+      "name": "lyon_geom",
+      "version": "1.0.20",
+      "repository": "https://github.com/nical/lyon",
+      "commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "pathInVcs": "crates/geom",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/lyon_geom@1.0.20/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT",
+          "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+          "size": 1080,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/lyon_geom@1.0.20/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE",
+          "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+          "size": 554,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "lyon_path@1.0.19",
+      "name": "lyon_path",
+      "version": "1.0.19",
+      "repository": "https://github.com/nical/lyon",
+      "commit": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "pathInVcs": "crates/path",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/lyon_path@1.0.19/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT",
+          "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+          "size": 1080,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/lyon_path@1.0.19/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE",
+          "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+          "size": 554,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "mac-notification-sys@0.6.16",
+      "name": "mac-notification-sys",
+      "version": "0.6.16",
+      "repository": "https://github.com/h4llow3En/mac-notification-sys",
+      "commit": "84e2028314b03e481a7f6890973a992b0c733301",
+      "pathInVcs": "",
+      "dirty": null,
+      "licenseExpression": "MIT/Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/mac-notification-sys@0.6.16/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/h4llow3En/mac-notification-sys/84e2028314b03e481a7f6890973a992b0c733301/LICENSE-MIT",
+          "sha256": "1299b4d9d15e9d67e4ac0e7d47ae9404887ca3cf0764aadeec7588d5a6e8e0cc",
+          "size": 1070,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "mac@0.1.1",
+      "name": "mac",
+      "version": "0.1.1",
+      "repository": "https://github.com/reem/rust-mac",
+      "commit": "66afc663b68a65633ea165c742b5a9c6734581c2",
+      "pathInVcs": "",
+      "dirty": null,
+      "licenseExpression": "MIT/Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crates.io package Cargo.toml + GitHub tag 0.1.1 README (no .cargo_vcs_info.json, no LICENSE file in repo)",
+      "verification": "upstream-readme-license-statement + official-standard-license-text",
+      "notes": "锁定 crate 无 LICENSE 文件且 .cargo_vcs_info.json 缺失；仓库 tag 0.1.1（commit 66afc663b68a65633ea165c742b5a9c6734581c2）无 LICENSE 文件，README 末节声明 'MIT/Apache-2.0, like rust itself'；附加 SPDX/Apache 官方标准全文，不伪造版权人。",
+      "upstreamReadme": {
+        "url": "https://raw.githubusercontent.com/reem/rust-mac/66afc663b68a65633ea165c742b5a9c6734581c2/README.md",
+        "sha256": "8edb7a912d295acf1e1cfeafdd19a6813a63b301c7bbfda3c67f65509bd8d8cc",
+        "size": 484,
+        "licenseStatement": "MIT/Apache-2.0, like rust itself"
+      },
+      "files": [
+        {
+          "name": "MIT.txt",
+          "file": "licenses/MIT.txt",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt",
+          "source": "SPDX license-list-data (official SPDX license text)",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
+          "size": 1078,
+          "origin": "official-standard-license-text",
+          "matchesDefaultBranchSnapshot": null,
+          "note": "Upstream tag 0.1.1 README declares MIT/Apache-2.0 like Rust; repo has no LICENSE file."
+        },
+        {
+          "name": "Apache-2.0.txt",
+          "file": "licenses/Apache-2.0.txt",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+          "source": "Apache Software Foundation official license text",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358,
+          "origin": "official-standard-license-text",
+          "matchesDefaultBranchSnapshot": null,
+          "note": "Upstream tag 0.1.1 README declares MIT/Apache-2.0 like Rust; repo has no LICENSE file."
+        }
+      ]
+    },
+    {
+      "crate": "nsh-base@0.9.0",
+      "name": "nsh-base",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/nsh-base",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-base@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "nsh-core@0.9.0",
+      "name": "nsh-core",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/nsh-core",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-core@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "nsh-engine@0.9.0",
+      "name": "nsh-engine",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/nsh-engine",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-engine@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "nsh-i18n@0.9.0",
+      "name": "nsh-i18n",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/nsh-i18n",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-i18n@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "nsh-js@0.9.0",
+      "name": "nsh-js",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/nsh-js",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-js@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "nsh-macros@0.9.0",
+      "name": "nsh-macros",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/nsh-macros",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-macros@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "nsh-package@0.9.0",
+      "name": "nsh-package",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/nsh-package",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-package@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "nsh-platform-gpui@0.9.0",
+      "name": "nsh-platform-gpui",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/gpui/nsh-platform-gpui",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-platform-gpui@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "nsh-updater@0.9.0",
+      "name": "nsh-updater",
+      "version": "0.9.0",
+      "repository": "https://github.com/longbridge/nsh",
+      "commit": "82eb033376f57ece6285371e779718a2fc0be2a5",
+      "pathInVcs": "crates/nsh-updater",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/nsh-updater@0.9.0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/longbridge/nsh/82eb033376f57ece6285371e779718a2fc0be2a5/LICENSE-APACHE",
+          "sha256": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+          "size": 10297,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "objc-sys@0.3.5",
+      "name": "objc-sys",
+      "version": "0.3.5",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+      "pathInVcs": "crates/objc-sys",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.txt",
+          "file": "crates/objc-sys@0.3.5/LICENSE.txt",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt",
+          "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+          "size": 1066,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": null
+        }
+      ]
+    },
+    {
+      "crate": "objc2-app-kit@0.2.2",
+      "name": "objc2-app-kit",
+      "version": "0.2.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "pathInVcs": "framework-crates/objc2-app-kit",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.txt",
+          "file": "crates/objc2-app-kit@0.2.2/LICENSE.txt",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt",
+          "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+          "size": 1066,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": null
+        }
+      ]
+    },
+    {
+      "crate": "objc2-app-kit@0.3.2",
+      "name": "objc2-app-kit",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-app-kit",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-app-kit@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-cloud-kit@0.3.2",
+      "name": "objc2-cloud-kit",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-cloud-kit",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-cloud-kit@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-core-data@0.3.2",
+      "name": "objc2-core-data",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-core-data",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-core-data@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-core-foundation@0.3.2",
+      "name": "objc2-core-foundation",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-core-foundation",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-core-foundation@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-core-graphics@0.3.2",
+      "name": "objc2-core-graphics",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-core-graphics",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-core-graphics@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-core-image@0.3.2",
+      "name": "objc2-core-image",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-core-image",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-core-image@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-core-text@0.3.2",
+      "name": "objc2-core-text",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-core-text",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-core-text@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-core-video@0.3.2",
+      "name": "objc2-core-video",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-core-video",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-core-video@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-encode@4.1.0",
+      "name": "objc2-encode",
+      "version": "4.1.0",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+      "pathInVcs": "crates/objc2-encode",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-encode@4.1.0/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-foundation@0.2.2",
+      "name": "objc2-foundation",
+      "version": "0.2.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "pathInVcs": "framework-crates/objc2-foundation",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.txt",
+          "file": "crates/objc2-foundation@0.2.2/LICENSE.txt",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt",
+          "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+          "size": 1066,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": null
+        }
+      ]
+    },
+    {
+      "crate": "objc2-foundation@0.3.2",
+      "name": "objc2-foundation",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-foundation",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-foundation@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-io-surface@0.3.2",
+      "name": "objc2-io-surface",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-io-surface",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-io-surface@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-metal@0.3.2",
+      "name": "objc2-metal",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-metal",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-metal@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-quartz-core@0.3.2",
+      "name": "objc2-quartz-core",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-quartz-core",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-quartz-core@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-security@0.3.2",
+      "name": "objc2-security",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-security",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-security@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-uniform-type-identifiers@0.3.2",
+      "name": "objc2-uniform-type-identifiers",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-uniform-type-identifiers",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-uniform-type-identifiers@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2-user-notifications@0.3.2",
+      "name": "objc2-user-notifications",
+      "version": "0.3.2",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "pathInVcs": "framework-crates/objc2-user-notifications",
+      "dirty": null,
+      "licenseExpression": "Zlib OR Apache-2.0 OR MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2-user-notifications@0.3.2/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "objc2@0.5.3",
+      "name": "objc2",
+      "version": "0.5.3",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "5237cbf081d04ef75a1f6a207b4018e7c1ae7438",
+      "pathInVcs": "crates/objc2",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.txt",
+          "file": "crates/objc2@0.5.3/LICENSE.txt",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt",
+          "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+          "size": 1066,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": null
+        }
+      ]
+    },
+    {
+      "crate": "objc2@0.6.5",
+      "name": "objc2",
+      "version": "0.6.5",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+      "pathInVcs": "crates/objc2",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/objc2@0.6.5/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "size": 1339,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": false
+        }
+      ]
+    },
+    {
+      "crate": "pathfinder_geometry@0.5.1",
+      "name": "pathfinder_geometry",
+      "version": "0.5.1",
+      "repository": "https://github.com/servo/pathfinder",
+      "commit": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+      "pathInVcs": "",
+      "dirty": null,
+      "licenseExpression": "MIT/Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "requestedCommit": "a5e98fac00f433fe2ff4b2135383d82491b8bfc5",
+      "sourceMetadata": "crate .cargo_vcs_info.json commit a5e98fac... (GitHub API 422 unreachable) + sibling crate/pathfinder_simd@0.5.7 locked commit c1baff34...",
+      "verification": "upstream-default-branch-head-fallback",
+      "notes": "锁定 crate 的 .cargo_vcs_info.json commit a5e98fac00f433fe2ff4b2135383d82491b8bfc5 在 GitHub API 返回 422，仓库无 pathfinder_geometry 版本 tag；改取同仓默认分支 head c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0（同时是锁定 crate pathfinder_simd@0.5.7 的 commit）许可文件并与旧默认分支快照比对。",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/pathfinder_geometry@0.5.1/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-MIT",
+          "sha256": "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720",
+          "size": 1071,
+          "origin": "upstream-default-branch-head",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/pathfinder_geometry@0.5.1/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "size": 10847,
+          "origin": "upstream-default-branch-head",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "pathfinder_simd@0.5.7",
+      "name": "pathfinder_simd",
+      "version": "0.5.7",
+      "repository": "https://github.com/servo/pathfinder",
+      "commit": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+      "pathInVcs": "simd",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/pathfinder_simd@0.5.7/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-MIT",
+          "sha256": "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720",
+          "size": 1071,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/pathfinder_simd@0.5.7/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "size": 10847,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "profiling-procmacros@1.0.18",
+      "name": "profiling-procmacros",
+      "version": "1.0.18",
+      "repository": "https://github.com/aclysma/profiling",
+      "commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "pathInVcs": "profiling-procmacros",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/profiling-procmacros@1.0.18/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+          "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+          "size": 1093,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/profiling-procmacros@1.0.18/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+          "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+          "size": 10818,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "profiling@1.0.18",
+      "name": "profiling",
+      "version": "1.0.18",
+      "repository": "https://github.com/aclysma/profiling",
+      "commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "pathInVcs": "profiling",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE-MIT",
+          "file": "crates/profiling@1.0.18/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+          "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+          "size": 1093,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "file": "crates/profiling@1.0.18/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+          "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+          "size": 10818,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "quickjs-jit-core@0.14.2",
+      "name": "quickjs-jit-core",
+      "version": "0.14.2",
+      "repository": "https://github.com/longbridge/rquickjs",
+      "commit": "c4d75b659ee2ef3e510e222203607b988fba494a",
+      "pathInVcs": "core",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/quickjs-jit-core@0.14.2/LICENSE",
+          "url": "https://raw.githubusercontent.com/longbridge/rquickjs/c4d75b659ee2ef3e510e222203607b988fba494a/LICENSE",
+          "sha256": "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70",
+          "size": 1111,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "quickjs-jit-macro@0.14.2",
+      "name": "quickjs-jit-macro",
+      "version": "0.14.2",
+      "repository": "https://github.com/longbridge/rquickjs",
+      "commit": "c4d75b659ee2ef3e510e222203607b988fba494a",
+      "pathInVcs": "macro",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/quickjs-jit-macro@0.14.2/LICENSE",
+          "url": "https://raw.githubusercontent.com/longbridge/rquickjs/c4d75b659ee2ef3e510e222203607b988fba494a/LICENSE",
+          "sha256": "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70",
+          "size": 1111,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "quickjs-jit-sys@0.14.2",
+      "name": "quickjs-jit-sys",
+      "version": "0.14.2",
+      "repository": "https://github.com/longbridge/rquickjs",
+      "commit": "c4d75b659ee2ef3e510e222203607b988fba494a",
+      "pathInVcs": "sys",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/quickjs-jit-sys@0.14.2/LICENSE",
+          "url": "https://raw.githubusercontent.com/longbridge/rquickjs/c4d75b659ee2ef3e510e222203607b988fba494a/LICENSE",
+          "sha256": "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70",
+          "size": 1111,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "rust-i18n-macro@4.2.4",
+      "name": "rust-i18n-macro",
+      "version": "4.2.4",
+      "repository": "https://github.com/longbridge/rust-i18n",
+      "commit": "5f3ea5ba03395f2f2908e3587e01788cfdfd3555",
+      "pathInVcs": "crates/macro",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/rust-i18n-macro@4.2.4/LICENSE",
+          "url": "https://raw.githubusercontent.com/longbridge/rust-i18n/5f3ea5ba03395f2f2908e3587e01788cfdfd3555/LICENSE",
+          "sha256": "d6fde6c28ecbccfc7f6d97c0badbb14bbea2cc8f5e81a8c1537204bdfed9a6d5",
+          "size": 1067,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "rust-i18n-support@4.2.4",
+      "name": "rust-i18n-support",
+      "version": "4.2.4",
+      "repository": "https://github.com/longbridge/rust-i18n",
+      "commit": "5f3ea5ba03395f2f2908e3587e01788cfdfd3555",
+      "pathInVcs": "crates/support",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/rust-i18n-support@4.2.4/LICENSE",
+          "url": "https://raw.githubusercontent.com/longbridge/rust-i18n/5f3ea5ba03395f2f2908e3587e01788cfdfd3555/LICENSE",
+          "sha256": "d6fde6c28ecbccfc7f6d97c0badbb14bbea2cc8f5e81a8c1537204bdfed9a6d5",
+          "size": 1067,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "seahash@4.1.0",
+      "name": "seahash",
+      "version": "4.1.0",
+      "repository": "https://gitlab.redox-os.org/redox-os/seahash",
+      "commit": "94b632aeac099031c373599313d5b5f0acbbaec0",
+      "pathInVcs": "",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crates.io package Cargo.toml license=MIT + .cargo_vcs_info.json commit (GitLab upstream)",
+      "verification": "official-standard-license-text-fallback",
+      "notes": "上游 GitLab raw 对直接与 127.0.0.1:10808 代理请求均返回 403，无法取得仓库 LICENSE 原文；仅在锁定 crate Cargo.toml 见 license=MIT，使用官方 SPDX MIT 标准全文补齐，版权人通知仍缺失。",
+      "upstreamFetchAttempts": [
+        {
+          "url": "https://gitlab.redox-os.org/redox-os/seahash/-/raw/94b632aeac099031c373599313d5b5f0acbbaec0/LICENSE",
+          "result": "403 Forbidden (direct and 127.0.0.1:10808 proxy)"
+        }
+      ],
+      "files": [
+        {
+          "name": "MIT.txt",
+          "file": "licenses/MIT.txt",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt",
+          "source": "SPDX license-list-data (official SPDX license text)",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
+          "size": 1078,
+          "origin": "official-standard-license-text",
+          "matchesDefaultBranchSnapshot": null,
+          "note": "Upstream GitLab raw returned 403; crate Cargo.toml declares MIT; standard SPDX MIT text fallback."
+        }
+      ]
+    },
+    {
+      "crate": "spirv@0.4.0+sdk-1.4.341.0",
+      "name": "spirv",
+      "version": "0.4.0+sdk-1.4.341.0",
+      "repository": "https://github.com/gfx-rs/rspirv",
+      "commit": "8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4",
+      "pathInVcs": "spirv",
+      "dirty": null,
+      "licenseExpression": "Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/spirv@0.4.0+sdk-1.4.341.0/LICENSE",
+          "url": "https://raw.githubusercontent.com/gfx-rs/rspirv/8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "svg_fmt@0.4.5",
+      "name": "svg_fmt",
+      "version": "0.4.5",
+      "repository": "https://github.com/nical/rust_debug",
+      "commit": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+      "pathInVcs": "svg_fmt",
+      "dirty": null,
+      "licenseExpression": "MIT/Apache-2.0",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/svg_fmt@0.4.5/LICENSE",
+          "url": "https://raw.githubusercontent.com/nical/rust_debug/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE",
+          "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
+          "size": 1070,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "taffy@0.16.1",
+      "name": "taffy",
+      "version": "0.16.1",
+      "repository": "https://github.com/DioxusLabs/taffy",
+      "commit": "d0ab9cf7344d702d2d24774d31e5237bde989c14",
+      "pathInVcs": "",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/taffy@0.16.1/LICENSE",
+          "url": "https://raw.githubusercontent.com/DioxusLabs/taffy/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE",
+          "sha256": "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a",
+          "size": 1100,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "vsimd@0.8.0",
+      "name": "vsimd",
+      "version": "0.8.0",
+      "repository": "https://github.com/Nugine/simd",
+      "commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "pathInVcs": "crates/vsimd",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/vsimd@0.8.0/LICENSE",
+          "url": "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE",
+          "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+          "size": 1062,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "wuff@0.2.10",
+      "name": "wuff",
+      "version": "0.2.10",
+      "repository": "https://github.com/nicoburns/wuff",
+      "commit": "0bb77cb3448100b8f560abf796014c8b85d75e23",
+      "pathInVcs": "wuff",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/wuff@0.2.10/LICENSE",
+          "url": "https://raw.githubusercontent.com/nicoburns/wuff/0bb77cb3448100b8f560abf796014c8b85d75e23/LICENSE",
+          "sha256": "4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7",
+          "size": 1104,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "xim-ctext@0.3.0",
+      "name": "xim-ctext",
+      "version": "0.3.0",
+      "repository": "https://github.com/Riey/xim-rs",
+      "commit": "65f77e44524ba487285a63aac4080faf2c05b4ed",
+      "pathInVcs": "xim-ctext",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/xim-ctext@0.3.0/LICENSE",
+          "url": "https://raw.githubusercontent.com/Riey/xim-rs/65f77e44524ba487285a63aac4080faf2c05b4ed/LICENSE",
+          "sha256": "efa1224931b98468f5005f77285457f8d2eab0a77a15941aa10abbab1ae9a74e",
+          "size": 1061,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "xim-parser@0.2.2",
+      "name": "xim-parser",
+      "version": "0.2.2",
+      "repository": "https://github.com/Riey/xim-rs",
+      "commit": "7300de35a111de2df1a694bf70454532a8419685",
+      "pathInVcs": "xim-parser",
+      "dirty": null,
+      "licenseExpression": "MIT",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json (locked crate tarball) + Cargo.toml repository",
+      "verification": "exact-commit",
+      "files": [
+        {
+          "name": "LICENSE",
+          "file": "crates/xim-parser@0.2.2/LICENSE",
+          "url": "https://raw.githubusercontent.com/Riey/xim-rs/7300de35a111de2df1a694bf70454532a8419685/LICENSE",
+          "sha256": "efa1224931b98468f5005f77285457f8d2eab0a77a15941aa10abbab1ae9a74e",
+          "size": 1061,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": true
+        }
+      ]
+    },
+    {
+      "crate": "zune-inflate@0.2.54",
+      "name": "zune-inflate",
+      "version": "0.2.54",
+      "repository": "https://github.com/etemesi254/zune-image",
+      "commit": "69502ce83fdfecdd0beefd677e2abb3781b29d98",
+      "pathInVcs": "zune-inflate",
+      "dirty": null,
+      "licenseExpression": "MIT OR Apache-2.0 OR Zlib",
+      "verifiedOn": "2026-12-15",
+      "sourceMetadata": "crate .cargo_vcs_info.json commit + GitHub tree at commit",
+      "verification": "exact-commit + official-standard-license-text",
+      "notes": "按锁定 crate .cargo_vcs_info.json commit 69502ce83fdfecdd0beefd677e2abb3781b29d98 从上游仓库取回 LICENSE.md（含 2022 zune-image developers 版权声明）与 LICENSE-ZLIB；上游 LICENSE.md 引用的 MIT/Apache-2.0 全文未随该 commit 提供，附加官方标准全文。",
+      "files": [
+        {
+          "name": "LICENSE.md",
+          "file": "crates/zune-inflate@0.2.54/LICENSE.md",
+          "url": "https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md",
+          "sha256": "e870d7fd7819a9f0453c62798cb52ae95d148a8c91dc2de1d983f997143c72de",
+          "size": 384,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": null
+        },
+        {
+          "name": "LICENSE-ZLIB",
+          "file": "crates/zune-inflate@0.2.54/LICENSE-ZLIB",
+          "url": "https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE-ZLIB",
+          "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352",
+          "size": 818,
+          "origin": "upstream-commit",
+          "matchesDefaultBranchSnapshot": null
+        },
+        {
+          "name": "MIT.txt",
+          "file": "licenses/MIT.txt",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt",
+          "source": "SPDX license-list-data (official SPDX license text)",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
+          "size": 1078,
+          "origin": "official-standard-license-text",
+          "matchesDefaultBranchSnapshot": null,
+          "note": "Upstream LICENSE.md references MIT/Apache-2.0 texts but repo at locked commit only contains LICENSE.md and LICENSE-ZLIB; official standard texts attached."
+        },
+        {
+          "name": "Apache-2.0.txt",
+          "file": "licenses/Apache-2.0.txt",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+          "source": "Apache Software Foundation official license text",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358,
+          "origin": "official-standard-license-text",
+          "matchesDefaultBranchSnapshot": null,
+          "note": "Upstream LICENSE.md references MIT/Apache-2.0 texts but repo at locked commit only contains LICENSE.md and LICENSE-ZLIB; official standard texts attached."
+        }
+      ]
+    }
+  ],
+  "runtime": [
+    {
+      "component": "type2-runtime",
+      "version": "1.0? commit fedfad5 (runtime strings)",
+      "license": "MIT",
+      "file": "runtime/type2-runtime-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/AppImage/type2-runtime/fedfad5/LICENSE",
+      "sha256": "aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1",
+      "size": 1678,
+      "note": "AppImage type2-runtime LICENSE at embedded commit fedfad5"
+    },
+    {
+      "component": "musl",
+      "version": "version not exposed in runtime strings",
+      "license": "MIT",
+      "file": "runtime/musl-COPYRIGHT.txt",
+      "url": "https://raw.githubusercontent.com/ifduyue/musl/master/COPYRIGHT",
+      "sha256": "b870108ec5e7790e9f9919064f1b9421d62d5f9b0e6c230c6adf7ea2da62e97b",
+      "size": 6196,
+      "note": "Official URL https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT embedded in runtime; fetched GitHub mirror because official host timeout"
+    },
+    {
+      "component": "libfuse",
+      "version": "version not exposed in runtime strings",
+      "license": "LGPL-2.0 (upstream file LGPL2.txt)",
+      "file": "runtime/libfuse-LGPL2.txt",
+      "url": "https://raw.githubusercontent.com/libfuse/libfuse/master/LGPL2.txt",
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "size": 26530,
+      "note": "URL embedded in runtime license notice"
+    },
+    {
+      "component": "squashfuse",
+      "version": "version not exposed in runtime strings",
+      "license": "upstream squashfuse LICENSE",
+      "file": "runtime/squashfuse-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/vasi/squashfuse/master/LICENSE",
+      "sha256": "9e909cc8a8ba27b1a649c964cf9eda37de911f3138c2b64e6d2f01703904ac13",
+      "size": 1592,
+      "note": "URL embedded in runtime license notice"
+    },
+    {
+      "component": "libzstd",
+      "version": "version not exposed in runtime strings",
+      "license": "BSD-3-Clause (upstream BSD license)",
+      "file": "runtime/libzstd-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/facebook/zstd/dev/LICENSE",
+      "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+      "size": 1549,
+      "note": "URL embedded in runtime license notice"
+    },
+    {
+      "component": "zlib",
+      "version": "version not exposed in runtime strings",
+      "license": "Zlib",
+      "file": "runtime/zlib-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/madler/zlib/develop/LICENSE",
+      "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+      "size": 1002,
+      "note": "URL embedded in runtime license notice (zlib.net)"
+    },
+    {
+      "component": "type2-runtime embedded notice",
+      "version": "extracted from cached x64 runtime; commit string fedfad5",
+      "license": "See notice references",
+      "file": "runtime/type2-runtime-embedded-license-notice.txt",
+      "source": "strings of cached type2-runtime-x86_64 (packaging/linux/fetch-appimagetool.sh fixed SHA-256)",
+      "sha256": "d5b7308e6da6bc6f39fa6218b9a41b425aa7512c876344b385fc51b8e0d70681",
+      "size": 923,
+      "note": "Embedded notice references license URLs for runtime/musl/libfuse/squashfuse/libzstd/zlib; source offer URL included. No local path in notice."
+    }
+  ],
+  "sdk": [
+    {
+      "package": "typescript@5.9.3",
+      "license": "Apache-2.0",
+      "file": "sdk/sdk-typescript-LICENSE.txt",
+      "resolved": "https://registry.npmmirror.com/typescript/-/typescript-5.9.3.tgz",
+      "sha256": "a5e9f9b1575301c7a7a03508fdaa2e05a918cc17fd21c6e898096a96d6a34f61",
+      "size": 9142,
+      "note": "Development-only dependency from sdk/package-lock.json; not present in developer kit archive (no node_modules)."
+    },
+    {
+      "package": "@types/node@24.19.5",
+      "license": "MIT",
+      "file": "sdk/sdk-at-types-node-LICENSE.txt",
+      "resolved": "https://registry.npmmirror.com/@types/node/-/node-24.19.5.tgz",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+      "size": 1141,
+      "note": "Development-only dependency from sdk/package-lock.json; not present in developer kit archive (no node_modules)."
+    },
+    {
+      "package": "undici-types@7.24.6",
+      "license": "MIT",
+      "file": "sdk/sdk-undici-types-LICENSE.txt",
+      "resolved": "https://registry.npmmirror.com/undici-types/-/undici-types-7.24.6.tgz",
+      "sha256": "a6db8096b2707bc0102d256917d4d33f298ba36d8c3f25de067a2b5bb379db27",
+      "size": 1090,
+      "note": "Development-only dependency from sdk/package-lock.json; not present in developer kit archive (no node_modules)."
+    }
+  ],
+  "packaging": [
+    {
+      "component": "Inno Setup 6",
+      "version": "6.7 (runba.iss header and P24-windows docs; installed license copyright 1997-2026 Jordan Russell / 2000-2026 Martijn Laan)",
+      "file": "packaging/inno-setup-license.txt",
+      "source": "installed Inno Setup 6 license.txt",
+      "sha256": "2e5346868c2a18434489824e11d65c3031620f792fefc415d05f19cd441abf5c",
+      "size": 1521,
+      "note": "Inno Setup License; compiled setup embeds installer engine/messages. Installed ISCC.exe FileVersion reports 0.0.0.0; verify release runner compiler version.",
+      "defaultIsl": {
+        "file": "installed Inno Setup 6 Default.isl (English messages, compiler data; not redistributed separately)",
+        "sha256": "42a5f6f7dbbddf26cc278f67db5d894235ce1d126a6856702e31bd02023a1316",
+        "size": 21993
+      }
+    }
+  ]
+}
