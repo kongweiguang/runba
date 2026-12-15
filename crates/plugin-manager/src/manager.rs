@@ -320,6 +320,19 @@ impl PluginManager {
 
     /// 返回插件当前授权快照；未安装返回 NotInstalled，挂起事务期间拒绝返回。
     pub fn authorization(&self, plugin_id: &str) -> Result<AuthorizationSnapshot, ManagerError> {
+        self.authorization_with_binding(plugin_id)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// 一次状态读取同时返回授权快照与实例绑定代次，供 NSH 运行时保持一致校验。
+    ///
+    /// 分开读取快照与绑定代次会在并发撤销/重授事务间拼出不一致组合；因此必须
+    /// 从同一份已发布注册表记录派生。`binding_epoch` 只在真正失效事件提升，
+    /// 纯新增权限保持原值；旧格式字段缺失时退回当前授权 epoch。
+    pub fn authorization_with_binding(
+        &self,
+        plugin_id: &str,
+    ) -> Result<(AuthorizationSnapshot, u64), ManagerError> {
         validate_plugin_id(plugin_id)?;
         let state = self.read_state()?;
         self.reject_pending_state(&state, "authorization")?;
@@ -328,7 +341,10 @@ impl PluginManager {
             .plugins
             .get(plugin_id)
             .ok_or_else(|| not_installed("authorization", plugin_id))?;
-        Ok(record.authorization_snapshot())
+        Ok((
+            record.authorization_snapshot(),
+            record.authorization.effective_binding_epoch(),
+        ))
     }
 
     /// 运行时逐次权限核验入口：只核对当前 Active 插件的有效权限精确字符串。
@@ -749,7 +765,7 @@ impl PluginManager {
         }
         let bumped_epoch = updated.allocate_epoch(plugin_id, 0);
         if let Some(item) = updated.plugins.get_mut(plugin_id) {
-            item.authorization.epoch = bumped_epoch;
+            item.authorization.invalidate_at(bumped_epoch);
             item.updated_at_unix_ms = now_unix_ms();
         }
         updated.revision = updated.revision.saturating_add(1);
@@ -843,7 +859,7 @@ impl PluginManager {
         let (mut updated, record) = self.record_snapshot(plugin_id, "uninstall-plugin")?;
         let bumped_epoch = updated.allocate_epoch(plugin_id, 0);
         if let Some(item) = updated.plugins.get_mut(plugin_id) {
-            item.authorization.epoch = bumped_epoch;
+            item.authorization.invalidate_at(bumped_epoch);
         }
         updated.revision = updated.revision.saturating_add(1);
         save_registry(&self.inner.root, &updated)?;
@@ -958,13 +974,16 @@ impl PluginManager {
             .plugins
             .get_mut(plugin_id)
             .expect("record snapshot 保证存在");
+        let restores_revoked = item.authorization.revoked.contains(permission);
         item.authorization.revoked.remove(permission);
         if policy.grant == PermissionGrant::Runtime {
             item.authorization
                 .runtime_granted
                 .insert(permission.to_owned());
         }
-        item.authorization.epoch = next_epoch;
+        // 真正新增授权保持绑定代次，让存活面板继续调用；撤销后重新授予属于
+        // 失效边界，必须同时提升绑定代次，使撤销窗口内打开的令牌也不能复活。
+        item.authorization.grant_at(next_epoch, restores_revoked);
         updated.revision = updated.revision.saturating_add(1);
         save_registry(&self.inner.root, &updated)?;
         let snapshot = updated
@@ -998,7 +1017,7 @@ impl PluginManager {
             .expect("record snapshot 保证存在");
         item.authorization.revoked.insert(permission.to_owned());
         item.authorization.runtime_granted.remove(permission);
-        item.authorization.epoch = next_epoch;
+        item.authorization.invalidate_at(next_epoch);
         updated.revision = updated.revision.saturating_add(1);
         save_registry(&self.inner.root, &updated)?;
         let snapshot = updated
@@ -1040,7 +1059,7 @@ impl PluginManager {
         }
         let next_epoch = updated.allocate_epoch(plugin_id, 0);
         if let Some(item) = updated.plugins.get_mut(plugin_id) {
-            item.authorization.epoch = next_epoch;
+            item.authorization.invalidate_at(next_epoch);
             item.updated_at_unix_ms = now_unix_ms();
         }
         updated.revision = updated.revision.saturating_add(1);
@@ -1113,7 +1132,7 @@ impl PluginManager {
                 for id in &ids {
                     let next_epoch = updated.allocate_epoch(id, 0);
                     if let Some(item) = updated.plugins.get_mut(id) {
-                        item.authorization.epoch = next_epoch;
+                        item.authorization.invalidate_at(next_epoch);
                         item.updated_at_unix_ms = now_unix_ms();
                     }
                 }
@@ -1404,6 +1423,7 @@ impl PluginManager {
                 runtime_granted: BTreeSet::new(),
                 revoked: BTreeSet::new(),
                 epoch: attempted_epoch,
+                binding_epoch: attempted_epoch,
             },
             installed_at_unix_ms: if has_previous_active {
                 previous_record
@@ -1563,7 +1583,7 @@ impl PluginManager {
                         let restored_epoch = restored.allocate_epoch(&id, attempted_epoch);
                         if let Some(record) = restored.plugins.get_mut(&id) {
                             record.last_failure = Some(failure.clone());
-                            record.authorization.epoch = restored_epoch;
+                            record.authorization.invalidate_at(restored_epoch);
                         }
                         restored.revision = switched_registry.revision.saturating_add(1);
                         save_registry(&root, &restored).map(|_| {
@@ -1579,7 +1599,7 @@ impl PluginManager {
                         if let Some(record) = updated.plugins.get_mut(&id) {
                             record.state = PluginState::Failed;
                             record.last_failure = Some(failure.clone());
-                            record.authorization.epoch = failed_epoch;
+                            record.authorization.invalidate_at(failed_epoch);
                         }
                         updated.revision = switched_registry.revision.saturating_add(1);
                         save_registry(&root, &updated).map(|_| (updated, None))
@@ -1643,14 +1663,14 @@ impl PluginManager {
                 .plugins
                 .get_mut(&plugin_id)
                 .ok_or_else(|| not_installed("activate-plugin", &plugin_id))?;
-            item.authorization.epoch = preview_epoch;
+            item.authorization.invalidate_at(preview_epoch);
             item.updated_at_unix_ms = now_unix_ms();
         }
         registry.revision = registry.revision.saturating_add(1);
         save_registry(&self.inner.root, &registry)?;
         self.publish_registry(registry.clone());
         let mut check_record = record.clone();
-        check_record.authorization.epoch = preview_epoch;
+        check_record.authorization.invalidate_at(preview_epoch);
         match self.check_activation_health(&check_record) {
             Ok(()) => {
                 let mut updated = registry;
@@ -1694,7 +1714,7 @@ impl PluginManager {
                 if let Some(item) = updated.plugins.get_mut(&plugin_id) {
                     item.state = failure_state;
                     item.last_failure = Some(failure.clone());
-                    item.authorization.epoch = final_epoch;
+                    item.authorization.invalidate_at(final_epoch);
                     item.authorization.runtime_granted.clear();
                     item.updated_at_unix_ms = now_unix_ms();
                 }

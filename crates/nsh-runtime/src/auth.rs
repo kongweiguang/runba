@@ -22,6 +22,17 @@ pub trait AuthorizationOracle: Send + Sync {
     /// 返回指定插件当前授权快照；不存在、挂起或未激活时返回 `None`。
     fn snapshot(&self, plugin_id: &str) -> Option<AuthorizationSnapshot>;
 
+    /// 一次读取同时返回授权快照与实例绑定代次，避免并发变更拼接出不一致状态。
+    ///
+    /// 默认实现把快照 epoch 当作绑定代次，保持隔离测试端口原有失效语义；
+    /// P11 管理器会覆盖此方法，使纯新增授权推进 epoch 但保留绑定代次。
+    fn snapshot_with_binding(&self, plugin_id: &str) -> Option<(AuthorizationSnapshot, u64)> {
+        self.snapshot(plugin_id).map(|snapshot| {
+            let binding = snapshot.epoch;
+            (snapshot, binding)
+        })
+    }
+
     /// 精确核验某条权限当前是否生效。
     fn has_permission(&self, plugin_id: &str, permission: &str) -> bool;
 
@@ -33,6 +44,14 @@ impl AuthorizationOracle for PluginManager {
     /// P11 管理器的授权快照接口；读取失败或挂起事务期间返回 `None` 拒绝执行。
     fn snapshot(&self, plugin_id: &str) -> Option<AuthorizationSnapshot> {
         self.authorization(plugin_id).ok()
+    }
+
+    /// 复用 P11 同一注册表记录的原子读取，返回快照与实例绑定代次。
+    ///
+    /// 不能用快照权限集合推断连续性：撤销后重授、禁用重启、版本切换与重装
+    /// 都会改变绑定代次，即使权限集合重新变回超集也必须让旧 NSH 令牌失败。
+    fn snapshot_with_binding(&self, plugin_id: &str) -> Option<(AuthorizationSnapshot, u64)> {
+        PluginManager::authorization_with_binding(self, plugin_id).ok()
     }
 
     /// 每次都回读管理器持久化后的有效权限集合，不做本地正向缓存。

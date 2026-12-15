@@ -1182,6 +1182,120 @@ fn nsh_services_enforce_command_narrowing_revoke_and_regrant() {
     assert!(cleanup.is_clean(), "退出清理失败：{cleanup:?}");
 }
 
+/// 真实多层宿主与重启回归：NSH 面板打开后纯新增运行时权限，下一次真实
+/// HostServiceStack 调用仍成功；重启后绑定代次与运行时授权保持，旧实例令牌拒绝。
+#[test]
+fn nsh_pure_grant_keeps_live_panel_and_survives_restart() {
+    let temp = TempRoot::new("p25p5-real-engine");
+    let root = temp.join("isolated");
+    let plugin_id = "dev.runba.p25p5.real";
+    let permissions = ["storage", "clipboard.read"];
+    let (backends, bindings) = Backends::new();
+    let engine =
+        PluginHostEngine::open_isolated_with_bindings(&root, PluginHostConfig::default(), bindings)
+            .expect("打开真实隔离引擎");
+    let package = nsh_package_with_commands(plugin_id, "1.0.0", &permissions);
+    install_package(&engine, &temp, "p25p5-real.runba", &package);
+    let (before_snapshot, binding_before) = engine
+        .manager()
+        .authorization_with_binding(plugin_id)
+        .expect("初始授权与绑定");
+    assert!(!before_snapshot.has_permission("clipboard.read"));
+
+    let cancel = CancelToken::new();
+    let routed = engine
+        .route_command_with_services(
+            &runba_plugin_host::CommandRequest::empty(plugin_id, "panel"),
+            &cancel,
+        )
+        .expect("打开 NSH 面板");
+    let RoutedCommand::NshView { session, .. } = routed else {
+        panic!("view 命令应路由到 NSH");
+    };
+    let old_instance = session.token.instance_id.clone();
+    let denied = dispatch_nsh(&engine, &session, 1, "clipboard.readText", json!({}));
+    assert_nsh_error(&denied, "permission-denied");
+
+    backends.clipboard.state.lock().unwrap().text = Some("after-grant".to_owned());
+    let granted = engine
+        .manager()
+        .grant_permission(plugin_id, "clipboard.read")
+        .expect("纯新增运行时授权");
+    let (after_snapshot, binding_after) = engine
+        .manager()
+        .authorization_with_binding(plugin_id)
+        .expect("授权后绑定");
+    assert!(granted.epoch > before_snapshot.epoch);
+    assert_eq!(after_snapshot.epoch, granted.epoch);
+    assert_eq!(binding_after, binding_before);
+    let allowed = dispatch_nsh(&engine, &session, 2, "clipboard.readText", json!({}));
+    assert_eq!(
+        assert_nsh_ok(&allowed).get("text"),
+        Some(&json!("after-grant"))
+    );
+    assert_eq!(
+        engine
+            .nsh_runtime()
+            .instance_status(old_instance.as_str())
+            .map(|state| state.0),
+        Some(runba_nsh_runtime::InstanceStatus::Active)
+    );
+    let cleanup = engine.shutdown();
+    assert!(cleanup.is_clean(), "退出清理失败：{cleanup:?}");
+    drop(engine);
+
+    // 持久化重启：纯授权带来的 runtime_granted 保留；退出停止会按既有语义推进
+    // epoch 与绑定代次，新实例可继续调用，重启前旧令牌不能在新运行时复活。
+    let (backends2, bindings2) = Backends::new();
+    let reopened = PluginHostEngine::open_isolated_with_bindings(
+        &root,
+        PluginHostConfig::default(),
+        bindings2,
+    )
+    .expect("重启打开真实隔离引擎");
+    let (restarted_snapshot, binding_restart) = reopened
+        .manager()
+        .authorization_with_binding(plugin_id)
+        .expect("重启后授权与绑定");
+    assert!(binding_restart > binding_after);
+    assert!(restarted_snapshot.epoch >= after_snapshot.epoch);
+    assert!(restarted_snapshot.has_permission("clipboard.read"));
+    let routed = reopened
+        .route_command_with_services(
+            &runba_plugin_host::CommandRequest::empty(plugin_id, "panel"),
+            &cancel,
+        )
+        .expect("重启后打开 NSH 面板");
+    let RoutedCommand::NshView {
+        session: new_session,
+        ..
+    } = routed
+    else {
+        panic!("重启后 view 命令应路由到 NSH");
+    };
+    assert_eq!(new_session.token.binding_epoch, binding_restart);
+    backends2.clipboard.state.lock().unwrap().text = Some("after-restart".to_owned());
+    let allowed_after_restart =
+        dispatch_nsh(&reopened, &new_session, 3, "clipboard.readText", json!({}));
+    assert_eq!(
+        assert_nsh_ok(&allowed_after_restart).get("text"),
+        Some(&json!("after-restart"))
+    );
+    let stale_after_restart = reopened.nsh_runtime().dispatch_host_call(
+        old_instance.as_str(),
+        nsh_payload(&session, 4, "clipboard.readText", json!({})),
+    );
+    assert_eq!(stale_after_restart.status, HostCallResultStatus::Error);
+    assert_eq!(
+        reopened
+            .nsh_runtime()
+            .instance_status(old_instance.as_str()),
+        None
+    );
+    let cleanup = reopened.shutdown();
+    assert!(cleanup.is_clean());
+}
+
 /// 通过 P11 预检报告验证权限差异四字段：新增、移除、不变与曾撤销，仍由 P11 单一来源。
 #[test]
 fn permission_diff_reports_added_removed_unchanged_and_revoked() {

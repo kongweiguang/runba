@@ -7,6 +7,7 @@ mod common;
 
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::{
@@ -19,12 +20,12 @@ use runba_contracts::{
     validate_request,
 };
 use runba_nsh_runtime::{
-    AuthorizationOracle, InstanceStatus, NshLaunch, NshLifecycle, NshRuntime, NshRuntimeConfig,
-    NshStopReason, StaticOracle, build_policy, validate_activation_static,
+    AuthorizationOracle, InstanceStatus, NshErrorKind, NshLaunch, NshLifecycle, NshRuntime,
+    NshRuntimeConfig, NshStopReason, StaticOracle, build_policy, validate_activation_static,
 };
 use runba_plugin_manager::{
-    AuthorizationSnapshot, InstallApproval, ManagerConfig, PackageSource, PluginLifecycle,
-    PluginManager, PluginState, StopReason,
+    AuthorizationSnapshot, InstallApproval, ManagerConfig, NoopLifecycle, PackageSource,
+    PluginLifecycle, PluginManager, PluginState, RuntimeDescriptor, StopReason,
 };
 use serde_json::{Value, json};
 
@@ -818,4 +819,551 @@ fn p11_manual_stop_and_reinstall_epochs_work_with_runtime() {
         call_payload(&second.request, 83, "storage.list", json!({})),
     );
     assert_result_error(&old_after_reinstall, ErrorCode::Unavailable);
+}
+
+/// 写入指定版本/权限组合的真实 NSH 夹具包；只落在测试隔离根。
+fn write_variant_package(
+    workspace: &TestWorkspace,
+    version: &str,
+    permissions: &[&str],
+    command_permissions: Option<&[&str]>,
+) -> std::path::PathBuf {
+    let mut manifest: Value =
+        serde_json::from_slice(&fixture_plugin_json()).expect("解析夹具清单 JSON");
+    manifest["version"] = json!(version);
+    manifest["permissions"] = json!(permissions);
+    if let Some(command_permissions) = command_permissions {
+        manifest["commands"][0]["permissions"] = json!(command_permissions);
+    }
+    let bytes =
+        build_package_with_manifest_bytes(serde_json::to_vec(&manifest).expect("编码变体清单"));
+    let path = workspace.root().join(format!("p25p4-{version}.runba"));
+    fs::write(&path, bytes).expect("写入变体测试包");
+    path
+}
+
+/// 打开不带生命周期停止钩子的真实管理器并安装变体包；用于验证 NSH 运行时
+/// 自身也会依据绑定代次拒绝失效实例，而不是只依赖 P11 同步停止。
+fn install_variant_without_lifecycle(
+    workspace: &TestWorkspace,
+    services: Arc<RecordingServices>,
+    version: &str,
+    permissions: &[&str],
+    command_permissions: Option<&[&str]>,
+) -> (PluginManager, NshRuntime, RuntimeDescriptor) {
+    let path = write_variant_package(workspace, version, permissions, command_permissions);
+    let manager = PluginManager::open(
+        workspace.paths().clone(),
+        ManagerConfig::default(),
+        Arc::new(NoopLifecycle),
+    )
+    .expect("打开无停止钩子管理器");
+    let runtime = NshRuntime::new(
+        Arc::new(manager.clone()),
+        services,
+        NshRuntimeConfig::default(),
+    )
+    .expect("构造 NSH 运行时");
+    let report = manager
+        .preflight(PackageSource::local(&path))
+        .expect("预检变体包");
+    manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("安装变体包");
+    let descriptor = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("解析变体描述符");
+    (manager, runtime, descriptor)
+}
+
+/// 真正新增运行时权限后，存活 NSH 实例下一次实际 host.call 必须继续成功，
+/// 授权 epoch 仍递增且新权限生效；命令级权限收窄仍保持上限。
+#[test]
+fn grant_permission_keeps_live_nsh_instance_calling_with_incremented_epoch() {
+    let workspace = TestWorkspace::new("p25p4-grant-live");
+    let services = RecordingServices::new();
+    let (manager, runtime, descriptor) = install_variant_without_lifecycle(
+        &workspace,
+        services.clone(),
+        "1.0.0",
+        &["storage", "clipboard.read", "clipboard.write"],
+        None,
+    );
+    let (before_snapshot, binding_before) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .expect("授权前快照与绑定");
+    assert!(!before_snapshot.has_permission("clipboard.read"));
+    let session = runtime
+        .open_instance(&descriptor, &NshLaunch::empty("panel"))
+        .expect("打开实例");
+    assert_eq!(session.token.epoch, before_snapshot.epoch);
+    assert_eq!(session.token.binding_epoch, binding_before);
+    let instance_id = session.token.instance_id.clone();
+
+    let denied = runtime.dispatch_host_call(
+        &instance_id,
+        call_payload(&session.request, 90, "clipboard.readText", json!({})),
+    );
+    assert_result_error(&denied, ErrorCode::PermissionDenied);
+    assert_eq!(services.clipboard_reads.load(Ordering::SeqCst), 0);
+
+    let granted = manager
+        .grant_permission(PLUGIN_ID, "clipboard.read")
+        .expect("真正新增运行时权限");
+    let (after_snapshot, binding_after) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .expect("授权后快照与绑定");
+    assert!(granted.epoch > before_snapshot.epoch);
+    assert!(after_snapshot.has_permission("clipboard.read"));
+    assert_eq!(binding_after, binding_before, "纯授权不改变绑定代次");
+    assert_eq!(
+        runtime
+            .instance_status(&instance_id)
+            .map(|(status, _)| status),
+        Some(InstanceStatus::Active)
+    );
+
+    let after_grant = runtime.dispatch_host_call(
+        &instance_id,
+        call_payload(&session.request, 91, "clipboard.readText", json!({})),
+    );
+    let result = assert_result_ok(&after_grant);
+    assert_eq!(
+        result.get("text"),
+        Some(&json!("fake-clipboard")),
+        "授权后同一实例应实际到达宿主服务"
+    );
+    assert_eq!(services.clipboard_reads.load(Ordering::SeqCst), 1);
+    let stored = runtime.dispatch_host_call(
+        &instance_id,
+        call_payload(
+            &session.request,
+            92,
+            "storage.set",
+            json!({"key": "after-grant", "value": "alive"}),
+        ),
+    );
+    assert_result_ok(&stored);
+    assert_eq!(
+        runtime
+            .instance_status(&instance_id)
+            .map(|(status, _)| status),
+        Some(InstanceStatus::Active)
+    );
+    assert_eq!(runtime.stale_rejections(), 0);
+}
+
+/// 命令级 permissions 上限在纯授权后仍生效：即使运行时授予新权限，命令未声明的
+/// 宿主方法继续被拒绝且不会触达服务，实例本身保持存活。
+#[test]
+fn grant_permission_still_respects_command_permission_ceiling() {
+    let workspace = TestWorkspace::new("p25p4-grant-command-cap");
+    let services = RecordingServices::new();
+    let (manager, runtime, descriptor) = install_variant_without_lifecycle(
+        &workspace,
+        services.clone(),
+        "1.0.0",
+        &["storage", "clipboard.read"],
+        Some(&["storage"]),
+    );
+    let session = runtime
+        .open_instance(&descriptor, &NshLaunch::empty("panel"))
+        .expect("打开实例");
+    manager
+        .grant_permission(PLUGIN_ID, "clipboard.read")
+        .expect("运行时授予 clipboard.read");
+    assert!(manager.has_permission(PLUGIN_ID, "clipboard.read"));
+    let denied = runtime.dispatch_host_call(
+        &session.token.instance_id,
+        call_payload(&session.request, 93, "clipboard.readText", json!({})),
+    );
+    assert_result_error(&denied, ErrorCode::PermissionDenied);
+    assert_eq!(services.clipboard_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        runtime
+            .instance_status(&session.token.instance_id)
+            .map(|(status, _)| status),
+        Some(InstanceStatus::Active)
+    );
+    let stored = runtime.dispatch_host_call(
+        &session.token.instance_id,
+        call_payload(
+            &session.request,
+            94,
+            "storage.set",
+            json!({"key": "cap", "value": "ok"}),
+        ),
+    );
+    assert_result_ok(&stored);
+}
+
+/// 撤销后重新授予即使权限集合恢复为原超集，也不得复活旧实例令牌；
+/// 禁用重启同样提升绑定代次，旧令牌在新实例打开后仍保持失效。
+#[test]
+fn revoke_regrant_and_disable_restart_never_revive_old_nsh_tokens() {
+    let workspace = TestWorkspace::new("p25p4-revoke-regrant");
+    let services = RecordingServices::new();
+    let (manager, runtime, _initial_descriptor) = install_variant_without_lifecycle(
+        &workspace,
+        services.clone(),
+        "1.0.0",
+        &["storage", "clipboard.read"],
+        None,
+    );
+    manager
+        .grant_permission(PLUGIN_ID, "clipboard.read")
+        .expect("首次授权");
+    let descriptor = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("首次授权后解析当前描述符");
+    let old = runtime
+        .open_instance(&descriptor, &NshLaunch::empty("panel"))
+        .expect("打开旧实例");
+    let ok = runtime.dispatch_host_call(
+        &old.token.instance_id,
+        call_payload(&old.request, 95, "clipboard.readText", json!({})),
+    );
+    assert_result_ok(&ok);
+    assert_eq!(services.clipboard_reads.load(Ordering::SeqCst), 1);
+
+    // 无生命周期停止钩子时旧记录仍被标记 live；绑定代次仍必须在下一次调用拒绝它。
+    let revoked = manager
+        .revoke_permission(PLUGIN_ID, "clipboard.read")
+        .expect("撤销");
+    let stale_before = runtime.stale_rejections();
+    let rejected = runtime.dispatch_host_call(
+        &old.token.instance_id,
+        call_payload(&old.request, 96, "clipboard.readText", json!({})),
+    );
+    assert_result_error(&rejected, ErrorCode::PermissionDenied);
+    assert_eq!(
+        runtime
+            .instance_status(&old.token.instance_id)
+            .map(|(status, _)| status),
+        Some(InstanceStatus::Stopped)
+    );
+    assert!(runtime.stale_rejections() > stale_before);
+    assert_eq!(services.clipboard_reads.load(Ordering::SeqCst), 1);
+
+    // 撤销窗口内新打开的实例也会在“撤销后重新授予”时失效；重授本身是失效边界。
+    let descriptor_revoked = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("撤销后描述符");
+    let revoked_window = runtime
+        .open_instance(&descriptor_revoked, &NshLaunch::empty("panel"))
+        .expect("撤销窗口打开实例");
+    let (_, binding_revoked_window) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .expect("撤销窗口绑定");
+    let revoked_ok = runtime.dispatch_host_call(
+        &revoked_window.token.instance_id,
+        call_payload(
+            &revoked_window.request,
+            970,
+            "storage.set",
+            json!({"key": "revoked-window", "value": "ok"}),
+        ),
+    );
+    assert_result_ok(&revoked_ok);
+
+    let regranted = manager
+        .grant_permission(PLUGIN_ID, "clipboard.read")
+        .expect("重新授予");
+    let (after_regrant, binding_after_regrant) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .expect("重授后绑定");
+    assert!(regranted.epoch > revoked.epoch);
+    assert!(binding_after_regrant > binding_revoked_window);
+    assert_eq!(
+        after_regrant.effective_granted,
+        manager
+            .authorization(PLUGIN_ID)
+            .expect("当前授权")
+            .effective_granted
+    );
+    let revoked_window_after_regrant = runtime.dispatch_host_call(
+        &revoked_window.token.instance_id,
+        call_payload(
+            &revoked_window.request,
+            971,
+            "storage.set",
+            json!({"key": "revoked-window", "value": "stale"}),
+        ),
+    );
+    assert_result_error(&revoked_window_after_regrant, ErrorCode::PermissionDenied);
+    let old_after_regrant = runtime.dispatch_host_call(
+        &old.token.instance_id,
+        call_payload(&old.request, 97, "clipboard.readText", json!({})),
+    );
+    assert_result_error(&old_after_regrant, ErrorCode::Unavailable);
+    assert_eq!(
+        services.clipboard_reads.load(Ordering::SeqCst),
+        1,
+        "撤销后重授不得让旧令牌复活"
+    );
+
+    let descriptor2 = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("重授后描述符");
+    let fresh = runtime
+        .open_instance(&descriptor2, &NshLaunch::empty("panel"))
+        .expect("重授后新实例");
+    assert_eq!(fresh.token.binding_epoch, binding_after_regrant);
+    assert_ne!(fresh.token.instance_id, old.token.instance_id);
+    let fresh_ok = runtime.dispatch_host_call(
+        &fresh.token.instance_id,
+        call_payload(&fresh.request, 98, "clipboard.readText", json!({})),
+    );
+    assert_result_ok(&fresh_ok);
+    assert_eq!(services.clipboard_reads.load(Ordering::SeqCst), 2);
+
+    // 禁用再启用：绑定代次提升；旧实例下一次调用立即停止且不能因重新启用而复活。
+    manager.disable_plugin(PLUGIN_ID).expect("禁用");
+    let rejected_disabled = runtime.dispatch_host_call(
+        &fresh.token.instance_id,
+        call_payload(&fresh.request, 99, "clipboard.readText", json!({})),
+    );
+    assert_result_error(&rejected_disabled, ErrorCode::PermissionDenied);
+    manager.enable_plugin(PLUGIN_ID).expect("重新启用");
+    let old_after_enable = runtime.dispatch_host_call(
+        &fresh.token.instance_id,
+        call_payload(&fresh.request, 100, "clipboard.readText", json!({})),
+    );
+    assert_result_error(&old_after_enable, ErrorCode::Unavailable);
+    assert_eq!(services.clipboard_reads.load(Ordering::SeqCst), 2);
+    let descriptor3 = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("重新启用后描述符");
+    let after_enable = runtime
+        .open_instance(&descriptor3, &NshLaunch::empty("panel"))
+        .expect("重新启用后新实例");
+    assert!(after_enable.token.binding_epoch > fresh.token.binding_epoch);
+    assert!(after_enable.token.epoch >= descriptor3.authorization.epoch);
+    let enabled_ok = runtime.dispatch_host_call(
+        &after_enable.token.instance_id,
+        call_payload(
+            &after_enable.request,
+            101,
+            "storage.set",
+            json!({"key": "enabled", "value": "ok"}),
+        ),
+    );
+    assert_result_ok(&enabled_ok);
+}
+
+/// 版本切换与卸载重装即使权限集合相同，旧 NSH 令牌也必须永久失效且不能复活。
+#[test]
+fn version_switch_and_reinstall_never_revive_old_nsh_tokens() {
+    let workspace = TestWorkspace::new("p25p4-version-reinstall");
+    let services = RecordingServices::new();
+    let (manager, runtime, descriptor) = install_variant_without_lifecycle(
+        &workspace,
+        services.clone(),
+        "1.0.0",
+        &["storage", "clipboard.read"],
+        None,
+    );
+    let old = runtime
+        .open_instance(&descriptor, &NshLaunch::empty("panel"))
+        .expect("打开 v1 实例");
+    let old_binding = old.token.binding_epoch;
+
+    let v2_path = write_variant_package(&workspace, "2.0.0", &["storage", "clipboard.read"], None);
+    let report = manager
+        .preflight(PackageSource::local(&v2_path))
+        .expect("预检 v2");
+    manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("升级 v2");
+    let descriptor_v2 = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("v2 描述符");
+    let (_, v2_binding) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .expect("v2 绑定");
+    assert!(v2_binding > old_binding);
+    assert!(descriptor_v2.authorization.epoch > descriptor.authorization.epoch);
+    let stale_v1 = runtime.dispatch_host_call(
+        &old.token.instance_id,
+        call_payload(&old.request, 102, "storage.get", json!({"key": "x"})),
+    );
+    assert_result_error(&stale_v1, ErrorCode::PermissionDenied);
+    assert_eq!(
+        runtime
+            .instance_status(&old.token.instance_id)
+            .map(|(status, _)| status),
+        Some(InstanceStatus::Stopped)
+    );
+    let v2 = runtime
+        .open_instance(&descriptor_v2, &NshLaunch::empty("panel"))
+        .expect("打开 v2 实例");
+    assert_eq!(v2.token.binding_epoch, v2_binding);
+    assert_eq!(v2.token.epoch, descriptor_v2.authorization.epoch);
+    let v2_ok = runtime.dispatch_host_call(
+        &v2.token.instance_id,
+        call_payload(&v2.request, 103, "storage.get", json!({"key": "x"})),
+    );
+    assert_result_ok(&v2_ok);
+
+    // 卸载后重装同版本：旧 v2 实例即使仍被记录为 live，也因绑定代次不同被拒绝。
+    manager.uninstall_plugin(PLUGIN_ID).expect("卸载");
+    let stale_uninstalled = runtime.dispatch_host_call(
+        &v2.token.instance_id,
+        call_payload(&v2.request, 104, "storage.get", json!({"key": "x"})),
+    );
+    assert_result_error(&stale_uninstalled, ErrorCode::PermissionDenied);
+    assert_eq!(
+        runtime
+            .instance_status(&v2.token.instance_id)
+            .map(|(status, _)| status),
+        Some(InstanceStatus::Stopped)
+    );
+    let report = manager
+        .preflight(PackageSource::local(&v2_path))
+        .expect("重装预检");
+    manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("重装 v2");
+    let descriptor_reinstall = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("重装描述符");
+    let (_, reinstall_binding) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .expect("重装绑定");
+    assert!(reinstall_binding > v2_binding);
+    let stale_after_reinstall = runtime.dispatch_host_call(
+        &v2.token.instance_id,
+        call_payload(&v2.request, 105, "storage.get", json!({"key": "x"})),
+    );
+    assert_result_error(&stale_after_reinstall, ErrorCode::Unavailable);
+    let reinstalled = runtime
+        .open_instance(&descriptor_reinstall, &NshLaunch::empty("panel"))
+        .expect("重装后实例");
+    assert_eq!(reinstalled.token.binding_epoch, reinstall_binding);
+    assert_ne!(reinstalled.token.instance_id, v2.token.instance_id);
+    let reinstalled_ok = runtime.dispatch_host_call(
+        &reinstalled.token.instance_id,
+        call_payload(
+            &reinstalled.request,
+            106,
+            "storage.get",
+            json!({"key": "x"}),
+        ),
+    );
+    assert_result_ok(&reinstalled_ok);
+}
+
+/// NshPanel 重开前刷新描述符：同绑定代次下允许纯新增授权刷新到新 epoch，
+/// 撤销重授、禁用重启或版本变化等失效边界必须拒绝且不改写描述符。
+#[test]
+fn refresh_descriptor_authorization_follows_binding_continuity_only() {
+    let workspace = TestWorkspace::new("p25p5-refresh-descriptor");
+    let services = RecordingServices::new();
+    let (manager, runtime, descriptor) = install_variant_without_lifecycle(
+        &workspace,
+        services,
+        "1.0.0",
+        &["storage", "clipboard.read"],
+        None,
+    );
+    let initial = runtime
+        .open_instance(&descriptor, &NshLaunch::empty("panel"))
+        .expect("打开初始实例");
+    let expected_binding = initial.token.binding_epoch;
+    let initial_epoch = descriptor.authorization.epoch;
+    let granted = manager
+        .grant_permission(PLUGIN_ID, "clipboard.read")
+        .expect("纯新增授权");
+    assert!(granted.epoch > initial_epoch);
+
+    let mut refreshed = descriptor.clone();
+    runtime
+        .refresh_descriptor_authorization(&mut refreshed, expected_binding)
+        .expect("同绑定代次下应刷新描述符");
+    assert_eq!(refreshed.authorization.epoch, granted.epoch);
+    assert!(refreshed.authorization.has_permission("clipboard.read"));
+    let reopened = runtime
+        .open_instance(&refreshed, &NshLaunch::empty("panel"))
+        .expect("刷新后重开实例");
+    assert_eq!(reopened.token.binding_epoch, expected_binding);
+    assert_eq!(reopened.token.epoch, granted.epoch);
+
+    // 撤销后绑定代次推进：旧绑定刷新必须拒绝且不改写描述符。
+    manager
+        .revoke_permission(PLUGIN_ID, "clipboard.read")
+        .expect("撤销权限");
+    let epoch_before_failed_refresh = refreshed.authorization.epoch;
+    let error = runtime
+        .refresh_descriptor_authorization(&mut refreshed, expected_binding)
+        .expect_err("撤销后旧绑定不得刷新");
+    assert_eq!(error.kind(), NshErrorKind::PermissionDenied);
+    assert_eq!(refreshed.authorization.epoch, epoch_before_failed_refresh);
+
+    // 撤销后重新授予即使权限集合恢复，旧绑定仍不得刷新或重开。
+    manager
+        .grant_permission(PLUGIN_ID, "clipboard.read")
+        .expect("重新授予");
+    assert!(
+        runtime
+            .refresh_descriptor_authorization(&mut refreshed, expected_binding)
+            .is_err()
+    );
+    let fresh_descriptor = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("重授后描述符");
+    let fresh = runtime
+        .open_instance(&fresh_descriptor, &NshLaunch::empty("panel"))
+        .expect("重授后新实例");
+    assert!(fresh.token.binding_epoch > expected_binding);
+
+    // 禁用再启用同样推进绑定；版本切换更新版本并拒绝旧绑定刷新。
+    let fresh_binding = fresh.token.binding_epoch;
+    manager.disable_plugin(PLUGIN_ID).expect("禁用");
+    manager.enable_plugin(PLUGIN_ID).expect("启用");
+    let mut after_enable = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .expect("启用后描述符");
+    assert!(
+        runtime
+            .refresh_descriptor_authorization(&mut after_enable, fresh_binding)
+            .is_err(),
+        "禁用重启后旧绑定不得刷新"
+    );
+    let (_, after_enable_binding) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .expect("启用后绑定");
+    runtime
+        .refresh_descriptor_authorization(&mut after_enable, after_enable_binding)
+        .expect("当前绑定可刷新启用后的描述符");
+    let before_update = after_enable.authorization.epoch;
+    let v2_path = write_variant_package(&workspace, "2.0.0", &["storage", "clipboard.read"], None);
+    let report = manager
+        .preflight(PackageSource::local(&v2_path))
+        .expect("预检 v2");
+    manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("升级 v2");
+    let (updated_snapshot, _) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .expect("v2 绑定");
+    assert!(updated_snapshot.epoch > before_update);
+    let mut stale_version = after_enable;
+    assert!(
+        runtime
+            .refresh_descriptor_authorization(&mut stale_version, after_enable_binding)
+            .is_err(),
+        "版本切换后旧描述符不得刷新重开"
+    );
 }

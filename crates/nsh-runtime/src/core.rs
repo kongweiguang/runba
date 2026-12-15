@@ -42,10 +42,13 @@ use crate::services::{
 use crate::stop::NshStopReason;
 use crate::ui_sets::ensure_nsh_ui_sets;
 
-/// 实例令牌：每次打开面板绑定插件、请求、实例、代次与授权 epoch。
+/// 实例令牌：每次打开面板绑定插件、请求、实例、代次、授权 epoch 与绑定代次。
 ///
 /// HostChannel 处理器闭包持有该令牌；任何旧实例或旧代次的迟到调用即使绕过 NSH
 /// 队列，也会在核心注册表比对失败后被拒绝，不能进入新实例或宿主服务。
+/// `epoch` 仍是打开时的公开授权 epoch（每次权限变更递增），`binding_epoch` 是
+/// 仅失效事件提升的绑定连续性标识；后续 host.call 核对绑定代次，使真正新增
+/// 权限时存活面板可继续调用，同时旧令牌无法在撤销重授/重启/升级/重装后复活。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceToken {
     pub plugin_id: String,
@@ -53,6 +56,8 @@ pub struct InstanceToken {
     pub request_id: String,
     pub generation: u64,
     pub epoch: u64,
+    #[serde(default)]
+    pub binding_epoch: u64,
 }
 
 /// 核心实例状态；由运行时状态机与面板生命周期共同推进。
@@ -301,10 +306,10 @@ impl NshRuntime {
         ensure_nsh_ui_sets();
         ensure_descriptor_authorization(descriptor)?;
         let selected = select_view_command(descriptor, launch)?;
-        let snapshot = self
+        let (snapshot, binding_epoch) = self
             .core
             .oracle
-            .snapshot(&descriptor.plugin_id)
+            .snapshot_with_binding(&descriptor.plugin_id)
             .ok_or_else(|| {
                 NshError::new(
                     NshErrorKind::PermissionDenied,
@@ -315,6 +320,12 @@ impl NshRuntime {
             return Err(NshError::new(
                 NshErrorKind::PermissionDenied,
                 "插件未激活，拒绝创建 NSH 实例",
+            ));
+        }
+        if binding_epoch == 0 {
+            return Err(NshError::new(
+                NshErrorKind::PermissionDenied,
+                "插件实例绑定代次无效，拒绝创建 NSH 实例",
             ));
         }
         if snapshot.epoch != descriptor.authorization.epoch {
@@ -362,6 +373,7 @@ impl NshRuntime {
             request_id: request_id.clone(),
             generation,
             epoch: snapshot.epoch,
+            binding_epoch,
         };
         let channel = HostChannel::new();
         channel.set_params(launch_params(&request));
@@ -400,6 +412,57 @@ impl NshRuntime {
             entry_path: selected.entry_path,
             nsh_data_dir,
         })
+    }
+
+    /// 为存活面板刷新同一绑定代次下的公开授权快照，供回收/重试/恢复重开前更新描述符。
+    ///
+    /// 仅当插件仍有效、版本未变且实例绑定代次与打开时一致时才允许把描述符
+    /// authorization 更新到当前公开 epoch；撤销后重授、禁用重启、版本切换或重装
+    /// 会改变绑定代次，必须返回 PermissionDenied，不能借刷新让失效实例复活。
+    pub fn refresh_descriptor_authorization(
+        &self,
+        descriptor: &mut RuntimeDescriptor,
+        expected_binding_epoch: u64,
+    ) -> Result<(), NshError> {
+        let (snapshot, binding_epoch) = self
+            .core
+            .oracle
+            .snapshot_with_binding(&descriptor.plugin_id)
+            .ok_or_else(|| {
+                NshError::new(
+                    NshErrorKind::PermissionDenied,
+                    "插件当前没有有效授权，不能重新打开面板",
+                )
+            })?;
+        if !snapshot.effective {
+            return Err(NshError::new(
+                NshErrorKind::PermissionDenied,
+                "插件未激活，拒绝重新打开面板",
+            ));
+        }
+        if snapshot.plugin_version != descriptor.version {
+            return Err(NshError::new(
+                NshErrorKind::PermissionDenied,
+                "插件版本已变化，需重新解析运行时描述符",
+            ));
+        }
+        if expected_binding_epoch == 0
+            || binding_epoch == 0
+            || binding_epoch != expected_binding_epoch
+        {
+            return Err(NshError::new(
+                NshErrorKind::PermissionDenied,
+                "授权状态或实例绑定代次已变化，旧面板不能重新打开",
+            ));
+        }
+        if snapshot.epoch < descriptor.authorization.epoch {
+            return Err(NshError::new(
+                NshErrorKind::PermissionDenied,
+                "描述符授权代次发生倒退，拒绝重新打开面板",
+            ));
+        }
+        descriptor.authorization = snapshot;
+        Ok(())
     }
 
     /// 从当前描述符入口重新读取磁盘源码；不绑定具体命令上下文，供面板 reload 使用。
@@ -785,9 +848,16 @@ impl Core {
         };
         let identity = CallIdentity::from_call(&call);
 
-        // 先取当前权威快照；若授权代次已变化，立即停止实例并拒绝旧回调。
-        let snapshot = match self.oracle.snapshot(&frozen.token.plugin_id) {
-            Some(snapshot) if snapshot.effective && snapshot.epoch == frozen.token.epoch => {
+        // 先取当前权威快照与绑定代次；真正新增权限只推进 epoch，不改变绑定
+        // 代次，存活面板继续逐次核验当前权限；任何失效事件都会提升绑定代次，
+        // 立即停止实例并拒绝旧回调。版本也一并核对，防止版本切换后旧令牌复活。
+        let snapshot = match self.oracle.snapshot_with_binding(&frozen.token.plugin_id) {
+            Some((snapshot, binding_epoch))
+                if snapshot.effective
+                    && snapshot.plugin_version == frozen.descriptor.version
+                    && binding_epoch == frozen.token.binding_epoch
+                    && snapshot.epoch >= frozen.token.epoch =>
+            {
                 snapshot
             }
             Some(_) | None => {

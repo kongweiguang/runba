@@ -162,6 +162,9 @@ pub struct NshPanel {
     last_good_source: Option<String>,
     current_source: Option<String>,
     loaded_at: Instant,
+    /// 当前逻辑面板首次打开时绑定的实例连续性代次；授权后回收/错误重试只能用
+    /// 同绑定代次下的最新公开 epoch 刷新描述符，失效边界后禁止复活。
+    binding_epoch: Option<u64>,
     poller_started: bool,
     /// 用户点击重试后，新实例 Ready 时再清零失败计数，失败期间保留隔离状态。
     pending_reset_on_ready: bool,
@@ -192,6 +195,7 @@ impl NshPanel {
             })?;
         }
         let session = runtime.open_instance(&descriptor, &launch)?;
+        let binding_epoch = Some(session.token.binding_epoch);
         let boundary = Arc::new(Mutex::new(BoundaryShared::default()));
         let app = create_app_view(
             &runtime,
@@ -221,6 +225,7 @@ impl NshPanel {
             last_good_source: None,
             current_source,
             loaded_at: Instant::now(),
+            binding_epoch,
             poller_started: false,
             pending_reset_on_ready: false,
             exit_requested: false,
@@ -710,27 +715,24 @@ impl NshPanel {
         cx: &mut Context<Self>,
         reset_boundary: bool,
     ) -> Result<(), NshError> {
+        // 同绑定代次下（通常来自纯新增授权）公开 epoch 可能已递增；重开前按
+        // 当前授权刷新描述符，避免沿用旧 E0 必然失败，同时拒绝已失效绑定代次。
+        if let Some(expected_binding) = self.binding_epoch
+            && let Err(error) = self
+                .runtime
+                .refresh_descriptor_authorization(&mut self.descriptor, expected_binding)
+        {
+            self.record_reopen_failure(error.clone(), cx);
+            return Err(error);
+        }
         let new_session = match self.runtime.open_instance(&self.descriptor, &self.launch) {
             Ok(session) => session,
             Err(error) => {
-                self.record_synthetic_failure(error.code(), error.message().to_owned());
-                let (failures, revision) = {
-                    let boundary = self
-                        .boundary
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    (boundary.failures, boundary.revision)
-                };
-                self.handled_revision = revision;
-                let status = if failures >= self.runtime.config().safe_mode_threshold {
-                    NshPanelStatus::SafeMode
-                } else {
-                    NshPanelStatus::Failed
-                };
-                self.enter_terminal_failure(status, cx);
+                self.record_reopen_failure(error.clone(), cx);
                 return Err(error);
             }
         };
+        let new_binding_epoch = Some(new_session.token.binding_epoch);
         let theme = self.options.theme.clone();
         let boundary = if reset_boundary {
             Arc::new(Mutex::new(BoundaryShared::default()))
@@ -768,6 +770,7 @@ impl NshPanel {
         };
         self.boundary = boundary;
         self.session = Some(new_session);
+        self.binding_epoch = new_binding_epoch;
         self.current_source = self.session.as_ref().map(|session| session.source.clone());
         self.app = Some(new_app);
         self.status = NshPanelStatus::Loading;
@@ -777,6 +780,25 @@ impl NshPanel {
         self.loaded_at = Instant::now();
         cx.notify();
         Ok(())
+    }
+
+    /// 重开失败统一进入终端错误/安全模式并停止旧 AppView，记录可诊断失败。
+    fn record_reopen_failure(&mut self, error: NshError, cx: &mut Context<Self>) {
+        self.record_synthetic_failure(error.code(), error.message().to_owned());
+        let (failures, revision) = {
+            let boundary = self
+                .boundary
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (boundary.failures, boundary.revision)
+        };
+        self.handled_revision = revision;
+        let status = if failures >= self.runtime.config().safe_mode_threshold {
+            NshPanelStatus::SafeMode
+        } else {
+            NshPanelStatus::Failed
+        };
+        self.enter_terminal_failure(status, cx);
     }
 
     /// 停止当前 AppView；`AppView::stop` 会等待引擎线程退出，随后丢弃实体释放资源。

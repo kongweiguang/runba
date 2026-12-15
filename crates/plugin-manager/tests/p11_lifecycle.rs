@@ -1714,3 +1714,136 @@ fn revocation_and_rollback_persist_monotonic_epochs_across_restart() {
     assert!(revoked_again.epoch > before_revoke);
     assert!(!reopened.has_permission("com.example.revoke", "clipboard.read"));
 }
+
+/// 绑定代次只在真正失效时推进：纯新增授权与撤销后重授不靠权限集合连续性，
+/// 禁用重启、版本切换、手动停止与卸载重装都使旧取值失效且持久化。
+#[test]
+fn binding_epoch_tracks_invalidation_not_permission_set_superset() {
+    let env = TestEnv::new("p11-binding-epoch");
+    let fake = Arc::new(FakeLifecycle::default());
+    let lifecycle: Arc<dyn runba_plugin_manager::PluginLifecycle> = fake.clone();
+    let manager = env.manager_with(env.config(), lifecycle);
+    let id = "com.example.binding";
+    let package = common::nsh_package(id, "1.0.0", &["storage", "clipboard.read"]);
+    let path = env.write_package("binding-1.runba", &package);
+    let report = manager
+        .preflight(PackageSource::local(&path))
+        .expect("预检");
+    let receipt = manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("安装");
+    let epoch0 = receipt.authorization.epoch;
+    let (_, binding0) = manager.authorization_with_binding(id).expect("初始绑定");
+    assert_eq!(binding0, epoch0);
+
+    // 纯新增权限：公开 epoch 递增，绑定代次保持不变。
+    let granted = manager
+        .grant_permission(id, "clipboard.read")
+        .expect("授权");
+    let (_, binding1) = manager.authorization_with_binding(id).expect("授权后绑定");
+    assert!(granted.epoch > epoch0);
+    assert_eq!(binding1, binding0, "纯新增授权不应中断存活实例绑定");
+
+    // 撤销后重授：权限集合恢复到与授权后完全一致，但绑定代次已因撤销提升且不回落。
+    let revoked = manager
+        .revoke_permission(id, "clipboard.read")
+        .expect("撤销");
+    let (_, binding2) = manager.authorization_with_binding(id).expect("撤销后绑定");
+    assert!(revoked.epoch > granted.epoch);
+    assert!(binding2 > binding1);
+    let regranted = manager
+        .grant_permission(id, "clipboard.read")
+        .expect("重新授权");
+    let (regranted_snapshot, binding3) =
+        manager.authorization_with_binding(id).expect("重授后绑定");
+    assert!(regranted.epoch > revoked.epoch);
+    assert!(
+        binding3 > binding2,
+        "撤销后重授属于失效边界，旧令牌不能复活"
+    );
+    assert_eq!(
+        regranted_snapshot.effective_granted,
+        granted.effective_granted
+    );
+
+    // 禁用再启用：绑定代次两阶段都提升。
+    let disabled = manager.disable_plugin(id).expect("禁用");
+    let (_, binding4) = manager.authorization_with_binding(id).expect("禁用后绑定");
+    assert!(disabled.authorization.epoch > regranted.epoch);
+    assert!(binding4 > binding3);
+    let enabled = manager.enable_plugin(id).expect("启用");
+    let (_, binding5) = manager.authorization_with_binding(id).expect("启用后绑定");
+    assert!(enabled.authorization.epoch > disabled.authorization.epoch);
+    assert!(binding5 > binding4);
+
+    // 版本切换：新版本记录使用新绑定代次。
+    let v2 = common::nsh_package(id, "2.0.0", &["storage", "clipboard.read"]);
+    let v2_path = env.write_package("binding-2.runba", &v2);
+    let v2_report = manager
+        .preflight(PackageSource::local(&v2_path))
+        .expect("预检 v2");
+    let updated = manager
+        .confirm_install(
+            &v2_report.preflight_id,
+            &InstallApproval::all(&v2_report.manifest),
+        )
+        .expect("升级 v2");
+    let (_, binding6) = manager.authorization_with_binding(id).expect("升级后绑定");
+    assert!(updated.authorization.epoch > enabled.authorization.epoch);
+    assert!(binding6 > binding5);
+
+    // 手动停止与卸载重装都必须继续推进绑定代次。
+    assert!(manager.stop_plugin(id, StopReason::Manual).expect("停止"));
+    let (_, binding7) = manager.authorization_with_binding(id).expect("停止后绑定");
+    assert!(binding7 > binding6);
+    manager.uninstall_plugin(id).expect("卸载");
+    let report = manager
+        .preflight(PackageSource::local(&v2_path))
+        .expect("重装预检");
+    let reinstalled = manager
+        .confirm_install(
+            &report.preflight_id,
+            &InstallApproval::all(&report.manifest),
+        )
+        .expect("重装");
+    let (_, binding8) = manager.authorization_with_binding(id).expect("重装后绑定");
+    assert!(reinstalled.authorization.epoch > binding7);
+    assert!(binding8 > binding7);
+
+    // 重启持久化绑定代次，旧格式缺字段时以当前 epoch 补齐。
+    drop(manager);
+    let reopened = env.manager_with(env.config(), fake.clone());
+    let (_, persisted_binding) = reopened.authorization_with_binding(id).expect("重启后绑定");
+    assert_eq!(persisted_binding, binding8);
+    let registry_path = reopened.plugin_root().join("registry.json");
+    let mut registry: serde_json::Value =
+        serde_json::from_slice(&fs::read(&registry_path).expect("读取注册表"))
+            .expect("注册表 JSON");
+    registry["plugins"][id]["authorization"]
+        .as_object_mut()
+        .expect("授权对象")
+        .remove("binding_epoch");
+    fs::write(
+        &registry_path,
+        serde_json::to_vec_pretty(&registry).expect("编码旧格式注册表"),
+    )
+    .expect("写入旧格式注册表");
+    drop(reopened);
+    let legacy = env.manager_with(env.config(), fake.clone());
+    let (snapshot, legacy_binding) = legacy
+        .authorization_with_binding(id)
+        .expect("旧格式加载绑定");
+    assert_eq!(legacy_binding, snapshot.epoch);
+    assert_eq!(legacy_binding, binding8);
+    let granted_legacy = legacy
+        .grant_permission(id, "clipboard.read")
+        .expect("旧格式纯授权");
+    let (_, legacy_after_grant) = legacy
+        .authorization_with_binding(id)
+        .expect("旧格式授权后绑定");
+    assert!(granted_legacy.epoch > legacy_binding);
+    assert_eq!(legacy_after_grant, legacy_binding);
+}

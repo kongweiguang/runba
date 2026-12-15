@@ -185,6 +185,40 @@ impl PluginLifecycle for CrashLifecycle {
     }
 }
 
+/// 把当前事务日志改写成旧版本格式：删除绑定代次、尝试代次与水位字段。
+///
+/// 用于验证升级后首次打开仍能恢复旧格式在途事务，而不是在加载校验阶段失败。
+fn strip_modern_journal_fields(root: &Path) {
+    let path = root.join("transaction.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("读取事务日志")).expect("解析事务日志 JSON");
+    let object = journal.as_object_mut().expect("事务日志根对象");
+    object.remove("attempted_epoch");
+    let previous = object
+        .get_mut("previous_registry")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("previous_registry 对象");
+    previous.remove("epoch_watermarks");
+    if let Some(plugins) = previous
+        .get_mut("plugins")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for record in plugins.values_mut() {
+            if let Some(auth) = record
+                .get_mut("authorization")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                auth.remove("binding_epoch");
+            }
+        }
+    }
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&journal).expect("编码旧格式事务日志"),
+    )
+    .expect("写入旧格式事务日志");
+}
+
 /// 断言事务日志已清除且暂存/备份目录没有残留子项。
 fn assert_clean_txn_dirs(manager: &PluginManager) {
     let root = manager.paths().plugin_data_dir();
@@ -512,6 +546,175 @@ fn corrupt_or_newer_state_is_rejected_and_preserved() {
         .expect("损坏事务日志应打开失败");
     assert_eq!(error.kind(), ManagerErrorKind::StateCorrupt);
     assert_eq!(fs::read(&journal).expect("读取原件"), b"broken-journal");
+}
+
+/// 旧版本事务日志缺 binding_epoch/attempted_epoch/水位时，各阶段恢复都必须
+/// 正常启动、完成对应回滚/清理/提交，且恢复记录的绑定代次不低于新 epoch。
+#[test]
+fn legacy_journal_without_binding_recovers_every_phase() {
+    let id = "com.example.legacyjournal";
+
+    // 1. 切换前 Prepared / VersionInstalled / DataBackedUp：清理新版本，旧记录原样可读。
+    for point in [
+        FaultPoint::JournalPrepared,
+        FaultPoint::VersionInstalled,
+        FaultPoint::DataBackup,
+    ] {
+        let env = CrashEnv::new();
+        let manager = env.open(Arc::new(NoopLifecycle));
+        let v1 = env.write(&script_zip(id, "1.0.0"));
+        install(&manager, &v1);
+        let (old_snapshot, old_binding) = manager
+            .authorization_with_binding(id)
+            .expect("旧版本授权与绑定");
+        assert_eq!(old_binding, old_snapshot.epoch);
+        let data = manager.ensure_plugin_data_dir(id).expect("插件数据目录");
+        fs::write(data.join("state.txt"), b"v1").expect("写入 v1 数据");
+        let v2 = env.write(&script_zip(id, "2.0.0"));
+        let (preflight_id, approval) = prepare_confirm(&manager, &v2);
+        manager.set_test_fault(Some(point));
+        assert!(confirm_expect_crash(&manager, &preflight_id, &approval));
+        drop(manager);
+        strip_modern_journal_fields(&env.paths.plugin_data_dir());
+
+        let reopened = env.open(Arc::new(NoopLifecycle));
+        let report = reopened.recovery_report().expect("旧日志恢复报告");
+        assert!(
+            matches!(
+                report.outcome,
+                RecoveryOutcome::BeforeSwitchCleaned { ref plugin_id, .. } if plugin_id == id
+            ),
+            "{point:?}: {report:?}"
+        );
+        let details = reopened.get_plugin(id).expect("旧版本仍可读");
+        assert_eq!(details.summary.version, "1.0.0", "{point:?}");
+        assert_eq!(details.summary.state, PluginState::Active, "{point:?}");
+        let (snapshot, binding) = reopened
+            .authorization_with_binding(id)
+            .expect("恢复后授权与绑定");
+        assert_eq!(binding, old_binding, "{point:?}");
+        assert!(binding >= snapshot.epoch, "{point:?}");
+        assert_eq!(fs::read(data.join("state.txt")).expect("读取 v1"), b"v1");
+        assert_clean_txn_dirs(&reopened);
+    }
+
+    // 2. Switched / HealthChecked / RollingBack：恢复旧版本与数据并提升绑定代次。
+    for (point, fail_v2) in [
+        (FaultPoint::RegistrySwitch, false),
+        (FaultPoint::HealthChecked, false),
+        (FaultPoint::RollingBackJournal, true),
+    ] {
+        let env = CrashEnv::new();
+        let fake = Arc::new(CrashLifecycle::default());
+        let manager = env.open(fake.clone());
+        let v1 = env.write(&script_zip(id, "1.0.0"));
+        install(&manager, &v1);
+        let (_, old_binding) = manager.authorization_with_binding(id).expect("旧版本绑定");
+        let data = manager.ensure_plugin_data_dir(id).expect("插件数据目录");
+        fs::write(data.join("state.txt"), b"v1").expect("写入 v1 数据");
+        if fail_v2 {
+            *fake.fail_version.lock().expect("锁正常") = Some("2.0.0".to_owned());
+            *fake.mutate.lock().expect("锁正常") = Some((
+                "2.0.0".to_owned(),
+                "state.txt".to_owned(),
+                "v2-corrupt".to_owned(),
+            ));
+        }
+        let v2 = env.write(&script_zip(id, "2.0.0"));
+        let (preflight_id, approval) = prepare_confirm(&manager, &v2);
+        manager.set_test_fault(Some(point));
+        assert!(confirm_expect_crash(&manager, &preflight_id, &approval));
+        drop(manager);
+        strip_modern_journal_fields(&env.paths.plugin_data_dir());
+
+        let reopened = env.open(Arc::new(NoopLifecycle));
+        let report = reopened.recovery_report().expect("旧日志恢复报告");
+        assert!(
+            matches!(
+                report.outcome,
+                RecoveryOutcome::RolledBack { ref plugin_id, restored_version: Some(ref version), .. }
+                    if plugin_id == id && version == "1.0.0"
+            ),
+            "{point:?}: {report:?}"
+        );
+        let details = reopened.get_plugin(id).expect("旧版本可读");
+        assert_eq!(details.summary.version, "1.0.0", "{point:?}");
+        assert_eq!(details.summary.state, PluginState::Active, "{point:?}");
+        let (snapshot, binding) = reopened
+            .authorization_with_binding(id)
+            .expect("恢复后授权与绑定");
+        assert!(binding > old_binding, "{point:?}: 绑定额必须推进");
+        assert!(binding >= snapshot.epoch, "{point:?}");
+        assert_eq!(
+            fs::read(data.join("state.txt")).expect("读取恢复数据"),
+            b"v1"
+        );
+        assert_clean_txn_dirs(&reopened);
+    }
+
+    // 3. Committed：保留已确认新版本，清理旧版本；新绑定高于旧记录且不低于 epoch。
+    {
+        let env = CrashEnv::new();
+        let manager = env.open(Arc::new(NoopLifecycle));
+        let v1 = env.write(&script_zip(id, "1.0.0"));
+        install(&manager, &v1);
+        let (_, old_binding) = manager.authorization_with_binding(id).expect("旧版本绑定");
+        let v2 = env.write(&script_zip(id, "2.0.0"));
+        let (preflight_id, approval) = prepare_confirm(&manager, &v2);
+        manager.set_test_fault(Some(FaultPoint::CommittedJournal));
+        assert!(confirm_expect_crash(&manager, &preflight_id, &approval));
+        drop(manager);
+        strip_modern_journal_fields(&env.paths.plugin_data_dir());
+
+        let reopened = env.open(Arc::new(NoopLifecycle));
+        let report = reopened.recovery_report().expect("旧日志恢复报告");
+        assert!(
+            matches!(
+                report.outcome,
+                RecoveryOutcome::CommitFinalized { ref plugin_id, ref version }
+                    if plugin_id == id && version == "2.0.0"
+            ),
+            "{report:?}"
+        );
+        let details = reopened.get_plugin(id).expect("新版本可读");
+        assert_eq!(details.summary.version, "2.0.0");
+        assert_eq!(details.summary.state, PluginState::Active);
+        let (snapshot, binding) = reopened
+            .authorization_with_binding(id)
+            .expect("提交后授权与绑定");
+        assert!(binding > old_binding);
+        assert!(binding >= snapshot.epoch);
+        assert_clean_txn_dirs(&reopened);
+    }
+
+    // 4. 全新安装的旧日志在切换后中断：可恢复并标记 Failed，绑定代次同步提升。
+    {
+        let env = CrashEnv::new();
+        let manager = env.open(Arc::new(NoopLifecycle));
+        let v1 = env.write(&script_zip(id, "1.0.0"));
+        let (preflight_id, approval) = prepare_confirm(&manager, &v1);
+        manager.set_test_fault(Some(FaultPoint::RegistrySwitch));
+        assert!(confirm_expect_crash(&manager, &preflight_id, &approval));
+        drop(manager);
+        strip_modern_journal_fields(&env.paths.plugin_data_dir());
+
+        let reopened = env.open(Arc::new(NoopLifecycle));
+        let report = reopened.recovery_report().expect("旧日志恢复报告");
+        assert!(
+            matches!(
+                report.outcome,
+                RecoveryOutcome::ActivationMarkedFailed { ref plugin_id, .. } if plugin_id == id
+            ),
+            "{report:?}"
+        );
+        let details = reopened.get_plugin(id).expect("失败记录可读");
+        assert_eq!(details.summary.state, PluginState::Failed);
+        let (snapshot, binding) = reopened
+            .authorization_with_binding(id)
+            .expect("失败记录授权与绑定");
+        assert!(binding >= snapshot.epoch);
+        assert_clean_txn_dirs(&reopened);
+    }
 }
 
 /// 验证写入 RollingBack 日志失败返回挂起且读接口不暴露未确认新版本，重启后恢复旧版本与更高代次。

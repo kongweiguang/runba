@@ -583,9 +583,47 @@ pub(crate) struct StoredAuthorization {
     pub runtime_granted: BTreeSet<String>,
     pub revoked: BTreeSet<String>,
     pub epoch: u64,
+    /// 实例绑定代次；仅真正新增权限时保留原值，其余失效事件必须提升。
+    ///
+    /// 该字段与公开 `epoch` 分离：`epoch` 每次权限变更都递增，保证脚本/描述符/
+    /// 资源按最新授权代次核验；但存活 NSH 面板只在同一绑定代次内继续调用，
+    /// 撤销后重授、禁用重启、版本切换、停止与重装都会提升此值，旧令牌不能复活。
+    #[serde(default)]
+    pub binding_epoch: u64,
 }
 
 impl StoredAuthorization {
+    /// 读取可用的实例绑定代次；兼容旧注册表时以当前授权 epoch 作为下界。
+    pub(crate) fn effective_binding_epoch(&self) -> u64 {
+        if self.binding_epoch == 0 {
+            self.epoch
+        } else {
+            self.binding_epoch
+        }
+    }
+
+    /// 新增授权：推进授权 epoch；只有真正新增（非恢复已撤销权限）才保留绑定代次。
+    ///
+    /// 撤销后重新授予属于安全边界变化，必须再次推进绑定代次，使撤销窗口内
+    /// 已打开的实例也失效；不能只靠权限集合超集或先前撤销记录推断连续性。
+    pub(crate) fn grant_at(&mut self, epoch: u64, restores_revoked: bool) {
+        if restores_revoked {
+            self.binding_epoch = epoch;
+            self.epoch = epoch;
+            return;
+        }
+        if self.binding_epoch == 0 {
+            self.binding_epoch = self.epoch;
+        }
+        self.epoch = epoch;
+    }
+
+    /// 失效操作同时推进授权 epoch 与实例绑定代次，立即拒绝旧实例令牌。
+    pub(crate) fn invalidate_at(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.binding_epoch = epoch;
+    }
+
     /// 按当前状态与清单权限计算对外快照；被禁用或失败时不授予任何有效权限。
     pub(crate) fn snapshot(
         &self,

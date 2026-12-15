@@ -859,6 +859,24 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
         ),
     ));
 
+    // 授权后回收再显示：纯新增授权保持绑定代次，只推进公开 epoch；
+    // 回收重开必须按当前授权刷新描述符，不能沿用旧 epoch 陷入失败页。
+    let (grant_before_snapshot, grant_binding_before) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .map_err(|error| format!("读取授权前绑定失败：{error}"))?;
+    let grant_epoch_before = grant_before_snapshot.epoch;
+    manager
+        .grant_permission(PLUGIN_ID, "clipboard.write")
+        .map_err(|error| format!("授权失败：{error}"))?;
+    let (grant_snapshot, grant_binding_after) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .map_err(|error| format!("读取授权后绑定失败：{error}"))?;
+    assert!(grant_snapshot.epoch > grant_epoch_before);
+    assert_eq!(grant_binding_after, grant_binding_before);
+    runtime.clear_logs();
+    send_event(cx, handle, "p13.ping", json!({}))?;
+    wait_log(cx, &runtime, "pong:1").await?;
+
     // 超过保留期自动回收：引擎线程释放，旧实例回调被拒绝，再次显示生成新代次。
     with_panel(cx, handle, |panel, _, cx| panel.hide(cx))?;
     wait_status(
@@ -892,6 +910,14 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
     let reclaimed_request = panel_request(cx, handle)?;
     assert_eq!(reclaimed_request.generation, 2);
     assert_ne!(reclaimed_request.instance_id, preserve_request.instance_id);
+    let reopened_token = runtime
+        .instance_token(reclaimed_request.instance_id.as_str())
+        .ok_or_else(|| "回收重开后缺少实例令牌".to_owned())?;
+    assert_eq!(reopened_token.binding_epoch, grant_binding_after);
+    let reopened_descriptor_epoch = with_panel(cx, handle, |panel, _, _| {
+        panel.descriptor().authorization.epoch
+    })?;
+    assert_eq!(reopened_descriptor_epoch, grant_snapshot.epoch);
     let old_result = runtime.dispatch_host_call(
         preserve_request.instance_id.as_str(),
         call_payload(&preserve_request, 900, "storage.list", json!({})),
@@ -906,6 +932,13 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
         format!(
             "回收后 nsh-engine 线程={}（基线 {}）；重新显示 generation=2 且旧实例回调拒绝",
             after_reclaim_threads, baseline_threads
+        ),
+    ));
+    checks.push(Check::pass(
+        "授权后隐藏回收重开",
+        format!(
+            "epoch={}->{} binding={}；回收重开 generation=2，描述符与令牌已刷新",
+            grant_epoch_before, grant_snapshot.epoch, reopened_token.binding_epoch
         ),
     ));
 
@@ -1009,6 +1042,22 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
         ),
     ));
 
+    // 修复磁盘后点击真实“重试”按钮前发生纯新增授权，旧描述符 epoch 已落后；
+    // 重试重开必须刷新到新 epoch 且保持同一绑定代次。
+    let retry_epoch_before = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .map_err(|error| format!("读取重试前描述符失败：{error}"))?
+        .authorization
+        .epoch;
+    manager
+        .grant_permission(PLUGIN_ID, "clipboard.write")
+        .map_err(|error| format!("重试前授权失败：{error}"))?;
+    let (retry_grant_snapshot, retry_grant_binding) = manager
+        .authorization_with_binding(PLUGIN_ID)
+        .map_err(|error| format!("读取重试授权后绑定失败：{error}"))?;
+    assert!(retry_grant_snapshot.epoch > retry_epoch_before);
+    assert_eq!(retry_grant_binding, grant_binding_after);
+
     // 修复磁盘后点击真实“重试”按钮；按钮回调经新实例重新加载并清空错误边界。
     fs::write(&entry_path, fixture_main_js()).map_err(|error| format!("恢复好包失败：{error}"))?;
     click_diagnostic_button(cx, handle, 48.0).await?;
@@ -1020,6 +1069,14 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
     let recovered = panel_request(cx, handle)?;
     assert_eq!(recovered.generation, 3);
     assert_ne!(recovered.instance_id, safe_token.instance_id);
+    let recovered_token = runtime
+        .instance_token(recovered.instance_id.as_str())
+        .ok_or_else(|| "重试恢复后缺少实例令牌".to_owned())?;
+    assert_eq!(recovered_token.binding_epoch, retry_grant_binding);
+    let recovered_descriptor_epoch = with_panel(cx, handle, |panel, _, _| {
+        panel.descriptor().authorization.epoch
+    })?;
+    assert_eq!(recovered_descriptor_epoch, retry_grant_snapshot.epoch);
     assert!(!panel_exit_requested(cx, handle)?);
     let retry_old = runtime.dispatch_host_call(
         safe_token.instance_id.as_str(),
@@ -1033,10 +1090,19 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
         "诊断页重试按钮实际恢复",
         "修复磁盘后真实鼠标点击重试：新实例 generation=3 Ready，错误边界清空，旧 SafeMode 令牌拒绝",
     ));
+    checks.push(Check::pass(
+        "授权后错误重试重开",
+        format!(
+            "main epoch={}->{} binding={}；重试 generation=3 且描述符/令牌续接",
+            retry_epoch_before, retry_grant_snapshot.epoch, recovered_token.binding_epoch
+        ),
+    ));
 
     // 只接受非空 text 的合法 view 命令：真实面板打开与 reload 都不强制 empty。
     let runtime_note = runtime.clone();
-    let descriptor_note = descriptor.clone();
+    let descriptor_note = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .map_err(|error| format!("解析授权后描述符失败：{error}"))?;
     let note_handle = cx
         .open_window(window_options(), move |window, cx| {
             let panel = cx.new(|cx| {
@@ -1090,6 +1156,23 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
         "note 命令仅 accepts=[text]；真实面板打开与 reload 均 Ready，context.kind=text",
     ));
 
+    // 授权后错误恢复：note 面板打开后发生纯新增授权，恢复重开必须按同绑定
+    // 的新 epoch 刷新描述符，不能因旧 epoch 进入安全模式失败页。
+    let note_epoch_before = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .map_err(|error| format!("读取错误恢复前描述符失败：{error}"))?
+        .authorization
+        .epoch;
+    manager
+        .grant_permission(PLUGIN_ID, "clipboard.write")
+        .map_err(|error| format!("错误恢复前授权失败：{error}"))?;
+    let (note_grant_snapshot, note_grant_binding) =
+        manager
+            .authorization_with_binding(PLUGIN_ID)
+            .map_err(|error| format!("读取错误恢复后绑定失败：{error}"))?;
+    assert!(note_grant_snapshot.epoch > note_epoch_before);
+    assert_eq!(note_grant_binding, grant_binding_after);
+
     // 真实鼠标点击“恢复”按钮：清空失败计数并以新实例加载磁盘入口。
     let note_safe = trigger_safe_mode(cx, note_handle, &entry_path).await?;
     fs::write(&entry_path, fixture_main_js()).map_err(|error| format!("恢复好包失败：{error}"))?;
@@ -1105,6 +1188,14 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
     let note_recovered = panel_request(cx, note_handle)?;
     assert_eq!(note_recovered.generation, 5);
     assert_ne!(note_recovered.instance_id, note_safe.instance_id);
+    let note_reopened_token = runtime
+        .instance_token(note_recovered.instance_id.as_str())
+        .ok_or_else(|| "note 恢复后缺少实例令牌".to_owned())?;
+    assert_eq!(note_reopened_token.binding_epoch, note_grant_binding);
+    let note_descriptor_epoch = with_panel(cx, note_handle, |panel, _, _| {
+        panel.descriptor().authorization.epoch
+    })?;
+    assert_eq!(note_descriptor_epoch, note_grant_snapshot.epoch);
     runtime.clear_logs();
     send_event(cx, note_handle, "p13.ping", json!({}))?;
     wait_log(cx, &runtime, "pong:5").await?;
@@ -1119,6 +1210,13 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
     checks.push(Check::pass(
         "诊断页恢复按钮实际恢复",
         "真实鼠标点击恢复：note 新实例 generation=5 Ready，boundary 清空，旧 SafeMode 令牌拒绝",
+    ));
+    checks.push(Check::pass(
+        "授权后错误恢复重开",
+        format!(
+            "note epoch={}->{} binding={}；恢复 generation=5 且描述符/令牌续接",
+            note_epoch_before, note_grant_snapshot.epoch, note_reopened_token.binding_epoch
+        ),
     ));
 
     // 真实鼠标点击“退出”按钮：停止实例并通知宿主关闭面板。
@@ -1159,7 +1257,9 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
         .map_err(|error| format!("创建 Failed 数据目录失败：{error}"))?;
     fs::write(failed_root.join("dist/main.js"), fixture_broken_js())
         .map_err(|error| format!("写入 Failed 坏入口失败：{error}"))?;
-    let mut failed_descriptor = descriptor.clone();
+    let mut failed_descriptor = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .map_err(|error| format!("解析 Failed 描述符失败：{error}"))?;
     failed_descriptor.root_dir = failed_root.clone();
     failed_descriptor.entry_path = Some(failed_root.join("dist/main.js"));
     failed_descriptor.data_dir = failed_root.join("data");
@@ -1240,7 +1340,9 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
         .map_err(|error| format!("创建 base-ui 数据目录失败：{error}"))?;
     fs::write(base_ui_root.join("dist/main.js"), fixture_base_ui_js())
         .map_err(|error| format!("写入 base-ui 夹具失败：{error}"))?;
-    let mut base_ui_descriptor = descriptor.clone();
+    let mut base_ui_descriptor = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .map_err(|error| format!("解析 base-ui 描述符失败：{error}"))?;
     base_ui_descriptor.root_dir = base_ui_root.clone();
     base_ui_descriptor.entry_path = Some(base_ui_root.join("dist/main.js"));
     base_ui_descriptor.data_dir = base_ui_root.join("data");
@@ -1293,7 +1395,9 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
         .map_err(|error| format!("创建 extra-ui 数据目录失败：{error}"))?;
     fs::write(extra_ui_root.join("dist/main.js"), fixture_extra_ui_js())
         .map_err(|error| format!("写入 extra-ui 夹具失败：{error}"))?;
-    let mut extra_ui_descriptor = descriptor.clone();
+    let mut extra_ui_descriptor = manager
+        .resolve_plugin_runtime(PLUGIN_ID)
+        .map_err(|error| format!("解析 extra-ui 描述符失败：{error}"))?;
     extra_ui_descriptor.root_dir = extra_ui_root.clone();
     extra_ui_descriptor.entry_path = Some(extra_ui_root.join("dist/main.js"));
     extra_ui_descriptor.data_dir = extra_ui_root.join("data");

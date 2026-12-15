@@ -148,8 +148,16 @@ impl Registry {
         }
     }
 
-    /// 把每个现存记录的代次同步进水位表，兼容旧版本未保存水位的历史注册表。
+    /// 把每个现存记录的代次同步进水位表，并补齐旧注册表缺失的绑定代次。
+    ///
+    /// 旧版本注册表不含 `binding_epoch`；载入时以当前授权 epoch 作为绑定下界，
+    /// 避免旧值借默认 0 与新授权碰撞。已完成保存的注册表不再出现 0 绑定代次。
     pub(crate) fn normalize_epoch_watermarks(&mut self) {
+        for record in self.plugins.values_mut() {
+            if record.authorization.binding_epoch == 0 {
+                record.authorization.binding_epoch = record.authorization.epoch;
+            }
+        }
         for (id, record) in &self.plugins {
             let entry = self.epoch_watermarks.entry(id.clone()).or_insert(0);
             *entry = (*entry).max(record.authorization.epoch);
@@ -242,6 +250,15 @@ impl Registry {
                     ManagerErrorKind::StateCorrupt,
                     operation,
                     "插件记录的授权代次越界，原件已保留",
+                ));
+            }
+            if record.authorization.binding_epoch == 0
+                || record.authorization.binding_epoch > record.authorization.epoch
+            {
+                return Err(ManagerError::new(
+                    ManagerErrorKind::StateCorrupt,
+                    operation,
+                    "插件记录的实例绑定代次无效，原件已保留",
                 ));
             }
         }
@@ -360,8 +377,9 @@ pub(crate) fn load_registry(root: &Path) -> Result<Registry, ManagerError> {
         read_json_optional(&path, MAX_STATE_FILE_BYTES, "load-registry")?;
     match registry {
         Some(mut registry) => {
-            registry.validate("load-registry")?;
+            // 先为旧注册表补齐绑定代次/水位，再统一校验落盘不变量。
             registry.normalize_epoch_watermarks();
+            registry.validate("load-registry")?;
             Ok(registry)
         }
         None => Ok(Registry::empty()),
@@ -375,13 +393,21 @@ pub(crate) fn save_registry(root: &Path, registry: &Registry) -> Result<(), Mana
 }
 
 /// 读取可选事务日志并校验；缺失返回 None，损坏返回 StateCorrupt 保留原件。
+///
+/// 旧版本写出的 `transaction.json` 没有 `binding_epoch` 与水位字段，必须在
+/// `previous_registry.validate` 前沿用注册表迁移逻辑补齐，否则恢复逻辑根本
+/// 无法启动；补齐后的绑定代次以旧 epoch 为下界，恢复阶段仍会按失效操作提升。
 pub(crate) fn load_journal(root: &Path) -> Result<Option<InstallJournal>, ManagerError> {
     let journal: Option<InstallJournal> =
         read_json_optional(&journal_path(root), MAX_STATE_FILE_BYTES, "load-journal")?;
-    if let Some(journal) = &journal {
-        journal.validate("load-journal")?;
+    match journal {
+        Some(mut journal) => {
+            journal.previous_registry.normalize_epoch_watermarks();
+            journal.validate("load-journal")?;
+            Ok(Some(journal))
+        }
+        None => Ok(None),
     }
-    Ok(journal)
 }
 
 /// 原子写入事务日志；每个阶段切换前调用，保证崩溃后能判断恢复方向。
@@ -636,7 +662,7 @@ fn recover_switched(
         );
         let mut desired = previous_record;
         desired.last_failure = Some(failure);
-        desired.authorization.epoch = restored_epoch;
+        desired.authorization.invalidate_at(restored_epoch);
         current.plugins.insert(journal.plugin_id.clone(), desired);
         current.revision = current.revision.saturating_add(1);
         save_registry(root, &current).map_err(|error| {
@@ -668,7 +694,7 @@ fn recover_switched(
                 let assigned = current.allocate_epoch(&journal.plugin_id, attempted);
                 desired.state = PluginState::Failed;
                 desired.last_failure = Some(failure);
-                desired.authorization.epoch = assigned;
+                desired.authorization.invalidate_at(assigned);
                 changed = true;
             }
             PluginState::Failed => {
@@ -677,16 +703,16 @@ fn recover_switched(
                     changed = true;
                 }
                 if desired.authorization.epoch <= attempted {
-                    desired.authorization.epoch =
-                        current.allocate_epoch(&journal.plugin_id, attempted);
+                    let assigned = current.allocate_epoch(&journal.plugin_id, attempted);
+                    desired.authorization.invalidate_at(assigned);
                     changed = true;
                 }
             }
             PluginState::Disabled => {
                 // 后续合法操作已把该版本置为禁用时，保留禁用状态，只保证代次不倒退。
                 if desired.authorization.epoch <= attempted {
-                    desired.authorization.epoch =
-                        current.allocate_epoch(&journal.plugin_id, attempted);
+                    let assigned = current.allocate_epoch(&journal.plugin_id, attempted);
+                    desired.authorization.invalidate_at(assigned);
                     changed = true;
                 }
                 if desired.last_failure.is_none() {
@@ -785,7 +811,7 @@ fn recover_rolling_back(
                 );
                 let mut desired = previous_record;
                 desired.last_failure = Some(failure);
-                desired.authorization.epoch = restored_epoch;
+                desired.authorization.invalidate_at(restored_epoch);
                 updated.plugins.insert(journal.plugin_id.clone(), desired);
                 changed = true;
             } else if is_previous {
@@ -804,7 +830,7 @@ fn recover_rolling_back(
                             changed = true;
                         }
                         if let Some(epoch) = assigned {
-                            record.authorization.epoch = epoch;
+                            record.authorization.invalidate_at(epoch);
                             changed = true;
                         }
                     }
@@ -864,7 +890,7 @@ fn recover_rolling_back(
                             changed = true;
                         }
                         if let Some(epoch) = assigned {
-                            record.authorization.epoch = epoch;
+                            record.authorization.invalidate_at(epoch);
                             changed = true;
                         }
                     }
