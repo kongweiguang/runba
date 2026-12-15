@@ -10,17 +10,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// xtask 支持的入口；后续阶段入口单列为未实现，防止调用方把占位行为误当成功。
+mod package;
+
+/// xtask 支持的入口；发行入口参数由 package 模块严格解析，未知入口返回用法错误。
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help,
     Check,
     Smoke,
     P01SelfTest,
-    Unimplemented {
-        name: &'static str,
-        phase: &'static str,
-    },
+    Acceptance,
+    Bench,
+    Package(package::PackageOptions),
 }
 
 /// 一条外部命令的完整描述；构造时固定参数和工作目录，执行阶段不再读取调用者当前目录。
@@ -30,6 +31,9 @@ struct Step {
     program: String,
     args: Vec<String>,
     cwd: PathBuf,
+    /// 构建前需要显式移除的继承环境变量；受控构建用它屏蔽 CARGO_BUILD_TARGET，
+    /// 防止调用者环境把本机 Release 输出重定向成跨目标目录。
+    remove_env: Vec<String>,
 }
 
 impl Step {
@@ -37,12 +41,19 @@ impl Step {
     /// 参数不拼接成 shell 字符串，避免引号、空格或 Windows 批处理转义改变实际执行语义。
     fn new(cwd: &Path, program: &str, args: &[&str]) -> Self {
         let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-        let display = format_command(program, &owned_args);
+        Self::new_owned(cwd, program, owned_args)
+    }
+
+    /// 使用已经拥有的参数构造步骤；`package` 子命令的路径参数由 PathBuf 转换而来，
+    /// 统一走同一套日志转义和字段初始化，避免两套构造方式漂移。
+    fn new_owned(cwd: &Path, program: &str, args: Vec<String>) -> Self {
+        let display = format_command(program, &args);
         Self {
             display,
             program: program.to_string(),
-            args: owned_args,
+            args,
             cwd: cwd.to_path_buf(),
+            remove_env: Vec::new(),
         }
     }
 }
@@ -109,10 +120,12 @@ fn error_line(message: &str) {
 /// 直接启动步骤程序并等待退出，不经过 shell，标准输出和标准错误原样继承。
 /// 失败消息带上命令和工作目录便于定位；子命令非零退出码原样透传，无法启动或无退出码时返回 1。
 fn run_step(step: &Step) -> Result<(), StepFailure> {
-    let status = Command::new(&step.program)
-        .args(&step.args)
-        .current_dir(&step.cwd)
-        .status();
+    let mut command = Command::new(&step.program);
+    command.args(&step.args).current_dir(&step.cwd);
+    for key in &step.remove_env {
+        command.env_remove(key);
+    }
+    let status = command.status();
 
     match status {
         Ok(status) if status.success() => Ok(()),
@@ -219,7 +232,160 @@ fn p01_self_test_steps(root: &Path) -> Vec<Step> {
     )]
 }
 
-/// 帮助文本集中维护，写清标准命令、未实现入口和退出码语义，避免调用方误解后续阶段入口。
+/// acceptance 按 P09→P10→P17→P21 顺序串行转交现有后台验收示例；步骤只写 target 报告，
+/// 不传截图目录以免覆盖设计产物。任一命令非零即停止并由 run_steps 透传失败码，xtask 不预判或伪造通过。
+fn acceptance_steps(root: &Path) -> Vec<Step> {
+    vec![
+        Step::new(
+            root,
+            "cargo",
+            &[
+                "run",
+                "--locked",
+                "-p",
+                "runba-launcher-view",
+                "--example",
+                "p09_acceptance",
+                "--",
+                "--report",
+                "target/p09-acceptance.json",
+            ],
+        ),
+        Step::new(
+            root,
+            "cargo",
+            &[
+                "run",
+                "--locked",
+                "-p",
+                "runba-desktop",
+                "--example",
+                "p10_acceptance",
+                "--",
+                "--report",
+                "target/p10-acceptance.json",
+            ],
+        ),
+        Step::new(
+            root,
+            "cargo",
+            &[
+                "run",
+                "--locked",
+                "-p",
+                "runba-desktop",
+                "--example",
+                "p17_acceptance",
+                "--",
+                "--report",
+                "target/p17-acceptance.json",
+            ],
+        ),
+        Step::new(
+            root,
+            "cargo",
+            &[
+                "run",
+                "--locked",
+                "-p",
+                "runba-desktop",
+                "--example",
+                "p21_acceptance",
+                "--",
+                "--report",
+                "target/p21-acceptance.json",
+            ],
+        ),
+    ]
+}
+
+/// P08 一万条搜索基线跨平台可用，独立成步骤便于非 Windows 平台仍能完成真实搜索基准，
+/// 再用显式桌面基准缺口返回非零，避免为了平台限制跳过可运行的搜索测量或误报整体通过。
+fn search_bench_steps(root: &Path) -> Vec<Step> {
+    vec![Step::new(
+        root,
+        "cargo",
+        &[
+            "test",
+            "--locked",
+            "--release",
+            "-p",
+            "runba-search",
+            "--test",
+            "performance",
+            "--",
+            "--nocapture",
+        ],
+    )]
+}
+
+/// bench 组合 P08 Release 一万条搜索基线（Debug 宽松阈值不用于基准）与 P22 桌面 Release 示例；
+/// 两步都触发重型 Release 构建，只由显式 bench 调用，任一失败立即停止并透传退出码。
+fn bench_steps(root: &Path) -> Vec<Step> {
+    let mut steps = search_bench_steps(root);
+    steps.push(Step::new(
+        root,
+        "cargo",
+        &[
+            "run",
+            "--release",
+            "--locked",
+            "-p",
+            "runba-desktop",
+            "--example",
+            "p22_bench",
+            "--",
+            "--report",
+            "target/p22-bench.json",
+        ],
+    ));
+    steps
+}
+
+/// 后台验收示例依赖 Windows 私有桌面；非 Windows 平台必须直接给出可核对的跨平台缺口说明，
+/// 不得尝试伪造桌面结果或把未执行当成通过，macOS/Linux 实机验收缺口统一留待 P23。
+fn acceptance_platform_gap(os: &str) -> Option<String> {
+    (os != "windows").then(|| {
+        format!(
+            "P09/P10/P17/P21 私有桌面后台验收当前仅在 Windows 实测；{os} 平台的私有桌面与真实窗口验收缺口尚未关闭（归 P23），本次未执行验收且不判定为通过。"
+        )
+    })
+}
+
+/// p22_bench 桌面 Release 基准由 Windows 桌面组合根与私有桌面实测提供；其他平台如实报告缺口，
+/// 保证 bench 不会在最关键的桌面启动/常驻/回收数据缺失时被脚本误读为通过。
+fn desktop_bench_platform_gap(os: &str) -> Option<String> {
+    (os != "windows").then(|| {
+        format!(
+            "p22_bench 桌面 Release 性能基准当前只在 Windows 实现并实测；{os} 平台的启动/搜索/常驻/回收实机基准缺口尚未关闭（归 P23），本次未执行桌面基准且不判定 bench 通过。"
+        )
+    })
+}
+
+/// acceptance 在平台检查通过后才构造并执行真实步骤；非 Windows 直接返回非零，
+/// 让 CI 或脚本能区分“未执行且平台不支持”与“验收通过”。
+fn run_acceptance_cli(root: &Path, os: &str) -> i32 {
+    if let Some(gap) = acceptance_platform_gap(os) {
+        error_line(&format!("[xtask] 跨平台缺口: {gap}"));
+        return 2;
+    }
+    finish(run_steps(&acceptance_steps(root)))
+}
+
+/// bench 的非 Windows 分支先真实执行跨平台 P08 搜索步骤；搜索失败直接透传，
+/// 搜索成功也必须在桌面基准缺口处返回非零，不能用部分通过掩盖 p22_bench 未运行。
+fn run_bench_cli(root: &Path, os: &str) -> i32 {
+    if let Some(gap) = desktop_bench_platform_gap(os) {
+        if let Err(failure) = run_steps(&search_bench_steps(root)) {
+            return finish(Err(failure));
+        }
+        error_line(&format!("[xtask] 跨平台缺口: {gap}"));
+        return 2;
+    }
+    finish(run_steps(&bench_steps(root)))
+}
+
+/// 帮助文本集中维护，写清标准命令、跨平台缺口、未实现入口和退出码语义，避免调用方误解执行结果。
 fn help_text() -> &'static str {
     r#"Runba 工程任务入口（xtask，纯 std）
 
@@ -240,23 +406,49 @@ fn help_text() -> &'static str {
   p01-self-test
       运行 P01 后台窗口自测（屏幕外，不抢焦点；报告写到 target/p01-report.json）:
         cargo run --locked -p runba-p01-prototype -- --self-test --report target/p01-report.json
+  acceptance
+      仅在 Windows 私有桌面串行运行现有后台验收（任一失败立即停止并透传非零退出码）:
+        1. cargo run --locked -p runba-launcher-view --example p09_acceptance -- --report target/p09-acceptance.json
+        2. cargo run --locked -p runba-desktop --example p10_acceptance -- --report target/p10-acceptance.json
+        3. cargo run --locked -p runba-desktop --example p17_acceptance -- --report target/p17-acceptance.json
+        4. cargo run --locked -p runba-desktop --example p21_acceptance -- --report target/p21-acceptance.json
+      非 Windows 平台直接报跨平台缺口并返回非零（macOS/Linux 实机缺口归 P23），不把未执行验收当通过。
+  bench
+      串行执行 Release 性能基准（重型构建，显式调用才运行，任一失败立即停止并透传非零退出码）:
+        1. cargo test --locked --release -p runba-search --test performance -- --nocapture
+           （P08 一万条本地搜索，Debug 宽松阈值不用于本入口）
+        2. cargo run --release --locked -p runba-desktop --example p22_bench -- --report target/p22-bench.json
+           （P22 桌面 Release 基准，由 runba-desktop 示例实现）
+      非 Windows 平台先跑跨平台 P08 搜索基线，再明确报 p22_bench 桌面基准跨平台缺口并返回非零。
+  package [--formal-release] [--build-only] [--prebuilt <目录>] [--verify-prebuilt <目录>]
+      按本机平台与架构受控构建并打包三件 Release（--locked），输出 dist/{windows,linux,macos}-{x64,arm64}:
+        1. cargo build --release --locked --target-dir <repo>/target -p runba-desktop -p runba-plugin-host -p runba-script-runtime --bins
+           （清除 CARGO_BUILD_TARGET，不交叉编译；版本取 crates/desktop/Cargo.toml 的纯数字 X.Y.Z）
+        2. 核对同目录三件格式/架构、主程序 --version 与版本一致，再调用 packaging/{windows,linux,macos}/package.* 发行接口 v1
+        3. 回读产物校验和与固定文件，确认未夹带 .runba/plugins 载荷；默认仅本地/CI测试
+      --build-only             只执行受控三件 Release 构建与架构/版本核对，供受控执行器先签 Windows 三件再打包
+      --prebuilt <目录>       跳过 Cargo 构建，核对同目录预构建三件后打包
+      --verify-prebuilt <目录> 只核对预构建三件（格式/架构/版本），不构建也不打包
+      --formal-release        正式发行预检：要求独立授权环境变量 RUNBA_FORMAL_RELEASE_AUTHORIZATION，以及成组合法的
+                              RUNBA_MARKET_URL/RUNBA_MARKET_PUBLIC_KEY/RUNBA_MARKET_PUBLIC_KEY_SHA256 与
+                              RUNBA_UPDATE_URL/RUNBA_UPDATE_PUBLIC_KEY/RUNBA_UPDATE_PUBLIC_KEY_SHA256；
+                              Windows 还要求签名主题/指纹/时间戳 URL，macOS 要求 Developer ID+公证配置；
+                              Linux 正式分发由受控外部签名与更新清单认证。
+                              平台签名/公证仍由对应脚本、独立门禁或受控外部签名交接验证；默认模式出现正式变量会拒绝。
+      平台/架构不在六目标或缺少对应平台打包脚本时明确非零并说明未执行。
   help, -h, --help
       显示本帮助
-
-尚未实现（调用会报错并返回非零，不会伪成功）:
-  acceptance    后续验收入口（待实施）
-  bench         后续基准入口（待实施）
-  package       后续打包入口（待实施）
 
 说明:
   所有步骤固定在工作区根目录执行，sdk 检查固定在其 sdk/ 子目录执行，不依赖调用者当前目录。
   外部命令以独立参数直接启动，不经过 shell；步骤串行执行，避免嵌套 Cargo 锁争抢。
+  发行入口不接触私钥；正式市场/更新站点公钥配置只通过构建期环境变量提供，不臆造默认站点。
 
 退出码:
   0  成功或显示帮助
   1  步骤无法启动，或步骤失败但子命令无可用非零退出码
   其他非零  步骤失败时透传失败子命令的退出码
-  2  用法错误、未知子命令或调用尚未实现的入口
+  2  用法错误、未知子命令、正式发行预检失败、平台存在缺口或验证失败
 "#
 }
 
@@ -310,24 +502,17 @@ fn parse_action(args: &[OsString]) -> Result<Action, String> {
         }
         "acceptance" => {
             reject_extra_args("acceptance", rest)?;
-            Ok(Action::Unimplemented {
-                name: "acceptance",
-                phase: "后续验收",
-            })
+            Ok(Action::Acceptance)
         }
         "bench" => {
             reject_extra_args("bench", rest)?;
-            Ok(Action::Unimplemented {
-                name: "bench",
-                phase: "性能基准",
-            })
+            Ok(Action::Bench)
         }
         "package" => {
-            reject_extra_args("package", rest)?;
-            Ok(Action::Unimplemented {
-                name: "package",
-                phase: "发行打包",
-            })
+            if rest.len() == 1 && matches!(rest[0].to_str(), Some("-h" | "--help")) {
+                return Ok(Action::Help);
+            }
+            package::parse_options(rest).map(Action::Package)
         }
         other => Err(format!("未知子命令 `{other}`")),
     }
@@ -358,12 +543,9 @@ fn run_cli(args: &[OsString]) -> i32 {
         Ok(Action::Check) => finish(run_steps(&check_steps(&workspace_root()))),
         Ok(Action::Smoke) => finish(run_steps(&smoke_steps(&workspace_root()))),
         Ok(Action::P01SelfTest) => finish(run_steps(&p01_self_test_steps(&workspace_root()))),
-        Ok(Action::Unimplemented { name, phase }) => {
-            error_line(&format!(
-                "[xtask] 错误: 子命令 `{name}` 尚未实现（{phase}阶段提供），本次未执行任何操作。"
-            ));
-            2
-        }
+        Ok(Action::Acceptance) => run_acceptance_cli(&workspace_root(), std::env::consts::OS),
+        Ok(Action::Bench) => run_bench_cli(&workspace_root(), std::env::consts::OS),
+        Ok(Action::Package(options)) => package::run_cli(&workspace_root(), options),
         Err(message) => {
             error_line(&format!("[xtask] 错误: {message}"));
             error_line("运行 `cargo xtask --help` 查看用法。");
@@ -422,8 +604,21 @@ mod tests {
             parse_action(&os_args(&["p01-self-test"])),
             Ok(Action::P01SelfTest)
         );
+        assert_eq!(
+            parse_action(&os_args(&["acceptance"])),
+            Ok(Action::Acceptance)
+        );
+        assert_eq!(parse_action(&os_args(&["bench"])), Ok(Action::Bench));
 
-        for command in ["check", "smoke", "p01-self-test", "help", "--help"] {
+        for command in [
+            "check",
+            "smoke",
+            "p01-self-test",
+            "acceptance",
+            "bench",
+            "help",
+            "--help",
+        ] {
             let error = parse_action(&os_args(&[command, "extra"])).unwrap_err();
             assert!(
                 error.contains("不接受额外参数"),
@@ -432,23 +627,46 @@ mod tests {
         }
     }
 
-    /// 后续验收、基准和打包入口必须显式报未实现并返回非零，不能假装成功。
+    /// package 已接线：默认解析为本地测试选项，支持预构建验证/正式标志，并拒绝未知参数。
     #[test]
-    fn future_commands_are_unimplemented_and_fail() {
-        for (command, phase) in [
-            ("acceptance", "后续验收"),
-            ("bench", "性能基准"),
-            ("package", "发行打包"),
-        ] {
-            assert_eq!(
-                parse_action(&os_args(&[command])),
-                Ok(Action::Unimplemented {
-                    name: command,
-                    phase
-                })
-            );
-            assert_eq!(run_cli(&os_args(&[command])), 2, "{command} 必须非零退出");
-        }
+    fn package_command_parses_release_options() {
+        assert_eq!(
+            parse_action(&os_args(&["package"])),
+            Ok(Action::Package(package::PackageOptions::default()))
+        );
+        assert_eq!(
+            parse_action(&os_args(&["package", "--help"])),
+            Ok(Action::Help)
+        );
+        assert_eq!(
+            parse_action(&os_args(&["package", "--formal-release", "--build-only"])),
+            Ok(Action::Package(package::PackageOptions {
+                mode: package::PackageMode::FormalRelease,
+                prebuilt: None,
+                verify_only: false,
+                build_only: true,
+            }))
+        );
+        assert_eq!(
+            parse_action(&os_args(&["package", "--verify-prebuilt", "bin"])),
+            Ok(Action::Package(package::PackageOptions {
+                mode: package::PackageMode::LocalTest,
+                prebuilt: Some(PathBuf::from("bin")),
+                verify_only: true,
+                build_only: false,
+            }))
+        );
+        let error = parse_action(&os_args(&["package", "--bogus"])).unwrap_err();
+        assert!(error.contains("package"), "{error}");
+        let prebuilt = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("runba-xtask-missing-prebuilt-dir");
+        let code = run_cli(&os_args(&[
+            "package",
+            "--verify-prebuilt",
+            &prebuilt.to_string_lossy(),
+        ]));
+        assert_ne!(code, 0, "缺失预构建目录必须非零退出");
     }
 
     /// 未知子命令和非 UTF-8 参数应返回用法错误码，不能落入执行分支。
@@ -542,6 +760,126 @@ mod tests {
         assert_eq!(steps[0].cwd, root);
     }
 
+    /// acceptance 必须按 P09→P10→P17→P21 顺序直传现有后台验收示例与固定 target 报告路径，
+    /// 保留 desktop 的 p17_acceptance/p21_acceptance 名称并固定在工作区根执行。
+    #[test]
+    fn acceptance_steps_match_contract() {
+        let root = Path::new("repo-root");
+        let steps = acceptance_steps(root);
+        assert_eq!(steps.len(), 4);
+
+        let expected = [
+            (
+                "runba-launcher-view",
+                "p09_acceptance",
+                "target/p09-acceptance.json",
+            ),
+            (
+                "runba-desktop",
+                "p10_acceptance",
+                "target/p10-acceptance.json",
+            ),
+            (
+                "runba-desktop",
+                "p17_acceptance",
+                "target/p17-acceptance.json",
+            ),
+            (
+                "runba-desktop",
+                "p21_acceptance",
+                "target/p21-acceptance.json",
+            ),
+        ];
+        for (step, (package, example, report)) in steps.iter().zip(expected) {
+            assert_eq!(step.program, "cargo");
+            assert_eq!(
+                step.args,
+                strings(&[
+                    "run",
+                    "--locked",
+                    "-p",
+                    package,
+                    "--example",
+                    example,
+                    "--",
+                    "--report",
+                    report,
+                ])
+            );
+            assert_eq!(step.cwd, root);
+        }
+    }
+
+    /// bench 必须组合 P08 Release 一万条搜索和 Pi A 的 p22_bench 桌面报告命令，
+    /// 参数顺序和报告路径固定，避免误跑 Debug 宽松阈值或写到其他报告。
+    #[test]
+    fn bench_steps_match_contract() {
+        let root = Path::new("repo-root");
+        let steps = bench_steps(root);
+        assert_eq!(steps.len(), 2);
+
+        assert_eq!(steps[0].program, "cargo");
+        assert_eq!(
+            steps[0].args,
+            strings(&[
+                "test",
+                "--locked",
+                "--release",
+                "-p",
+                "runba-search",
+                "--test",
+                "performance",
+                "--",
+                "--nocapture",
+            ])
+        );
+        assert_eq!(steps[0].cwd, root);
+
+        assert_eq!(steps[1].program, "cargo");
+        assert_eq!(
+            steps[1].args,
+            strings(&[
+                "run",
+                "--release",
+                "--locked",
+                "-p",
+                "runba-desktop",
+                "--example",
+                "p22_bench",
+                "--",
+                "--report",
+                "target/p22-bench.json",
+            ])
+        );
+        assert_eq!(steps[1].cwd, root);
+        assert_eq!(search_bench_steps(root).len(), 1);
+    }
+
+    /// 跨平台缺口必须明确点名未执行原因和 P23，并让非 Windows acceptance 返回非零，
+    /// 防止 macOS/Linux 运行器把未执行的后台验收或桌面基准当作通过。
+    #[test]
+    fn platform_gaps_are_explicit_and_nonzero() {
+        assert!(acceptance_platform_gap("windows").is_none());
+        let acceptance_gap = acceptance_platform_gap("linux").expect("非 Windows 应有缺口说明");
+        assert!(acceptance_gap.contains("Windows"), "{acceptance_gap}");
+        assert!(acceptance_gap.contains("linux"), "{acceptance_gap}");
+        assert!(acceptance_gap.contains("P23"), "{acceptance_gap}");
+        assert!(acceptance_gap.contains("不判定为通过"), "{acceptance_gap}");
+        assert_eq!(
+            run_acceptance_cli(Path::new("repo-root"), "linux"),
+            2,
+            "非 Windows acceptance 必须非零退出且不执行任何命令"
+        );
+
+        assert!(desktop_bench_platform_gap("windows").is_none());
+        let bench_gap =
+            desktop_bench_platform_gap("macos").expect("非 Windows 应有桌面基准缺口说明");
+        assert!(bench_gap.contains("p22_bench"), "{bench_gap}");
+        assert!(bench_gap.contains("macos"), "{bench_gap}");
+        assert!(bench_gap.contains("P23"), "{bench_gap}");
+        assert!(bench_gap.contains("不判定 bench 通过"), "{bench_gap}");
+    }
+
     /// 工作区根必须由清单目录稳定上溯两级，确保从任意子目录调用时命令目录一致。
     #[test]
     fn workspace_root_uses_manifest_parent_twice() {
@@ -568,9 +906,26 @@ mod tests {
             "cargo test --workspace --locked",
             "npm run verify",
             "acceptance",
+            "p09_acceptance",
+            "p10_acceptance",
+            "p17_acceptance",
+            "p21_acceptance",
             "bench",
+            "--release",
+            "runba-search",
+            "p22_bench",
+            "target/p22-bench.json",
+            "跨平台缺口",
             "package",
-            "尚未实现",
+            "--verify-prebuilt",
+            "--build-only",
+            "--prebuilt",
+            "--formal-release",
+            "--build-only",
+            "RUNBA_UPDATE_URL",
+            "RUNBA_UPDATE_PUBLIC_KEY",
+            "回读",
+            "平台缺口",
             "退出码",
         ] {
             assert!(help.contains(needle), "帮助缺少 `{needle}`");
@@ -612,5 +967,22 @@ mod tests {
         let steps = vec![exit_step(7), exit_step(9)];
         let failure = run_steps(&steps).unwrap_err();
         assert_eq!(failure.exit_code, 7);
+    }
+
+    /// finish 必须原样返回失败步骤的非零退出码，确保 acceptance/bench 子命令失败不会被进程包装成 0。
+    #[test]
+    fn finish_preserves_nonzero_failure_code() {
+        let failure = StepFailure {
+            exit_code: 7,
+            message: "模拟失败".to_owned(),
+        };
+        assert_eq!(finish(Err(failure)), 7);
+        assert_eq!(
+            finish(Err(StepFailure {
+                exit_code: 0,
+                message: "异常码".to_owned(),
+            })),
+            1
+        );
     }
 }

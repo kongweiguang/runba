@@ -1,0 +1,143 @@
+# @author kongweiguang
+# P24x2 原生六目标测试打包流程：PR 与手动触发默认仅跑本地/CI 测试模式，不映射任何签名、
+# 公证或正式市场配置密钥，不执行推送/发布；runner 标签按 GitHub 官方当前托管 runner
+# 文档核对（windows-2025 / windows-11-arm / ubuntu-22.04(-arm) / macos-15-intel / macos-15）。
+name: Package test (native six targets)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package-test:
+    name: package-test (${{ matrix.platform }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            arch: x64
+            runner: windows-2025
+          - platform: windows
+            arch: arm64
+            runner: windows-11-arm
+          - platform: linux
+            arch: x64
+            runner: ubuntu-22.04
+          - platform: linux
+            arch: arm64
+            runner: ubuntu-22.04-arm
+          - platform: macos
+            arch: x64
+            runner: macos-15-intel
+          - platform: macos
+            arch: arm64
+            runner: macos-15
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Rust 1.100.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: Install and preflight Linux build/packaging dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev curl ca-certificates \
+            binutils dpkg-dev desktop-file-utils file \
+            libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 \
+            libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-util0-dev \
+            libx11-dev libx11-xcb-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype-dev \
+            libasound2-dev libzstd-dev \
+            python3 xvfb openbox x11-utils x11-xserver-utils
+          for tool in readelf ldd sha256sum dpkg-deb dpkg-shlibdeps desktop-file-validate \
+            timeout awk sed grep find du cmp install mktemp touch stat readlink ln mv cp rm mkdir chmod cat sort tr od; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "缺少 Linux 打包工具 $tool" >&2; exit 1; }
+          done
+          dpkg-deb --help 2>&1 | grep -Fq -- '--root-owner-group' || {
+            echo '当前 dpkg-deb 不支持 --root-owner-group' >&2; exit 1;
+          }
+          desktop-file-validate packaging/linux/runba.desktop
+          for size in 16 32 48 64 128 256 512; do
+            test -s "packaging/linux/icons/runba-${size}.png"
+          done
+          # 固定摘要工具只在缺失时下载并校验 SHA-256，位置与 packaging/linux/package.sh 默认缓存一致。
+          bash packaging/linux/fetch-appimagetool.sh /var/tmp/runba-p24g-tools "${MATRIX_ARCH}"
+
+      - name: Ensure and preflight Inno Setup 6 on Windows
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $candidates = @()
+          if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe') }
+          if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe') }
+          if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe') }
+          $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count -gt 0
+          if (-not $found -and (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) { $found = $true }
+          if (-not $found) {
+            choco install innosetup -y --no-progress --nocolor
+          }
+          $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count -gt 0
+          if (-not $found -and (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) { $found = $true }
+          if (-not $found) { throw 'Inno Setup 6 (ISCC.exe) 不可用；无法完成 Windows 发行打包' }
+
+      - name: Preflight macOS packaging tools and icon sources
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode-select -p >/dev/null
+          for tool in lipo otool plutil codesign hdiutil ditto sips iconutil shasum dd awk sed grep find sort cmp cp chmod mkdir mktemp mv rm ln wc tr head; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "缺少 macOS 工具 $tool" >&2; exit 1; }
+          done
+          for size in 16 32 48 64 128 256 512; do
+            test -s "packaging/linux/icons/runba-${size}.png"
+          done
+
+      - name: Build and package in local test mode
+        run: cargo xtask package
+
+      - name: Verify checksum readback and test artifact metadata
+        run: node packaging/release/release-check.mjs artifacts --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --dir dist/${{ matrix.platform }}-${{ matrix.arch }} --mode test --report release-reports/${{ matrix.platform }}-${{ matrix.arch }}.json
+
+      - name: Stage test artifact bundle
+        run: node packaging/release/release-check.mjs bundle --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --dist dist --report release-reports/${{ matrix.platform }}-${{ matrix.arch }}.json --out release-bundle/stage
+
+      - name: Upload test packages and verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: runba-package-test-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release-bundle/stage
+          if-no-files-found: error
+          retention-days: 7

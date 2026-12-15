@@ -1,0 +1,515 @@
+# @author kongweiguang
+# P24x2 正式发行认证流程：仅 workflow_dispatch 且显式确认、通过受保护的 formal-release
+# 环境审批并提供独立授权令牌后执行；权限仅 contents: read，不执行推送/发布/上传 Release。
+#
+# 可执行签名交接（仅在受控执行器可用）：
+# - Windows：xtask --build-only -> windows-sign.ps1 先签三件 exe -> xtask --prebuilt 打包
+#   -> windows-sign.ps1 签 setup -> signing-gate.ps1 重新校验并封存哈希 -> windows-evidence.ps1
+#   写真实 Authenticode 证据；证书只在受控 runner 证书存储/HSM，仓库不保存私钥。
+# - macOS：package.sh formal-release 真实 Developer ID 签名/公证/staple -> macos-evidence.mjs
+#   只读挂载 DMG 复核 codesign/公证票据/Gatekeeper/AppIcon.icns 并写证据。
+# - Linux：xtask 正常正式构建打包；受控执行器通过 update-sign 将预置的更新私钥路径交给
+#   P24u generate.mjs 生成签名更新清单，随后用 RUNBA_UPDATE_PUBLIC_KEY 验签并覆盖 Linux 制品。
+# - 正式市场/更新站点地址与公钥必须由管理员在受保护环境配置，仓库不内置任何真实或编造站点。
+name: Formal release (protected authorization)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_formal_release:
+        description: "已获得独立显式授权并在受保护的 formal-release 环境审批；确认进入正式发行认证"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: formal preflight (authorization + P24k2 market + P24u update public config)
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_formal_release == true
+    runs-on: ubuntu-22.04
+    environment: formal-release
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate authorization and formal market/update public key configuration
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+        run: node packaging/release/release-check.mjs preflight --mode formal
+
+  package-formal:
+    name: formal-package (${{ matrix.platform }}-${{ matrix.arch }})
+    needs: preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_formal_release == true
+    runs-on: ${{ matrix.runner }}
+    environment: formal-release
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            arch: x64
+            runner: windows-2025
+          - platform: windows
+            arch: arm64
+            runner: windows-11-arm
+          - platform: linux
+            arch: x64
+            runner: ubuntu-22.04
+          - platform: linux
+            arch: arm64
+            runner: ubuntu-22.04-arm
+          - platform: macos
+            arch: x64
+            runner: macos-15-intel
+          - platform: macos
+            arch: arm64
+            runner: macos-15
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Rust 1.100.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: Install and preflight Linux build/packaging dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev curl ca-certificates \
+            binutils dpkg-dev desktop-file-utils file \
+            libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 \
+            libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-util0-dev \
+            libx11-dev libx11-xcb-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype-dev \
+            libasound2-dev libzstd-dev \
+            python3 xvfb openbox x11-utils x11-xserver-utils
+          for tool in readelf ldd sha256sum dpkg-deb dpkg-shlibdeps desktop-file-validate \
+            timeout awk sed grep find du cmp install mktemp touch stat readlink ln mv cp rm mkdir chmod cat sort tr od; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "缺少 Linux 打包工具 $tool" >&2; exit 1; }
+          done
+          dpkg-deb --help 2>&1 | grep -Fq -- '--root-owner-group' || {
+            echo '当前 dpkg-deb 不支持 --root-owner-group' >&2; exit 1;
+          }
+          desktop-file-validate packaging/linux/runba.desktop
+          for size in 16 32 48 64 128 256 512; do
+            test -s "packaging/linux/icons/runba-${size}.png"
+          done
+          bash packaging/linux/fetch-appimagetool.sh /var/tmp/runba-p24g-tools "${MATRIX_ARCH}"
+
+      - name: Ensure and preflight Inno Setup 6 on Windows
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $candidates = @()
+          if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe') }
+          if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe') }
+          if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe') }
+          $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count -gt 0
+          if (-not $found -and (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) { $found = $true }
+          if (-not $found) {
+            choco install innosetup -y --no-progress --nocolor
+          }
+          $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count -gt 0
+          if (-not $found -and (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) { $found = $true }
+          if (-not $found) { throw 'Inno Setup 6 (ISCC.exe) 不可用；无法完成 Windows 发行打包' }
+
+      - name: Preflight controlled Windows certificate store and signing tool
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+          RUNBA_WINDOWS_TIMESTAMP_URL: ${{ vars.RUNBA_WINDOWS_TIMESTAMP_URL }}
+          RUNBA_WINDOWS_SIGN_TOOL: ${{ vars.RUNBA_WINDOWS_SIGN_TOOL }}
+          RUNBA_WINDOWS_SIGN_MACHINE_STORE: ${{ vars.RUNBA_WINDOWS_SIGN_MACHINE_STORE }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RUNBA_WINDOWS_SIGN_SUBJECT) -or
+              [string]::IsNullOrWhiteSpace($env:RUNBA_WINDOWS_SIGN_THUMBPRINT) -or
+              [string]::IsNullOrWhiteSpace($env:RUNBA_WINDOWS_TIMESTAMP_URL)) {
+            throw 'Windows 正式签名交接缺少受保护环境变量：RUNBA_WINDOWS_SIGN_SUBJECT/THUMBPRINT/TIMESTAMP_URL'
+          }
+          $tool = $env:RUNBA_WINDOWS_SIGN_TOOL
+          if (-not [string]::IsNullOrWhiteSpace($tool)) {
+            if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw "RUNBA_WINDOWS_SIGN_TOOL 不存在：$tool" }
+          } else {
+            $thumb = ($env:RUNBA_WINDOWS_SIGN_THUMBPRINT -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+            $stores = @("Cert:\CurrentUser\My\$thumb", "Cert:\LocalMachine\My\$thumb")
+            if (-not (@($stores | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0)) {
+              throw '受控执行器证书存储中缺少指定指纹的代码签名证书（仓库不导入私钥）'
+            }
+            if (-not (Get-Command signtool.exe -ErrorAction SilentlyContinue)) {
+              $roots = @()
+              if (${env:ProgramFiles(x86)}) { $roots += (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin') }
+              if ($env:ProgramFiles) { $roots += (Join-Path $env:ProgramFiles 'Windows Kits\10\bin') }
+              $kitTool = $null
+              foreach ($root in $roots) {
+                if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+                $kitTool = Get-ChildItem -LiteralPath $root -Recurse -Filter 'signtool.exe' -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match '\\(x64|arm64|arm64ec)\\[^\\]+$' } |
+                  Sort-Object FullName -Descending | Select-Object -First 1
+                if ($null -ne $kitTool) { break }
+              }
+              if ($null -eq $kitTool) { throw '受控执行器缺少 signtool.exe；Windows 正式签名交接失败关闭' }
+            }
+          }
+
+      - name: Preflight macOS packaging tools and icon sources
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode-select -p >/dev/null
+          for tool in lipo otool plutil codesign hdiutil ditto sips iconutil shasum dd awk sed grep find sort cmp cp chmod mkdir mktemp mv rm ln wc tr head; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "缺少 macOS 工具 $tool" >&2; exit 1; }
+          done
+          for size in 16 32 48 64 128 256 512; do
+            test -s "packaging/linux/icons/runba-${size}.png"
+          done
+
+      - name: Windows build three exes only (for pre-signing handoff)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+          RUNBA_WINDOWS_TIMESTAMP_URL: ${{ vars.RUNBA_WINDOWS_TIMESTAMP_URL }}
+        run: cargo xtask package --formal-release --build-only
+
+      - name: Windows sign three exes in controlled executor
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+          RUNBA_WINDOWS_TIMESTAMP_URL: ${{ vars.RUNBA_WINDOWS_TIMESTAMP_URL }}
+          RUNBA_WINDOWS_SIGN_TOOL: ${{ vars.RUNBA_WINDOWS_SIGN_TOOL }}
+          RUNBA_WINDOWS_SIGN_MACHINE_STORE: ${{ vars.RUNBA_WINDOWS_SIGN_MACHINE_STORE }}
+        run: |
+          & packaging/release/windows-sign.ps1 `
+            -Files @('target/release/runba.exe', 'target/release/runba-script-worker.exe', 'target/release/runba-plugin-host.exe') `
+            -ExpectedSubject "$env:RUNBA_WINDOWS_SIGN_SUBJECT" `
+            -ExpectedThumbprint "$env:RUNBA_WINDOWS_SIGN_THUMBPRINT" `
+            -TimestampUrl "$env:RUNBA_WINDOWS_TIMESTAMP_URL"
+
+      - name: Windows package signed exes
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+          RUNBA_WINDOWS_TIMESTAMP_URL: ${{ vars.RUNBA_WINDOWS_TIMESTAMP_URL }}
+        run: cargo xtask package --formal-release --prebuilt target/release
+
+      - name: Windows sign setup installer in controlled executor
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+          RUNBA_WINDOWS_TIMESTAMP_URL: ${{ vars.RUNBA_WINDOWS_TIMESTAMP_URL }}
+          RUNBA_WINDOWS_SIGN_TOOL: ${{ vars.RUNBA_WINDOWS_SIGN_TOOL }}
+          RUNBA_WINDOWS_SIGN_MACHINE_STORE: ${{ vars.RUNBA_WINDOWS_SIGN_MACHINE_STORE }}
+        run: |
+          $version = (node packaging/release/release-check.mjs version).Trim()
+          $setup = "dist/windows-${{ matrix.arch }}/Runba-$version-windows-${{ matrix.arch }}-setup.exe"
+          & packaging/release/windows-sign.ps1 `
+            -Files @($setup) `
+            -ExpectedSubject "$env:RUNBA_WINDOWS_SIGN_SUBJECT" `
+            -ExpectedThumbprint "$env:RUNBA_WINDOWS_SIGN_THUMBPRINT" `
+            -TimestampUrl "$env:RUNBA_WINDOWS_TIMESTAMP_URL"
+
+      - name: Windows refresh signed installer hashes before gate verification
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $version = (node packaging/release/release-check.mjs version).Trim()
+          pwsh -NoProfile -File packaging/release/windows-refresh-hashes.ps1 `
+            -ArtifactsDir "dist/windows-${{ matrix.arch }}" `
+            -Version "$version" -Arch "${{ matrix.arch }}"
+
+      - name: Windows signing gate verify and seal updated hashes
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+        run: |
+          pwsh -NoProfile -File packaging/windows/signing-gate.ps1 `
+            -ArtifactsDir "dist/windows-${{ matrix.arch }}" `
+            -PayloadDir "target/release" `
+            -ExpectedSubject "$env:RUNBA_WINDOWS_SIGN_SUBJECT" `
+            -ExpectedThumbprint "$env:RUNBA_WINDOWS_SIGN_THUMBPRINT" `
+            -SealAfterExternalSigning
+
+      - name: Windows independent Authenticode evidence
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+        run: |
+          $version = (node packaging/release/release-check.mjs version).Trim()
+          pwsh -NoProfile -File packaging/release/windows-evidence.ps1 `
+            -ArtifactsDir "dist/windows-${{ matrix.arch }}" `
+            -PayloadDir "target/release" `
+            -ExpectedSubject "$env:RUNBA_WINDOWS_SIGN_SUBJECT" `
+            -ExpectedThumbprint "$env:RUNBA_WINDOWS_SIGN_THUMBPRINT" `
+            -Version "$version" -Arch "${{ matrix.arch }}" `
+            -EvidencePath "dist/windows-${{ matrix.arch }}/windows-authenticode.json"
+
+      - name: Windows formal readback
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+        run: |
+          node packaging/release/release-check.mjs artifacts --platform windows --arch ${{ matrix.arch }} --dir "dist/windows-${{ matrix.arch }}" --mode formal --windows-evidence "dist/windows-${{ matrix.arch }}/windows-authenticode.json" --report "release-reports/windows-${{ matrix.arch }}.json"
+
+      - name: macOS build, package with formal signature/notarization, and collect evidence
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+          RUNBA_MACOS_RELEASE: "1"
+          RUNBA_MACOS_SIGN_IDENTITY: ${{ secrets.RUNBA_MACOS_SIGN_IDENTITY }}
+          RUNBA_MACOS_NOTARY_PROFILE: ${{ secrets.RUNBA_MACOS_NOTARY_PROFILE }}
+          RUNBA_MACOS_NOTARY_KEY_PATH: ${{ secrets.RUNBA_MACOS_NOTARY_KEY_PATH }}
+          RUNBA_MACOS_NOTARY_KEY_ID: ${{ secrets.RUNBA_MACOS_NOTARY_KEY_ID }}
+          RUNBA_MACOS_NOTARY_ISSUER_ID: ${{ secrets.RUNBA_MACOS_NOTARY_ISSUER_ID }}
+          RUNBA_MACOS_ENTITLEMENTS: ${{ secrets.RUNBA_MACOS_ENTITLEMENTS }}
+        run: |
+          set -euo pipefail
+          cargo xtask package --formal-release
+          VERSION="$(node packaging/release/release-check.mjs version)"
+          node packaging/release/macos-evidence.mjs --dist "dist/macos-${{ matrix.arch }}" --arch "${{ matrix.arch }}" --version "$VERSION" --out "dist/macos-${{ matrix.arch }}/macos-notarization.json"
+
+      - name: macOS formal readback
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+        run: |
+          node packaging/release/release-check.mjs artifacts --platform macos --arch ${{ matrix.arch }} --dir "dist/macos-${{ matrix.arch }}" --mode formal --macos-evidence "dist/macos-${{ matrix.arch }}/macos-notarization.json" --report "release-reports/macos-${{ matrix.arch }}.json"
+
+      - name: Linux formal build and package (external signed update manifest follows)
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+        run: cargo xtask package --formal-release
+
+      - name: Stage formal artifact bundle
+        shell: bash
+        if: matrix.platform != 'windows'
+        run: |
+          set -euo pipefail
+          if [ -f "release-reports/${{ matrix.platform }}-${{ matrix.arch }}.json" ]; then
+            node packaging/release/release-check.mjs bundle --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --dist dist --report "release-reports/${{ matrix.platform }}-${{ matrix.arch }}.json" --out release-bundle/stage
+          else
+            node packaging/release/release-check.mjs bundle --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --dist dist --out release-bundle/stage
+          fi
+
+      - name: Stage formal Windows artifact bundle
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: node packaging/release/release-check.mjs bundle --platform windows --arch ${{ matrix.arch }} --dist dist --report "release-reports/windows-${{ matrix.arch }}.json" --out release-bundle/stage
+
+      - name: Upload formal candidate packages and readback reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: runba-formal-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release-bundle/stage
+          if-no-files-found: error
+          retention-days: 30
+
+  update-sign:
+    name: controlled update-manifest signing handoff (P24u)
+    needs: package-formal
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_formal_release == true
+    runs-on: ubuntu-22.04
+    environment: formal-release
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download all six formal candidate bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: runba-formal-*
+          path: staging
+          merge-multiple: true
+
+      - name: Sign P24u update manifest with controlled private-key path and verify with public key
+        shell: bash
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_PRIVATE_KEY_PATH: ${{ vars.RUNBA_UPDATE_PRIVATE_KEY_PATH }}
+          RUNBA_UPDATE_SEQUENCE: ${{ vars.RUNBA_UPDATE_SEQUENCE }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node packaging/release/release-check.mjs version)"
+          test -n "${RUNBA_UPDATE_SEQUENCE:-}" || { echo '缺少受保护变量 RUNBA_UPDATE_SEQUENCE' >&2; exit 1; }
+          node packaging/release/release-check.mjs update-sign --dist staging/dist --out release-update --version "$VERSION" --sequence "$RUNBA_UPDATE_SEQUENCE"
+
+      - name: Upload signed update manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: runba-update-formal
+          path: |
+            release-update/update-manifest.json
+            release-update/update-manifest.json.minisig
+          if-no-files-found: error
+          retention-days: 30
+
+  attest:
+    name: formal attestation report (no publish)
+    needs: [package-formal, update-sign]
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_formal_release == true
+    runs-on: ubuntu-22.04
+    environment: formal-release
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download all formal candidate bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: runba-formal-*
+          path: staging
+          merge-multiple: true
+
+      - name: Download signed update manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: runba-update-formal
+          path: staging/release-update
+
+      - name: Verify six targets, evidence, and signed update manifest into local attestation report
+        env:
+          RUNBA_FORMAL_RELEASE_AUTHORIZATION: ${{ secrets.RUNBA_FORMAL_RELEASE_AUTHORIZATION }}
+          RUNBA_MARKET_URL: ${{ vars.RUNBA_MARKET_URL }}
+          RUNBA_MARKET_PUBLIC_KEY: ${{ vars.RUNBA_MARKET_PUBLIC_KEY }}
+          RUNBA_MARKET_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_MARKET_PUBLIC_KEY_SHA256 }}
+          RUNBA_UPDATE_URL: ${{ vars.RUNBA_UPDATE_URL }}
+          RUNBA_UPDATE_PUBLIC_KEY: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY }}
+          RUNBA_UPDATE_PUBLIC_KEY_SHA256: ${{ vars.RUNBA_UPDATE_PUBLIC_KEY_SHA256 }}
+          RUNBA_WINDOWS_SIGN_SUBJECT: ${{ vars.RUNBA_WINDOWS_SIGN_SUBJECT }}
+          RUNBA_WINDOWS_SIGN_THUMBPRINT: ${{ vars.RUNBA_WINDOWS_SIGN_THUMBPRINT }}
+        run: node packaging/release/release-check.mjs attest --dist staging/dist --update-manifest-dir staging/release-update --out release-attestation.json
+
+      - name: Upload formal verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: runba-formal-attestation
+          path: release-attestation.json
+          if-no-files-found: error
+          retention-days: 30
