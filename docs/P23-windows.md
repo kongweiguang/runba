@@ -336,3 +336,33 @@ rustfmt --edition 2024 --check <本次修改的 5 个 Rust 文件>
 - `adapter.rs`/`window.rs` 未修改，P23l3 后续若调整窗口聚焦调用，应保持调用 `LauncherView::focus_active_input` 或保留启动器句柄聚焦触发 view 焦点转交的语义；当前回归覆盖现有适配器路径。
 - 完整 clippy 非 `--no-deps` 在本轮并行工作区会被 `crates/plugin-center` 的 P24k 改动阻断（`production_config.rs` 的 `chunks_exact_to_as_chunks` 与未使用字段警告），不在本任务写入范围；目标两包使用 `--no-deps` 严格门禁通过。
 - 按派工要求未做全量/Release 重编、未运行 bench、未改共享文档/其他项目或 `target/soak`，无提交、推送或发布。
+
+## 九、P25w2 续派：修复固定旧计数并强化复用证据校验（2026-12-15）
+
+本轮只改 `tests/platform/windows/run.ps1` 与 `docs/P23-windows.md`。针对 P25f3 已验收的 `59 项检查 / 22 张截图` 与主控 `target/final-platform.log` 中 `reuse_official_six_plugin_evidence` 失败（旧脚本固定要求 50/19），根治所有固定旧计数，同时保留 P18w 原有 50 项与 P25f 新增 9 项回归；未重编、未启动宿主、未触碰 `target/soak`、真实桌面、剪贴板、正式数据或系统跟踪，无提交或共享文档修改。
+
+### 1. 校验规则（不再比较固定总数，改为必需集合 + 严格身份/摘要）
+
+- **检查集**：新增 `Test-RequiredCheckSet`，按必需检查名集合核对，不再用固定 `checks.Count` 相等判断。所有实际检查必须名称非空、唯一且 `pass=true`；必需检查一个不能少；允许未来追加通过项（扩展被记录在 `extra`），但追加失败/重复/空名都会使校验失败。
+  - P10 必需 17 项；P17 后台必需 110 项、桌面必需 27 项；P21 桌面必需 21 项、设置清单必需 32 项；原始六包必需 59 项（P18w 50 项 + P25f 新增 9 项，含 `p25f_market_catalog_signature_verified` 到 `p25f_session_shutdown_cleans_resources`）。
+  - 报告顶层 `pass` 必须为真；P17 `failures` 若存在必须为空；P21 设置清单 `checksPassed/checksTotal` 必须与实际检查统计一致；P10 清单 `checksPassed == checksTotal` 且不少于必需 17 项。
+- **截图身份与摘要**：增强 `Test-ScreenshotManifest`。
+  - 必需身份集合：P10 7 个 `(file|theme|scenario)`；P21 12 个 `(file|theme|scenario)`；原始六包 22 个 `(file|plugin|scenario)`（含新增 `p25f-01-clipboard-image-tag.png|qrcode|clipboard-image-tag`、`p25f-02-qrcode-scan-valid.png|qrcode|clipboard-image-scan-valid`、`p25f-03-qrcode-scan-invalid.png|qrcode|clipboard-image-scan-invalid`）。
+  - 每条截图必须有合法叶子文件名（拒绝目录分隔符/路径穿越/绝对路径）、合法 64 位 SHA-256、若声明宽高则必须为正数；文件名与身份不得重复；文件必须位于对应证据目录且 SHA-256 与清单一致；目录内未登记的 `.png` 视为破坏证据；允许追加已登记且身份唯一、文件/摘要有效的扩展截图。
+  - 六包插件清单顶层 `pass=true`、`defects` 必须为空；必需六 ID 各出现一次：`runba.calculator`、`runba.code-helper`、`runba.password`、`runba.json-editor`、`runba.qrcode`、`runba.clipboard`；每个插件必须有非空 `id/name/version/command/artifact/sha256/size`，`artifact` 叶子必须为 `<id>-<version>.runba` 且不得为绝对路径或含 `..`；`code/runba-plugins/dist/artifacts` 下实际文件必须存在且大小、SHA-256 与清单一致；拒绝缺失必需插件、重复 ID、身份/路径不符或产物不匹配，允许追加合法扩展插件。
+- 原有 26 项启动器私有桌面验收检查全部保留，未删减或弱化；pinned 二进制、目标 profile、恢复/清理等逻辑未改。
+
+### 2. 隔离验证（未启动宿主、未编译）
+
+- PowerShell AST 语法检查：通过（`PARSE_OK`）。
+- 隔离 fixture（在 `%TEMP%` 复制真实 P10/P17/P21 报告、三套截图清单/图片、六个当前 `.runba` 产物；测试后删除）：
+  - 正常证据：4 项复用检查全部通过；六包详情为 `official checks=59 passed=59 required=59/59 extra=0`、`截图=22（必需22/22，额外0）身份/摘要核验通过`、`插件=6（必需6/6，产物匹配6/6）通过`、`defects=0`；当前清单 SHA-256 `eb9271f8981f6f06fb373d687ac9626b507753bf940581de23cba39b676167aa`。
+  - 正向扩展：向六包清单追加 1 个通过检查与 1 张已登记新截图（同步新增 P10/P17/P21 检查与 P21 清单计数）后全部通过；六包详情变为 `checks=60 passed=60 required=59/59 extra=1`、`截图=23（必需22/22，额外1）`，验证不再因未来扩展失败。
+  - 破坏证据 16 组全部按预期拒绝：缺少必需检查、追加失败检查、重复检查、缺少必需截图、截图哈希不符、重复截图身份、未登记 PNG、产物字节篡改、产物缺失、缺少必需插件、重复插件 ID、`pass=false`、`defects` 非空、P10 必需检查失败、P21 设置检查失败、P21 截图哈希不符。隔离测试共 24 个断言全部通过（`SELFTEST_OK assertions=24`）。
+- 只读调用抽取函数核对当前真实证据（不启动宿主）：4 项复用检查全部通过，六包为 `checks=59 required=59/59`、`截图=22 required=22/22`、`插件=6/6`；`run.ps1` 当前 SHA-256 `26479c8193d44c343e4e9cbc52da26c5929898dea76b8215087d352528c172e9`。
+
+### 3. 缺口与主控复跑
+
+- 本轮按派工未实际启动宿主、未运行全量私有桌面脚本，也未编译/打包；主控需用同一 Release 固定 pair 重跑 `tests/platform/windows/run.ps1` 确认 `target/final-platform.log` 对应的 25/26 变为 26/26，并核对新报告 `reusedEvidence.official` 的 `checks=59`、`screenshots=22`、`plugins=6`、`missing*` 为空及 `artifactsValid=true`。
+- 未来证据继续追加检查/截图/合法扩展插件无需改脚本计数即可通过；若新增**必需**场景，应在后续验收任务中把其名称/身份加入本脚本必需集合，而不是恢复固定总数，以保持扩展能力与回归强度。
+- 历史 P23w/P23b–P23d 实测记录保持原样；P23w 早期 25/26 的 CLI 快捷键问题已由 P23b 修复，P23w2 仍保留该回归检查。

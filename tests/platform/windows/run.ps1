@@ -1196,164 +1196,567 @@ function Read-JsonReport([string]$Path) {
     }
 }
 
-# 检查一组 checks 是否全部通过且数量大于零，避免空检查列表被误判为通过。
-function Test-AllChecksPassed([object]$Checks) {
-    $items = @($Checks)
-    if ($items.Count -eq 0) { return $false }
-    foreach ($item in $items) {
-        if ($item.pass -ne $true) { return $false }
+# 读取对象的可选 JSON 属性；缺失或不支持的对象返回 null，便于后续给出明确失败原因。
+function Get-JsonPropertyValue([object]$Object, [string]$Name) {
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $null
     }
-    return $true
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
 }
 
-# 核对截图清单中的每个文件存在且 SHA-256 与清单一致，确保复用证据未被替换。
-function Test-ScreenshotManifest([string]$ManifestPath, [string]$BaseDir) {
+# 按必需检查名集合验证报告/清单：必需项不得缺失，所有实际项必须唯一且通过，允许后续追加通过项。
+function Test-RequiredCheckSet([object]$Checks, [string[]]$RequiredNames, [string]$Label) {
+    $items = @()
+    if ($null -ne $Checks) { $items = @($Checks) }
+    $required = @()
+    if ($null -ne $RequiredNames) { $required = @($RequiredNames) }
+    $requiredSet = @{}
+    $invalid = @()
+    $duplicates = @()
+    $failed = @()
+    $seen = @{}
+    $presentRequired = @{}
+    $passed = 0
+
+    foreach ($name in $required) {
+        $key = [string]$name
+        if ([string]::IsNullOrWhiteSpace($key)) {
+            $invalid += 'required-check-name-empty'
+        } elseif ($requiredSet.ContainsKey($key)) {
+            $invalid += "required-check-duplicate:$key"
+        } else {
+            $requiredSet[$key] = $true
+        }
+    }
+    foreach ($item in $items) {
+        $name = [string](Get-JsonPropertyValue $item 'name')
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            $invalid += 'check-name-empty'
+            continue
+        }
+        if ($seen.ContainsKey($name)) {
+            $duplicates += $name
+        } else {
+            $seen[$name] = $true
+        }
+        if ($requiredSet.ContainsKey($name)) { $presentRequired[$name] = $true }
+        $pass = Get-JsonPropertyValue $item 'pass'
+        if (($pass -is [bool]) -and ($pass -eq $true)) {
+            $passed += 1
+        } else {
+            $failed += $name
+        }
+    }
+    $missing = @()
+    foreach ($name in $required) {
+        $key = [string]$name
+        if (-not $presentRequired.ContainsKey($key)) { $missing += $key }
+    }
+    $extra = 0
+    foreach ($key in $seen.Keys) {
+        if (-not $requiredSet.ContainsKey([string]$key)) { $extra += 1 }
+    }
+    $valid = ($items.Count -gt 0) -and ($invalid.Count -eq 0) -and ($duplicates.Count -eq 0) -and ($failed.Count -eq 0) -and ($missing.Count -eq 0)
+    $detail = "{0} checks={1} passed={2} required={3}/{4} extra={5}" -f $Label, $items.Count, $passed, $presentRequired.Count, $required.Count, $extra
+    if (-not $valid) {
+        if ($items.Count -eq 0) { $detail += '；checks为空' }
+        if ($missing.Count -gt 0) { $detail += "；缺少必需检查：$($missing -join ',')" }
+        if ($failed.Count -gt 0) { $detail += "；未通过检查：$($failed -join ',')" }
+        if ($duplicates.Count -gt 0) { $detail += "；重复检查：$($duplicates -join ',')" }
+        if ($invalid.Count -gt 0) { $detail += "；无效检查：$($invalid -join ',')" }
+    }
+    return [ordered]@{
+        valid = $valid
+        total = $items.Count
+        passed = $passed
+        requiredCount = $required.Count
+        foundRequired = $presentRequired.Count
+        extra = $extra
+        missing = $missing
+        failed = $failed
+        duplicates = $duplicates
+        invalid = $invalid
+        detail = $detail
+    }
+}
+
+# 严格核对截图身份、摘要、文件完整性与未登记 PNG；必需身份必须齐备，允许追加合法扩展截图。
+function Test-ScreenshotManifest(
+    [string]$ManifestPath,
+    [string]$BaseDir,
+    [string[]]$RequiredIdentities = @(),
+    [string[]]$IdentityFields = @('file', 'scenario')
+) {
+    $failedResult = [ordered]@{
+        valid = $false; count = 0; requiredCount = @($RequiredIdentities).Count; extra = 0
+        missingRequired = @(); missingFiles = @(); badHash = @(); duplicates = @(); invalid = @(); orphans = @()
+        detail = ''
+    }
     if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
-        return [ordered]@{ valid = $false; count = 0; detail = "缺少截图清单：$ManifestPath" }
+        $failedResult.detail = "缺少截图清单：$ManifestPath"
+        return $failedResult
     }
     $manifest = Read-JsonReport $ManifestPath
     if ($null -eq $manifest) {
-        return [ordered]@{ valid = $false; count = 0; detail = "截图清单 JSON 无法解析：$ManifestPath" }
+        $failedResult.detail = "截图清单 JSON 无法解析：$ManifestPath"
+        return $failedResult
     }
-    $screenshots = @($manifest.screenshots)
+    if (-not (Test-Path -LiteralPath $BaseDir -PathType Container)) {
+        $failedResult.detail = "缺少截图目录：$BaseDir"
+        return $failedResult
+    }
+    $rawScreenshots = Get-JsonPropertyValue $manifest 'screenshots'
+    $screenshots = @()
+    if ($null -ne $rawScreenshots) { $screenshots = @($rawScreenshots) }
     if ($screenshots.Count -eq 0) {
-        return [ordered]@{ valid = $false; count = 0; detail = "截图清单为空：$ManifestPath" }
+        $failedResult.detail = "截图清单为空：$ManifestPath"
+        return $failedResult
     }
-    $bad = @()
+    $required = @()
+    if ($null -ne $RequiredIdentities) { $required = @($RequiredIdentities) }
+    $requiredSet = @{}
+    $invalid = @()
+    foreach ($name in $required) {
+        $key = [string]$name
+        if ([string]::IsNullOrWhiteSpace($key)) { $invalid += 'required-screenshot-empty' }
+        elseif ($requiredSet.ContainsKey($key)) { $invalid += "required-screenshot-duplicate:$key" }
+        else { $requiredSet[$key] = $true }
+    }
+    $baseFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\', '/')
+    $declaredFiles = @{}
+    $declaredIdentities = @{}
+    $missingFiles = @()
+    $badHash = @()
+    $duplicates = @()
+    $presentRequired = @{}
+
     foreach ($shot in $screenshots) {
-        $filePath = Join-Path $BaseDir $shot.file
-        if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
-            $bad += "缺少 $($shot.file)"
-            continue
+        $file = [string](Get-JsonPropertyValue $shot 'file')
+        $leaf = if ($file -ne '') { [System.IO.Path]::GetFileName($file) } else { '' }
+        $fileValid = ($file -ne '') -and ($leaf -eq $file) -and ($file -notmatch '^(.*[\\/].*|\.\.?)$')
+        if (-not $fileValid) {
+            $invalid += "file:$file"
+        } else {
+            $fileKey = $file.ToLowerInvariant()
+            if ($declaredFiles.ContainsKey($fileKey)) { $duplicates += "file:$file" }
+            else { $declaredFiles[$fileKey] = $true }
         }
-        $actual = Get-Sha256Hex $filePath
-        if ($actual -ne ([string]$shot.sha256).ToLowerInvariant()) {
-            $bad += "$($shot.file) 哈希不符"
+
+        $identityParts = @()
+        foreach ($field in $IdentityFields) {
+            $value = [string](Get-JsonPropertyValue $shot $field)
+            if ([string]::IsNullOrWhiteSpace($value)) { $invalid += "${file}:$field-empty" }
+            $identityParts += $value
         }
+        $identity = $identityParts -join '|'
+        if ($identity -ne '' -and ($identityParts -notcontains '')) {
+            if ($declaredIdentities.ContainsKey($identity)) { $duplicates += "identity:$identity" }
+            else { $declaredIdentities[$identity] = $true }
+            if ($requiredSet.ContainsKey($identity)) { $presentRequired[$identity] = $true }
+        }
+
+        $sha = [string](Get-JsonPropertyValue $shot 'sha256')
+        if ($sha -notmatch '^[0-9a-fA-F]{64}$') { $invalid += "${file}:sha256-format" }
+        foreach ($dimension in @('width', 'height')) {
+            $dimensionValue = Get-JsonPropertyValue $shot $dimension
+            if ($null -ne $dimensionValue) {
+                $numeric = 0.0
+                try { $numeric = [double]$dimensionValue } catch { $numeric = 0.0 }
+                if ($numeric -le 0) { $invalid += "${file}:$dimension-invalid" }
+            }
+        }
+
+        if ($fileValid) {
+            $fileFull = [System.IO.Path]::GetFullPath((Join-Path $baseFull $file))
+            $insideBase = $fileFull.StartsWith(($baseFull + [System.IO.Path]::DirectorySeparatorChar), [System.StringComparison]::OrdinalIgnoreCase)
+            if (-not $insideBase) {
+                $invalid += "${file}:path-outside"
+            } elseif (-not (Test-Path -LiteralPath $fileFull -PathType Leaf)) {
+                $missingFiles += $file
+            } else {
+                $actual = Get-Sha256Hex $fileFull
+                if ($actual -ne $sha.ToLowerInvariant()) { $badHash += $file }
+            }
+        }
+    }
+
+    $missingRequired = @()
+    foreach ($name in $required) {
+        $key = [string]$name
+        if (-not $presentRequired.ContainsKey($key)) { $missingRequired += $key }
+    }
+    $orphans = @()
+    $pngFiles = @(Get-ChildItem -LiteralPath $baseFull -File -Filter '*.png' -ErrorAction SilentlyContinue)
+    foreach ($png in $pngFiles) {
+        if (-not $declaredFiles.ContainsKey($png.Name.ToLowerInvariant())) { $orphans += $png.Name }
+    }
+    $extra = 0
+    foreach ($key in $declaredIdentities.Keys) {
+        if (-not $requiredSet.ContainsKey([string]$key)) { $extra += 1 }
+    }
+    $valid = ($invalid.Count -eq 0) -and ($missingFiles.Count -eq 0) -and ($badHash.Count -eq 0) -and
+        ($duplicates.Count -eq 0) -and ($missingRequired.Count -eq 0) -and ($orphans.Count -eq 0)
+    $detail = "截图={0}（必需{1}/{2}，额外{3}）身份/摘要核验{4}" -f $screenshots.Count, $presentRequired.Count, $required.Count, $extra, $(if ($valid) { '通过' } else { '失败' })
+    if (-not $valid) {
+        if ($missingRequired.Count -gt 0) { $detail += "；缺少必需截图：$($missingRequired -join ',')" }
+        if ($missingFiles.Count -gt 0) { $detail += "；缺少文件：$($missingFiles -join ',')" }
+        if ($badHash.Count -gt 0) { $detail += "；哈希不符：$($badHash -join ',')" }
+        if ($duplicates.Count -gt 0) { $detail += "；重复：$($duplicates -join ',')" }
+        if ($orphans.Count -gt 0) { $detail += "；未登记PNG：$($orphans -join ',')" }
+        if ($invalid.Count -gt 0) { $detail += "；字段无效：$($invalid -join ',')" }
     }
     return [ordered]@{
-        valid = ($bad.Count -eq 0)
+        valid = $valid
         count = $screenshots.Count
-        detail = if ($bad.Count -eq 0) { "清单 $($screenshots.Count) 张截图存在且 SHA-256 一致" } else { ($bad -join '; ') }
+        requiredCount = $required.Count
+        extra = $extra
+        missingRequired = $missingRequired
+        missingFiles = $missingFiles
+        badHash = $badHash
+        duplicates = $duplicates
+        invalid = $invalid
+        orphans = $orphans
+        detail = $detail
     }
 }
 
-# 只读复用 P10/P17/P21 报告、截图清单与原始六包证据，记录报告哈希但不修改它们。
+# 核对原始六包清单身份与 dist/artifacts 实际文件的大小和 SHA-256；六个必需包必须齐全，允许追加合法扩展项。
+function Test-OfficialPluginSet([object]$Plugins, [string]$ArtifactsDir, [string[]]$RequiredIds) {
+    $items = @()
+    if ($null -ne $Plugins) { $items = @($Plugins) }
+    $required = @()
+    if ($null -ne $RequiredIds) { $required = @($RequiredIds) }
+    $requiredSet = @{}
+    $invalid = @()
+    foreach ($id in $required) {
+        $key = [string]$id
+        if ([string]::IsNullOrWhiteSpace($key)) { $invalid += 'required-plugin-empty' }
+        elseif ($requiredSet.ContainsKey($key)) { $invalid += "required-plugin-duplicate:$key" }
+        else { $requiredSet[$key] = $true }
+    }
+    $seen = @{}
+    $duplicates = @()
+    $presentRequired = @{}
+    $results = @()
+    $validArtifacts = 0
+    foreach ($plugin in $items) {
+        $id = [string](Get-JsonPropertyValue $plugin 'id')
+        $version = [string](Get-JsonPropertyValue $plugin 'version')
+        $name = [string](Get-JsonPropertyValue $plugin 'name')
+        $command = [string](Get-JsonPropertyValue $plugin 'command')
+        $artifact = [string](Get-JsonPropertyValue $plugin 'artifact')
+        $sha = [string](Get-JsonPropertyValue $plugin 'sha256')
+        $sizeRaw = Get-JsonPropertyValue $plugin 'size'
+        $size = 0L
+        if ($null -ne $sizeRaw) { try { $size = [int64]$sizeRaw } catch { $size = 0L } }
+        $pluginValid = $true
+        if ([string]::IsNullOrWhiteSpace($id)) { $invalid += 'plugin-id-empty'; $pluginValid = $false }
+        if ([string]::IsNullOrWhiteSpace($version)) { $invalid += "${id}:version-empty"; $pluginValid = $false }
+        if ([string]::IsNullOrWhiteSpace($name)) { $invalid += "${id}:name-empty"; $pluginValid = $false }
+        if ([string]::IsNullOrWhiteSpace($command)) { $invalid += "${id}:command-empty"; $pluginValid = $false }
+        if ([string]::IsNullOrWhiteSpace($artifact)) { $invalid += "${id}:artifact-empty"; $pluginValid = $false }
+        if ($sha -notmatch '^[0-9a-fA-F]{64}$') { $invalid += "${id}:sha256-format"; $pluginValid = $false }
+        if ($size -le 0) { $invalid += "${id}:size-invalid"; $pluginValid = $false }
+        if ($id -ne '') {
+            if ($seen.ContainsKey($id)) { $duplicates += $id; $pluginValid = $false }
+            else { $seen[$id] = $true }
+            if ($requiredSet.ContainsKey($id)) { $presentRequired[$id] = $true }
+        }
+        $expectedLeaf = "$id-$version.runba"
+        $leaf = if ($artifact -ne '') { [System.IO.Path]::GetFileName($artifact) } else { '' }
+        if (($leaf -ne $expectedLeaf) -or ($artifact -match '(^|[\\/])\.\.([\\/]|$)') -or [System.IO.Path]::IsPathRooted($artifact)) {
+            $invalid += "${id}:artifact-identity"
+            $pluginValid = $false
+        }
+        $artifactPath = if ($leaf -ne '') { Join-Path $ArtifactsDir $leaf } else { '' }
+        $exists = ($artifactPath -ne '') -and (Test-Path -LiteralPath $artifactPath -PathType Leaf)
+        $actualHash = if ($exists) { Get-Sha256Hex $artifactPath } else { $null }
+        $actualSize = if ($exists) { (Get-Item -LiteralPath $artifactPath).Length } else { 0L }
+        $matches = $exists -and ($actualHash -eq $sha.ToLowerInvariant()) -and ($actualSize -eq $size)
+        if (-not $matches) { $pluginValid = $false; $invalid += "${id}:artifact-mismatch" }
+        if ($matches) { $validArtifacts += 1 }
+        $results += [ordered]@{
+            id = $id
+            version = $version
+            name = $name
+            command = $command
+            artifact = $artifactPath
+            exists = $exists
+            sha256 = $actualHash
+            size = $actualSize
+            matchesManifest = $matches
+        }
+    }
+    $missingRequired = @()
+    foreach ($id in $required) {
+        $key = [string]$id
+        if (-not $presentRequired.ContainsKey($key)) { $missingRequired += $key }
+    }
+    $valid = ($items.Count -gt 0) -and ($invalid.Count -eq 0) -and ($duplicates.Count -eq 0) -and ($missingRequired.Count -eq 0) -and ($validArtifacts -eq $items.Count)
+    $detail = "插件={0}（必需{1}/{2}，产物匹配{3}/{4}）{5}" -f $items.Count, $presentRequired.Count, $required.Count, $validArtifacts, $items.Count, $(if ($valid) { '通过' } else { '失败' })
+    if (-not $valid) {
+        if ($missingRequired.Count -gt 0) { $detail += "；缺少必需插件：$($missingRequired -join ',')" }
+        if ($duplicates.Count -gt 0) { $detail += "；重复插件：$($duplicates -join ',')" }
+        if ($invalid.Count -gt 0) { $detail += "；无效项：$($invalid -join ',')" }
+    }
+    return [ordered]@{
+        valid = $valid
+        count = $items.Count
+        requiredCount = $required.Count
+        foundRequired = $presentRequired.Count
+        validArtifacts = $validArtifacts
+        missingRequired = $missingRequired
+        duplicates = $duplicates
+        invalid = $invalid
+        artifacts = $results
+        detail = $detail
+    }
+}
+
+# 只读复用 P10/P17/P21 报告、截图清单与原始六包证据；按必需场景/身份/摘要核对并允许后续追加合法项。
 function Test-ReusedEvidence([string]$Repo) {
     $workspaceRoot = Split-Path -Parent (Split-Path -Parent $Repo)
     $reportsDir = Join-Path $Repo 'target'
     $designRoot = Join-Path $workspaceRoot 'design'
     $evidence = [ordered]@{}
 
-    # P10：真实私有桌面 17/17 与 7 张截图。
+    $p10RequiredChecks = @(
+        'real_process_start_toggle_rebind_quit', 'private_desktop_isolated', 'real_index_and_no_plugins', 'lazy_real_icon_cached',
+        'real_pin_persisted_to_state', 'alias_search_returns_real_app', 'query_cancel_drops_stale_result', 'mouse_click_positions_query_caret',
+        'action_menu_avoids_selected_item', 'refresh_keeps_selection_and_alias', 'refresh_removal_keeps_existing_selection', 'launch_success_runs_temp_app_and_hides',
+        'reopen_restores_query_selection_and_history', 'launch_failure_keeps_window_with_recoverable_error', 'rescan_removes_stale_app_and_clears_error', 'persistence_written_without_error',
+        'session_shutdown_clean'
+    )
+    $p10RequiredShots = @(
+        'dark-home-real.png|dark|real-home-pinned', 'light-home-real.png|light|real-home-pinned', 'dark-search-alias.png|dark|real-search-alias', 'light-search-alias.png|light|real-search-alias',
+        'dark-action-menu-real.png|dark|real-action-menu', 'dark-error-rescan.png|dark|real-launch-error', 'light-error-rescan.png|light|real-launch-error'
+    )
+    $p17MainRequiredChecks = @(
+        'host_binary_hash_matches_expected', 'worker_binary_hash_matches_expected', 'cli_create_local_action', 'template_manifest_local_action',
+        'cli_check_local_action', 'cli_test_local_action', 'cli_pack_local_action', 'cli_create_local_nsh',
+        'template_manifest_local_nsh', 'cli_check_local_nsh', 'cli_test_local_nsh', 'cli_pack_local_nsh',
+        'cli_create_local_script_v1', 'template_manifest_local_script_v1', 'cli_check_local_script_v1', 'cli_test_local_script_v1',
+        'cli_pack_local_script_v1', 'cli_check_local_script_v2', 'cli_pack_local_script_v2', 'cli_check_local_script_bad',
+        'cli_pack_local_script_bad', 'cli_create_market_action', 'template_manifest_market_action', 'cli_check_market_action',
+        'cli_pack_market_action', 'cli_create_market_nsh', 'template_manifest_market_nsh', 'cli_check_market_nsh',
+        'cli_pack_market_nsh', 'cli_create_market_script_v1', 'template_manifest_market_script_v1', 'cli_check_market_script_v1',
+        'cli_test_market_script_v1', 'cli_pack_market_script_v1', 'cli_check_market_script_v2', 'cli_pack_market_script_v2',
+        'cli_check_market_script_bad', 'cli_pack_market_script_bad', 'cli_install_local_action', 'cli_install_local_action_persisted',
+        'cli_install_local_action_cleanup', 'cli_install_local_script_v1', 'cli_install_local_script_v1_persisted', 'cli_install_local_script_v1_cleanup',
+        'cli_install_local_nsh', 'cli_install_local_nsh_persisted', 'cli_install_local_nsh_cleanup', 'local_action_preflight',
+        'local_action_install_receipt', 'local_action_declared_actions', 'local_nsh_preflight', 'local_nsh_permission_gate',
+        'local_nsh_install_receipt', 'local_nsh_nsh_session_opens', 'local_nsh_nsh_instance_active', 'local_nsh_nsh_host_storage',
+        'local_nsh_nsh_stop_rejects_old_session', 'local_script_v1_preflight', 'local_script_v1_permission_gate', 'local_script_v1_install_receipt',
+        'local_script_runs_real_worker', 'local_script_reuses_process_and_storage', 'local_update_preflight_diff', 'local_update_install_receipt',
+        'local_update_advances_epoch_and_rejects_old', 'local_update_preserves_data', 'local_rollback_preflight_existing', 'local_rollback_error_fields',
+        'local_rollback_restores_version_state_and_data', 'local_rollback_keeps_running_old_version', 'local_disable_removes_commands_and_keeps_data', 'local_uninstall_retains_data_and_removes_plugin',
+        'local_reinstall_preflight', 'local_reinstall_permission_gate', 'local_reinstall_install_receipt', 'local_reinstall_keeps_retained_data_and_epoch',
+        'local_engine_shutdown_cleanup', 'market_catalog_https_verified', 'market_action_market_preflight', 'market_action_market_install_receipt',
+        'market_action_declared_actions', 'market_nsh_market_preflight', 'market_nsh_market_permission_gate', 'market_nsh_market_install_receipt',
+        'market_nsh_nsh_session_opens', 'market_nsh_nsh_instance_active', 'market_nsh_nsh_host_storage', 'market_nsh_nsh_stop_rejects_old_session',
+        'market_script_v1_market_preflight', 'market_script_v1_market_permission_gate', 'market_script_v1_market_install_receipt', 'market_script_v1_source_digest',
+        'market_script_runs_real_worker', 'market_catalog_sequence_2_verified', 'market_update_preflight_diff', 'market_update_receipt',
+        'market_update_advances_epoch_and_rejects_old', 'market_update_preserves_data', 'market_rollback_preflight_existing', 'market_rollback_error_fields',
+        'market_rollback_restores_version_state_and_data', 'market_rollback_keeps_running_old_version', 'market_disable_removes_commands_and_keeps_data', 'market_uninstall_retains_data_and_removes_plugin',
+        'market_reinstall_market_preflight', 'market_reinstall_market_permission_gate', 'market_reinstall_market_install_receipt', 'market_reinstall_keeps_retained_data_and_epoch',
+        'market_engine_shutdown_cleanup', 'host_binary_hash_unchanged'
+    )
+    $p17DesktopRequiredChecks = @(
+        'real_runba_process_default_composition', 'default_composition_single_host_engine', 'plugin_center_window_reachable', 'local_import_permission_preflight',
+        'install_refreshes_plugin_commands', 'center_install_then_use_plugin_immediate', 'real_script_instant_uses_shared_host_services', 'instant_enter_records_history_and_hides',
+        'reopen_restores_query_history_and_focus', 'context_only_on_selected_and_script_failure_recoverable', 'upgrade_bad_package_rolls_back_old_version', 'upgraded_script_version_executes',
+        'settings_theme_applied_with_feedback', 'settings_shortcut_rebound_platform', 'settings_clear_history_updates_launcher_and_keeps_alias', 'settings_window_width_applied_to_real_window',
+        'settings_alias_applied_to_live_search', 'disable_enable_uninstall_refresh_commands', 'launcher_runba_drop_opens_center_without_context_leak', 'nsh_package_installed_from_launcher_drop',
+        'center_use_plugin_opens_real_nsh_panel_in_launcher', 'nsh_panel_back_closes_and_restores_layout', 'nsh_panel_return_restores_query_selection_and_focus', 'persistence_written_without_error',
+        'session_shutdown_stops_plugins_and_cleans_up', 'restart_applies_persisted_theme_width_and_shortcut', 'restarted_session_shutdown_clean'
+    )
+    $p21DesktopRequiredChecks = @(
+        'real_plugin_installed_and_commands_indexed', 'settings_targets_refresh_from_real_index_and_commands', 'global_shortcut_saved_aligned_with_platform', 'runtime_permissions_granted_via_settings',
+        'custom_entries_created_and_targets_refreshed', 'independent_shortcut_saved_and_registered', 'appearance_theme_width_density_font_motion_applied', 'language_applied_immediately',
+        'startup_setting_applied_and_failure_rolls_back', 'index_directory_and_ignore_pattern_applied', 'file_context_issued_as_handle_without_path', 'image_context_issued_as_handle_without_path',
+        'custom_command_executes_structured_args', 'independent_shortcut_hotkey_executes_item', 'custom_web_and_text_actions_execute', 'privacy_history_switch_applies_immediately',
+        'database_backup_created_via_real_view', 'settings_mutations_before_restore_applied', 'database_restore_rebuilds_host_and_restores_settings', 'restored_host_executes_custom_command_again',
+        'session_shutdown_cleans_workers_and_resources'
+    )
+    $p21ManifestRequiredChecks = @(
+        'private_desktop_isolated', 'initial_defaults_real_sqlite_and_plugin_list', 'window_default_viewport_1120x800', 'command_targets_injected_for_name_selection',
+        'nav_click_opens_appearance', 'theme_dark_click_persisted_readback', 'appearance_font_density_width_motion_clicked', 'appearance_light_standard_restored',
+        'language_english_clicked_resolves_ui', 'startup_intent_toggle_uses_isolated_port', 'shortcut_capture_records_combo_and_applies', 'shortcut_capture_esc_cancels_without_change',
+        'shortcut_manual_edit_and_apply_clicked', 'shortcut_item_picker_search_capture_and_add', 'shortcut_conflict_keeps_old_and_offers_candidates', 'shortcut_conflict_suggestion_click_retries',
+        'shortcut_reserved_capture_rejected_and_esc_cancels', 'search_directory_and_ignore_added_clicked', 'commands_web_search_added_clicked', 'commands_alias_picker_search_name_and_add',
+        'privacy_history_toggle_clicked', 'privacy_clear_history_clicked_preserves_aliases_pins', 'plugins_developer_mode_toggle_clicked', 'plugin_runtime_permission_grant_clicked_real_p11',
+        'plugin_permission_revoke_clicked_readback', 'config_export_clicked_writes_verified_file', 'config_import_clicked_roundtrip_without_permission_change', 'forged_permission_import_rejected_no_escalation',
+        'config_create_backup_clicked', 'config_restore_defaults_clicked_with_backup', 'view_events_forwarded_for_desktop_wiring', 'window_resize_and_restore'
+    )
+    $p21RequiredShots = @(
+        'dark-appearance.png|dark|appearance', 'light-appearance.png|light|appearance', 'light-general-en.png|light|general-english', 'dark-target-picker.png|dark|target-picker-search',
+        'dark-shortcuts-conflict.png|dark|shortcuts-conflict', 'light-shortcuts.png|light|shortcuts-name-picker', 'dark-search.png|dark|search', 'dark-commands-alias.png|dark|commands-alias-name-picker',
+        'dark-commands.png|dark|commands', 'dark-privacy.png|dark|privacy', 'dark-plugins.png|dark|plugins', 'dark-config.png|dark|config'
+    )
+    $officialRequiredChecks = @(
+        'market_catalog_signature_verified', 'calculator_market_install', 'code-helper_market_install', 'password_market_install',
+        'json-editor_market_install', 'qrcode_market_install', 'clipboard_market_install', 'clipboard_runtime_watch_granted',
+        'calculator_window_ready', 'calculator_history_saved_to_storage', 'calculator_interaction_ui_changed', 'calculator_error_boundary_fallback',
+        'calculator_safe_mode_diagnostic_ui_visible_text_buttons', 'host_safe_mode_diagnostic_ui_visible', 'calculator_safe_mode_recover_button_restores_ready', 'host_safe_mode_recover_button_usable',
+        'calculator_error_boundary_safe_mode_and_recovery', 'calculator_failed_state_entered', 'calculator_failed_diagnostic_ui_visible_text_buttons', 'host_failed_diagnostic_ui_visible',
+        'calculator_failed_recover_button_restores_ready', 'host_failed_recover_button_usable', 'code-helper_window_ready', 'code-helper_interaction_ui_changed',
+        'code-helper_error_boundary_fallback', 'code-helper_safe_mode_diagnostic_ui_visible_text_buttons', 'code-helper_safe_mode_recover_button_restores_ready', 'password_window_ready',
+        'password_generated_without_storage_or_logs', 'password_interaction_ui_changed', 'password_error_boundary_fallback', 'password_safe_mode_diagnostic_ui_visible_text_buttons',
+        'password_safe_mode_recover_button_restores_ready', 'json-editor_window_ready', 'json-editor_interaction_ui_changed', 'json-editor_error_boundary_fallback',
+        'json-editor_safe_mode_diagnostic_ui_visible_text_buttons', 'json-editor_safe_mode_recover_button_restores_ready', 'qrcode_window_ready', 'qrcode_interaction_ui_changed',
+        'qrcode_error_boundary_fallback', 'qrcode_safe_mode_diagnostic_ui_visible_text_buttons', 'qrcode_safe_mode_recover_button_restores_ready', 'clipboard_window_ready',
+        'clipboard_enable_starts_isolated_history_source', 'clipboard_interaction_ui_changed', 'clipboard_error_boundary_fallback', 'clipboard_safe_mode_diagnostic_ui_visible_text_buttons',
+        'clipboard_safe_mode_recover_button_restores_ready', 'engine_shutdown_clean', 'p25f_market_catalog_signature_verified', 'p25f_real_qrcode_market_install',
+        'p25f_qrcode_files_open_first_use_granted', 'p25f_ctrl_v_image_creates_tag_and_matches_qrcode_scan', 'p25f_qrcode_scan_panel_gets_clipboard_image_handle', 'p25f_qrcode_scan_valid_renders_after_handle_read',
+        'p25f_ctrl_v_invalid_image_reissues_distinct_handle', 'p25f_qrcode_handle_read_distinguishes_valid_and_invalid_images', 'p25f_session_shutdown_cleans_resources'
+    )
+    $officialRequiredShots = @(
+        'calculator-01-initial.png|calculator|initial-dark', 'calculator-02-history-saved.png|calculator|history-saved', 'calculator-03-error-safe-mode.png|calculator|error-safe-mode', 'calculator-04-error-failed.png|calculator|error-failed',
+        'code-helper-01-initial.png|code-helper|initial-dark', 'code-helper-02-batch-result.png|code-helper|batch-result', 'code-helper-03-error-safe-mode.png|code-helper|error-safe-mode', 'password-01-initial.png|password|initial-dark',
+        'password-02-generated.png|password|generated', 'password-03-error-safe-mode.png|password|error-safe-mode', 'json-editor-01-initial.png|json-editor|initial-dark', 'json-editor-02-minified.png|json-editor|minified',
+        'json-editor-03-error-safe-mode.png|json-editor|error-safe-mode', 'qrcode-01-initial.png|qrcode|initial-dark', 'qrcode-02-content-updated.png|qrcode|content-updated', 'qrcode-03-error-safe-mode.png|qrcode|error-safe-mode',
+        'clipboard-01-initial.png|clipboard|initial-dark', 'clipboard-02-enabled-history.png|clipboard|enabled-history', 'clipboard-03-error-safe-mode.png|clipboard|error-safe-mode', 'p25f-01-clipboard-image-tag.png|qrcode|clipboard-image-tag',
+        'p25f-02-qrcode-scan-valid.png|qrcode|clipboard-image-scan-valid', 'p25f-03-qrcode-scan-invalid.png|qrcode|clipboard-image-scan-invalid'
+    )
+    $expectedPluginIds = @('runba.calculator', 'runba.code-helper', 'runba.password', 'runba.json-editor', 'runba.qrcode', 'runba.clipboard')
+
+    # P10：必需检查和截图身份齐备，允许后续追加合法检查/截图。
     $p10Path = Join-Path $reportsDir 'p10-main.json'
     $p10 = Read-JsonReport $p10Path
     $p10ManifestPath = Join-Path $designRoot 'native-p10\manifest.json'
     $p10Manifest = Read-JsonReport $p10ManifestPath
-    $p10Shots = Test-ScreenshotManifest -ManifestPath $p10ManifestPath -BaseDir (Join-Path $designRoot 'native-p10')
-    $p10Checks = @(if ($null -ne $p10) { $p10.checks })
-    $p10Pass = ($null -ne $p10) -and ($p10.pass -eq $true) -and ($p10Checks.Count -eq 17) -and (Test-AllChecksPassed $p10Checks) -and
-        ($null -ne $p10Manifest) -and ($p10Manifest.checksPassed -eq 17) -and ($p10Manifest.checksTotal -eq 17) -and $p10Shots.valid
-    Add-Check 'reuse_p10_acceptance' $p10Pass ("P10 checks={0} pass={1}；{2}；reportSha256={3}" -f $p10Checks.Count, $(if ($null -ne $p10) { $p10.pass } else { 'missing' }), $p10Shots.detail, $(if (Test-Path $p10Path) { Get-Sha256Hex $p10Path } else { 'none' }))
+    $p10Checks = Get-JsonPropertyValue $p10 'checks'
+    $p10CheckSet = Test-RequiredCheckSet -Checks $p10Checks -RequiredNames $p10RequiredChecks -Label 'P10 report'
+    $p10Shots = Test-ScreenshotManifest -ManifestPath $p10ManifestPath -BaseDir (Join-Path $designRoot 'native-p10') -RequiredIdentities $p10RequiredShots -IdentityFields @('file', 'theme', 'scenario')
+    $p10ManifestCountsOk = $false
+    if ($null -ne $p10Manifest) {
+        $passedCount = Get-JsonPropertyValue $p10Manifest 'checksPassed'
+        $totalCount = Get-JsonPropertyValue $p10Manifest 'checksTotal'
+        if (($null -ne $passedCount) -and ($null -ne $totalCount)) {
+            try { $p10ManifestCountsOk = ([int]$passedCount -eq [int]$totalCount) -and ([int]$passedCount -ge $p10RequiredChecks.Count) } catch { $p10ManifestCountsOk = $false }
+        }
+    }
+    $p10Pass = ($null -ne $p10) -and ((Get-JsonPropertyValue $p10 'pass') -eq $true) -and $p10CheckSet.valid -and $p10ManifestCountsOk -and $p10Shots.valid
+    Add-Check 'reuse_p10_acceptance' $p10Pass ("{0}；manifestCountsOk={1}；{2}；reportSha256={3}" -f $p10CheckSet.detail, $p10ManifestCountsOk, $p10Shots.detail, $(if (Test-Path $p10Path) { Get-Sha256Hex $p10Path } else { 'none' }))
     $evidence.p10 = [ordered]@{
         report = $p10Path
         reportSha256 = if (Test-Path $p10Path) { Get-Sha256Hex $p10Path } else { $null }
-        pass = if ($null -ne $p10) { $p10.pass } else { $null }
-        checks = $p10Checks.Count
+        pass = Get-JsonPropertyValue $p10 'pass'
+        checks = $p10CheckSet.total
+        requiredChecks = $p10CheckSet.requiredCount
+        missingChecks = $p10CheckSet.missing
+        failedChecks = $p10CheckSet.failed
         manifest = $p10ManifestPath
         manifestSha256 = if (Test-Path $p10ManifestPath) { Get-Sha256Hex $p10ManifestPath } else { $null }
+        manifestCountsOk = $p10ManifestCountsOk
         screenshots = $p10Shots.count
+        requiredScreenshots = $p10Shots.requiredCount
+        missingScreenshots = $p10Shots.missingRequired
         screenshotsValid = $p10Shots.valid
     }
 
-    # P17：后台 110/110 与私有桌面 27/27。
+    # P17：后台与私有桌面报告均按必需场景名验证，允许追加扩展检查。
     $p17MainPath = Join-Path $reportsDir 'p17-main.json'
     $p17Main = Read-JsonReport $p17MainPath
     $p17DesktopPath = Join-Path $reportsDir 'p17-desktop-main.json'
     $p17Desktop = Read-JsonReport $p17DesktopPath
-    $p17MainChecks = @(if ($null -ne $p17Main) { $p17Main.checks })
-    $p17DesktopChecks = @(if ($null -ne $p17Desktop) { $p17Desktop.checks })
-    $p17MainFailures = @(if ($null -ne $p17Main -and $null -ne $p17Main.PSObject.Properties['failures']) { $p17Main.failures })
-    $p17Pass = ($null -ne $p17Main) -and ($p17Main.pass -eq $true) -and ($p17MainChecks.Count -eq 110) -and (Test-AllChecksPassed $p17MainChecks) -and ($p17MainFailures.Count -eq 0) -and
-        ($null -ne $p17Desktop) -and ($p17Desktop.pass -eq $true) -and ($p17DesktopChecks.Count -eq 27) -and (Test-AllChecksPassed $p17DesktopChecks)
-    Add-Check 'reuse_p17_acceptance' $p17Pass ("P17 e2e checks={0} failures={1}；desktop checks={2}；reportSha256={3}" -f $p17MainChecks.Count, $p17MainFailures.Count, $p17DesktopChecks.Count, $(if (Test-Path $p17MainPath) { Get-Sha256Hex $p17MainPath } else { 'none' }))
+    $p17MainCheckSet = Test-RequiredCheckSet -Checks (Get-JsonPropertyValue $p17Main 'checks') -RequiredNames $p17MainRequiredChecks -Label 'P17 e2e'
+    $p17DesktopCheckSet = Test-RequiredCheckSet -Checks (Get-JsonPropertyValue $p17Desktop 'checks') -RequiredNames $p17DesktopRequiredChecks -Label 'P17 desktop'
+    $p17FailuresRaw = Get-JsonPropertyValue $p17Main 'failures'
+    $p17MainFailures = @()
+    if ($null -ne $p17FailuresRaw) { $p17MainFailures = @($p17FailuresRaw) }
+    $p17Pass = ($null -ne $p17Main) -and ((Get-JsonPropertyValue $p17Main 'pass') -eq $true) -and $p17MainCheckSet.valid -and ($p17MainFailures.Count -eq 0) -and
+        ($null -ne $p17Desktop) -and ((Get-JsonPropertyValue $p17Desktop 'pass') -eq $true) -and $p17DesktopCheckSet.valid
+    Add-Check 'reuse_p17_acceptance' $p17Pass ("{0}；{1}；failures={2}；reportSha256={3}" -f $p17MainCheckSet.detail, $p17DesktopCheckSet.detail, $p17MainFailures.Count, $(if (Test-Path $p17MainPath) { Get-Sha256Hex $p17MainPath } else { 'none' }))
     $evidence.p17 = [ordered]@{
         mainReport = $p17MainPath
         mainReportSha256 = if (Test-Path $p17MainPath) { Get-Sha256Hex $p17MainPath } else { $null }
-        mainChecks = $p17MainChecks.Count
-        mainPass = if ($null -ne $p17Main) { $p17Main.pass } else { $null }
+        mainChecks = $p17MainCheckSet.total
+        mainRequiredChecks = $p17MainCheckSet.requiredCount
+        mainMissingChecks = $p17MainCheckSet.missing
+        mainPass = Get-JsonPropertyValue $p17Main 'pass'
         desktopReport = $p17DesktopPath
         desktopReportSha256 = if (Test-Path $p17DesktopPath) { Get-Sha256Hex $p17DesktopPath } else { $null }
-        desktopChecks = $p17DesktopChecks.Count
-        desktopPass = if ($null -ne $p17Desktop) { $p17Desktop.pass } else { $null }
+        desktopChecks = $p17DesktopCheckSet.total
+        desktopRequiredChecks = $p17DesktopCheckSet.requiredCount
+        desktopMissingChecks = $p17DesktopCheckSet.missing
+        desktopPass = Get-JsonPropertyValue $p17Desktop 'pass'
     }
 
-    # P21：私有桌面 21/21 与设置窗口 32/32、12 张截图。
+    # P21：私有桌面报告与设置窗口清单都按必需场景名核对，设置截图按身份和摘要核对。
     $p21Path = Join-Path $reportsDir 'p21-desktop-main.json'
     $p21 = Read-JsonReport $p21Path
     $p21ManifestPath = Join-Path $designRoot 'native-settings\manifest.json'
     $p21Manifest = Read-JsonReport $p21ManifestPath
-    $p21Shots = Test-ScreenshotManifest -ManifestPath $p21ManifestPath -BaseDir (Join-Path $designRoot 'native-settings')
-    $p21Checks = @(if ($null -ne $p21) { $p21.checks })
-    $p21ManifestChecks = @(if ($null -ne $p21Manifest) { $p21Manifest.checks })
-    $p21Pass = ($null -ne $p21) -and ($p21.pass -eq $true) -and ($p21Checks.Count -eq 21) -and (Test-AllChecksPassed $p21Checks) -and
-        ($null -ne $p21Manifest) -and ($p21Manifest.pass -eq $true) -and ($p21ManifestChecks.Count -eq 32) -and (Test-AllChecksPassed $p21ManifestChecks) -and $p21Shots.valid
-    Add-Check 'reuse_p21_acceptance' $p21Pass ("P21 checks={0} pass={1}；settings checks={2}；{3}；reportSha256={4}" -f $p21Checks.Count, $(if ($null -ne $p21) { $p21.pass } else { 'missing' }), $p21ManifestChecks.Count, $p21Shots.detail, $(if (Test-Path $p21Path) { Get-Sha256Hex $p21Path } else { 'none' }))
+    $p21Shots = Test-ScreenshotManifest -ManifestPath $p21ManifestPath -BaseDir (Join-Path $designRoot 'native-settings') -RequiredIdentities $p21RequiredShots -IdentityFields @('file', 'theme', 'scenario')
+    $p21CheckSet = Test-RequiredCheckSet -Checks (Get-JsonPropertyValue $p21 'checks') -RequiredNames $p21DesktopRequiredChecks -Label 'P21 desktop'
+    $p21ManifestCheckSet = Test-RequiredCheckSet -Checks (Get-JsonPropertyValue $p21Manifest 'checks') -RequiredNames $p21ManifestRequiredChecks -Label 'P21 settings'
+    $p21ManifestCountsOk = $false
+    if ($null -ne $p21Manifest) {
+        $passedCount = Get-JsonPropertyValue $p21Manifest 'checksPassed'
+        $totalCount = Get-JsonPropertyValue $p21Manifest 'checksTotal'
+        if (($null -ne $passedCount) -and ($null -ne $totalCount)) {
+            try { $p21ManifestCountsOk = ([int]$passedCount -eq $p21ManifestCheckSet.passed) -and ([int]$totalCount -eq $p21ManifestCheckSet.total) } catch { $p21ManifestCountsOk = $false }
+        }
+    }
+    $p21Pass = ($null -ne $p21) -and ((Get-JsonPropertyValue $p21 'pass') -eq $true) -and $p21CheckSet.valid -and
+        ($null -ne $p21Manifest) -and ((Get-JsonPropertyValue $p21Manifest 'pass') -eq $true) -and $p21ManifestCheckSet.valid -and $p21ManifestCountsOk -and $p21Shots.valid
+    Add-Check 'reuse_p21_acceptance' $p21Pass ("{0}；{1}；manifestCountsOk={2}；{3}；reportSha256={4}" -f $p21CheckSet.detail, $p21ManifestCheckSet.detail, $p21ManifestCountsOk, $p21Shots.detail, $(if (Test-Path $p21Path) { Get-Sha256Hex $p21Path } else { 'none' }))
     $evidence.p21 = [ordered]@{
         report = $p21Path
         reportSha256 = if (Test-Path $p21Path) { Get-Sha256Hex $p21Path } else { $null }
-        pass = if ($null -ne $p21) { $p21.pass } else { $null }
-        checks = $p21Checks.Count
+        pass = Get-JsonPropertyValue $p21 'pass'
+        checks = $p21CheckSet.total
+        requiredChecks = $p21CheckSet.requiredCount
+        missingChecks = $p21CheckSet.missing
         manifest = $p21ManifestPath
         manifestSha256 = if (Test-Path $p21ManifestPath) { Get-Sha256Hex $p21ManifestPath } else { $null }
+        manifestChecks = $p21ManifestCheckSet.total
+        manifestRequiredChecks = $p21ManifestCheckSet.requiredCount
+        manifestMissingChecks = $p21ManifestCheckSet.missing
+        manifestCountsOk = $p21ManifestCountsOk
         screenshots = $p21Shots.count
+        requiredScreenshots = $p21Shots.requiredCount
+        missingScreenshots = $p21Shots.missingRequired
         screenshotsValid = $p21Shots.valid
     }
 
-    # 原始六包：P18w 窗口清单 50/50 + 19 张截图 + 六个 dist/artifacts 包摘要。
+    # 原始六包：必需场景检查 + 必需截图身份/摘要 + 必需六包 ID/产物完整性；允许后续追加合法项。
     $officialManifestPath = Join-Path $designRoot 'native-official\manifest.json'
     $official = Read-JsonReport $officialManifestPath
-    $officialShots = Test-ScreenshotManifest -ManifestPath $officialManifestPath -BaseDir (Join-Path $designRoot 'native-official')
-    $officialChecks = @(if ($null -ne $official) { $official.checks })
-    $officialPlugins = @(if ($null -ne $official) { $official.plugins })
-    $expectedIds = @('runba.calculator', 'runba.code-helper', 'runba.password', 'runba.json-editor', 'runba.qrcode', 'runba.clipboard')
-    $actualIds = @($officialPlugins | ForEach-Object { [string]$_.id } | Sort-Object)
-    $idsMatch = (($actualIds -join ',') -eq (($expectedIds | Sort-Object) -join ','))
+    $officialShots = Test-ScreenshotManifest -ManifestPath $officialManifestPath -BaseDir (Join-Path $designRoot 'native-official') -RequiredIdentities $officialRequiredShots -IdentityFields @('file', 'plugin', 'scenario')
+    $officialCheckSet = Test-RequiredCheckSet -Checks (Get-JsonPropertyValue $official 'checks') -RequiredNames $officialRequiredChecks -Label 'official'
     $artifactsDir = Join-Path $workspaceRoot 'code\runba-plugins\dist\artifacts'
-    $artifactResults = @()
-    $artifactsValid = $officialPlugins.Count -eq 6
-    foreach ($plugin in $officialPlugins) {
-        $baseName = Split-Path -Leaf ([string]$plugin.artifact)
-        $artifactPath = Join-Path $artifactsDir $baseName
-        $exists = Test-Path -LiteralPath $artifactPath -PathType Leaf
-        $hash = if ($exists) { Get-Sha256Hex $artifactPath } else { $null }
-        $size = if ($exists) { (Get-Item -LiteralPath $artifactPath).Length } else { 0 }
-        $ok = $exists -and ($hash -eq ([string]$plugin.sha256).ToLowerInvariant()) -and ($size -eq [int64]$plugin.size)
-        if (-not $ok) { $artifactsValid = $false }
-        $artifactResults += [ordered]@{
-            id = [string]$plugin.id
-            version = [string]$plugin.version
-            artifact = $artifactPath
-            exists = $exists
-            sha256 = $hash
-            size = $size
-            matchesManifest = $ok
-        }
-    }
-    $officialPass = ($null -ne $official) -and ($official.pass -eq $true) -and ($officialChecks.Count -eq 50) -and (Test-AllChecksPassed $officialChecks) -and
-        $officialShots.valid -and $idsMatch -and $artifactsValid
-    Add-Check 'reuse_official_six_plugin_evidence' $officialPass ("checks={0} pass={1} plugins={2} idsMatch={3} artifacts={4}/6 valid；{5}；manifestSha256={6}" -f $officialChecks.Count, $(if ($null -ne $official) { $official.pass } else { 'missing' }), $officialPlugins.Count, $idsMatch, @($artifactResults | Where-Object { $_.matchesManifest }).Count, $officialShots.detail, $(if (Test-Path $officialManifestPath) { Get-Sha256Hex $officialManifestPath } else { 'none' }))
+    $officialPluginSet = Test-OfficialPluginSet -Plugins (Get-JsonPropertyValue $official 'plugins') -ArtifactsDir $artifactsDir -RequiredIds $expectedPluginIds
+    $officialDefectsRaw = Get-JsonPropertyValue $official 'defects'
+    $officialDefects = @()
+    if ($null -ne $officialDefectsRaw) { $officialDefects = @($officialDefectsRaw) }
+    $officialPass = ($null -ne $official) -and ((Get-JsonPropertyValue $official 'pass') -eq $true) -and $officialCheckSet.valid -and
+        $officialShots.valid -and $officialPluginSet.valid -and ($officialDefects.Count -eq 0)
+    Add-Check 'reuse_official_six_plugin_evidence' $officialPass ("pass={0}；{1}；{2}；{3}；defects={4}；manifestSha256={5}" -f (Get-JsonPropertyValue $official 'pass'), $officialCheckSet.detail, $officialShots.detail, $officialPluginSet.detail, $officialDefects.Count, $(if (Test-Path $officialManifestPath) { Get-Sha256Hex $officialManifestPath } else { 'none' }))
     $evidence.official = [ordered]@{
         manifest = $officialManifestPath
         manifestSha256 = if (Test-Path $officialManifestPath) { Get-Sha256Hex $officialManifestPath } else { $null }
-        pass = if ($null -ne $official) { $official.pass } else { $null }
-        checks = $officialChecks.Count
-        plugins = $officialPlugins.Count
-        idsMatch = $idsMatch
+        pass = Get-JsonPropertyValue $official 'pass'
+        checks = $officialCheckSet.total
+        requiredChecks = $officialCheckSet.requiredCount
+        missingChecks = $officialCheckSet.missing
+        failedChecks = $officialCheckSet.failed
+        plugins = $officialPluginSet.count
+        requiredPlugins = $officialPluginSet.requiredCount
+        missingPlugins = $officialPluginSet.missingRequired
+        idsMatch = ($officialPluginSet.missingRequired.Count -eq 0) -and ($officialPluginSet.duplicates.Count -eq 0)
         screenshots = $officialShots.count
+        requiredScreenshots = $officialShots.requiredCount
+        missingScreenshots = $officialShots.missingRequired
         screenshotsValid = $officialShots.valid
-        artifactsValid = $artifactsValid
-        artifacts = $artifactResults
+        artifactsValid = $officialPluginSet.valid
+        artifacts = $officialPluginSet.artifacts
+        defects = $officialDefects.Count
     }
     return $evidence
 }
