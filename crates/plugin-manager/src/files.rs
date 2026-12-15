@@ -202,18 +202,17 @@ pub(crate) fn read_json_optional<T: serde::de::DeserializeOwned>(
 /// 只检查 `file_type().is_symlink()` 会漏掉 Windows junction，删除或备份数据前必须同时
 /// 检查重解析属性，避免越出插件目录操作外部目标。
 pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 /// 删除目录树（若存在）；只接受调用方保证位于插件根内的路径。

@@ -5,11 +5,10 @@
 
 mod support;
 
-use runba_app_index::{AppIndex, IndexConfig, IndexPlatform};
-use runba_contracts::{ActionKind, IconKind, MatchField, ResultKind, ResultSource};
+use runba_app_index::{AppIndex, IndexConfig};
 use runba_infrastructure::{IsolatedWorkspace, StorageEnvironment, StoragePaths};
 use runba_search::SearchEngine;
-use support::{assert_match, assert_valid_outcome, builtin_command};
+use support::builtin_command;
 
 /// 同步空应用索引也不应影响已注入的命令条目；隔离存储只落在临时工作区。
 #[test]
@@ -37,7 +36,10 @@ fn sync_empty_app_index_keeps_commands_and_cleans_workspace() {
 mod windows_apps {
     use super::*;
 
+    use super::support::{assert_match, assert_valid_outcome};
+    use runba_app_index::IndexPlatform;
     use runba_contracts::ItemId;
+    use runba_contracts::{ActionKind, IconKind, MatchField, ResultKind, ResultSource};
 
     /// 构造最小合法 MS-SHLLINK 二进制（仅目标路径），与 P07 测试夹具相同，
     /// 用于在隔离自定义目录中伪造真实 Windows 快捷方式入口。
