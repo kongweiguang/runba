@@ -276,7 +276,7 @@ assert_no_bundled_plugins() {
 build_appdir() {
   APP_DIR="$WORK/AppDir"
   rm -rf -- "$APP_DIR"
-  mkdir -p "$APP_DIR/usr/bin" "$APP_DIR/usr/share/applications"
+  mkdir -p "$APP_DIR/usr/bin" "$APP_DIR/usr/share/applications" "$APP_DIR/usr/share/mime/packages"
   local name size
   for name in "${REQUIRED_BINS[@]}"; do
     install -m 0755 "$BIN_DIR/$name" "$APP_DIR/usr/bin/$name"
@@ -284,6 +284,7 @@ build_appdir() {
   install -m 0755 "$ASSETS_DIR/AppRun" "$APP_DIR/AppRun"
   install -m 0644 "$ASSETS_DIR/runba.desktop" "$APP_DIR/runba.desktop"
   install -m 0644 "$ASSETS_DIR/runba.desktop" "$APP_DIR/usr/share/applications/runba.desktop"
+  install -m 0644 "$ASSETS_DIR/runba.xml" "$APP_DIR/usr/share/mime/packages/runba.xml"
   for size in "${ICON_SIZES[@]}"; do
     local icon="$ASSETS_DIR/icons/runba-${size}.png"
     [ -s "$icon" ] || die "缺少图标资源：$icon"
@@ -332,6 +333,10 @@ build_appimage() {
   done
   [ -f "$root/runba.desktop" ] || die "AppImage 缺少根 desktop 文件"
   desktop-file-validate "$root/runba.desktop" || die "AppImage desktop 文件校验失败"
+  grep -Fq 'Exec=runba %f' "$root/runba.desktop" || die "AppImage desktop 缺少单文件 %f 打开入口"
+  grep -Fq 'MimeType=application/x-runba;' "$root/runba.desktop" || die "AppImage desktop 缺少 .runba MIME 类型"
+  [ -f "$root/usr/share/mime/packages/runba.xml" ] || die "AppImage 缺少 MIME 定义 runba.xml"
+  grep -Fq 'application/x-runba' "$root/usr/share/mime/packages/runba.xml" || die "AppImage MIME 定义缺少 application/x-runba"
   [ -f "$root/runba.png" ] || die "AppImage 缺少根图标"
   [ -L "$root/.DirIcon" ] && [ "$(readlink "$root/.DirIcon")" = "runba.png" ] || die "AppImage .DirIcon 链接不正确"
   assert_no_bundled_plugins "$root"
@@ -380,14 +385,16 @@ build_deb() {
   local root="$WORK/debroot"
   rm -rf -- "$root"
   mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/lib/runba" \
-    "$root/usr/share/applications"
+    "$root/usr/share/applications" "$root/usr/share/mime/packages"
   local name size
   for name in "${REQUIRED_BINS[@]}"; do
     install -m 0755 "$BIN_DIR/$name" "$root/usr/lib/runba/$name"
   done
   ln -s ../lib/runba/runba "$root/usr/bin/runba"
   install -m 0644 "$ASSETS_DIR/runba.desktop" "$root/usr/share/applications/runba.desktop"
+  install -m 0644 "$ASSETS_DIR/runba.xml" "$root/usr/share/mime/packages/runba.xml"
   desktop-file-validate "$root/usr/share/applications/runba.desktop" || die "DEB desktop 文件校验失败"
+  grep -Fq 'Exec=runba %f' "$root/usr/share/applications/runba.desktop" || die "DEB desktop 缺少单文件 %f 打开入口"
   for size in "${ICON_SIZES[@]}"; do
     local icon="$ASSETS_DIR/icons/runba-${size}.png"
     mkdir -p "$root/usr/share/icons/hicolor/${size}x${size}/apps"
@@ -406,7 +413,7 @@ build_deb() {
     printf 'Architecture: %s\n' "$DEB_ARCH"
     printf 'Installed-Size: %s\n' "$installed_size"
     printf 'Depends: %s\n' "$DEB_DEPENDS"
-    printf 'Recommends: libgl1, libegl1, libwayland-client0, libx11-6, xdg-utils, fonts-noto-cjk\n'
+    printf 'Recommends: libgl1, libegl1, libwayland-client0, libx11-6, xdg-utils, shared-mime-info, fonts-noto-cjk\n'
     printf 'Suggests: xdotool, wmctrl\n'
     printf 'Maintainer: Runba Maintainers <maintainers@runba.invalid>\n'
     printf 'Description: Runba desktop launcher and plugin host\n'
@@ -440,6 +447,9 @@ build_deb() {
   [ -L "$verify_root/usr/bin/runba" ] || die "DEB /usr/bin/runba 不是符号链接"
   [ "$(readlink "$verify_root/usr/bin/runba")" = "../lib/runba/runba" ] || die "DEB /usr/bin/runba 链接目标不正确"
   desktop-file-validate "$verify_root/usr/share/applications/runba.desktop" || die "DEB 提取后 desktop 校验失败"
+  grep -Fq 'Exec=runba %f' "$verify_root/usr/share/applications/runba.desktop" || die "DEB 提取后 desktop 缺少单文件 %f 入口"
+  [ -f "$verify_root/usr/share/mime/packages/runba.xml" ] || die "DEB 缺少 MIME 定义 runba.xml"
+  grep -Fq 'application/x-runba' "$verify_root/usr/share/mime/packages/runba.xml" || die "DEB MIME 定义缺少 application/x-runba"
   [ -x "$verify_control/postinst" ] && [ -x "$verify_control/postrm" ] || die "DEB 缺少可执行 maintainer scripts"
   assert_no_bundled_plugins "$verify_root"
   check_runba_version "$verify_root/usr/bin/runba" "deb"
@@ -491,6 +501,8 @@ main() {
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/runba-p24g-package-XXXXXX")"
   log "bin_dir=$BIN_DIR out_dir=$OUT_DIR version=$VERSION arch=$ARCH"
   desktop-file-validate "$ASSETS_DIR/runba.desktop" || die "desktop 资源校验失败"
+  grep -Fq 'Exec=runba %f' "$ASSETS_DIR/runba.desktop" || die "desktop 资源缺少单文件 %f 打开入口"
+  grep -Fq 'application/x-runba' "$ASSETS_DIR/runba.xml" || die "MIME 定义缺少 application/x-runba"
   bash -n "$SCRIPT_DIR/AppRun" || die "AppRun 语法检查失败"
   validate_input_binaries
   local host_arch

@@ -31,6 +31,7 @@ TEMPLATE="$SCRIPT_DIR/Info.plist.in"
 ICON_SOURCE_DIR="$SCRIPT_DIR/../linux/icons"
 APP_NAME="Runba.app"
 BUNDLE_ID="dev.runba.app"
+DOCUMENT_UTI="dev.runba.package"
 MIN_MACOS="11.0"
 BIN_NAMES="runba runba-script-worker runba-plugin-host"
 ICON_SIZES="16 32 48 64 128 256 512"
@@ -438,6 +439,18 @@ verify_plist() {
 	check_plist_value "$plist" LSMinimumSystemVersion "$MIN_MACOS"
 	check_plist_value "$plist" LSUIElement "true"
 	check_plist_value "$plist" NSHighResolutionCapable "true"
+	# .runba 文档打开方式：单个绝对 .runba 文件路径经 LaunchServices 作为 argv[1] 传给 runba；
+	# LSHandlerRank=Alternate 只进入“打开方式”候选，不强制覆盖用户已有默认程序。
+	check_plist_value "$plist" CFBundleDocumentTypes.0.CFBundleTypeRole "Viewer"
+	check_plist_value "$plist" CFBundleDocumentTypes.0.LSHandlerRank "Alternate"
+	check_plist_value "$plist" CFBundleDocumentTypes.0.CFBundleTypeExtensions.0 "runba"
+	check_plist_value "$plist" CFBundleDocumentTypes.0.LSItemContentTypes.0 "$DOCUMENT_UTI"
+	check_plist_value "$plist" UTExportedTypeDeclarations.0.UTTypeIdentifier "$DOCUMENT_UTI"
+	check_plist_value "$plist" UTExportedTypeDeclarations.0.UTTypeConformsTo.0 "public.data"
+	check_plist_value "$plist" UTExportedTypeDeclarations.0.UTTypeConformsTo.1 "public.archive"
+	if ! grep -Fq '<key>public.filename-extension</key>' "$plist" || ! grep -Fq '<key>public.mime-type</key>' "$plist"; then
+		die "Info.plist 缺少 UTI 扩展名/MIME 标签声明"
+	fi
 }
 
 # 从只读 Linux 原创 PNG 派生 AppIcon.iconset 并生成 AppIcon.icns；仅写暂存目录，不改源文件。

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- @author kongweiguang -->
+<!-- Runba .runba 插件包 MIME 定义；仅声明共享类型与扩展名，不安装默认处理程序。 -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-runba">
+    <comment>Runba plugin package</comment>
+    <comment xml:lang="zh_CN">Runba 插件包</comment>
+    <glob pattern="*.runba"/>
+    <sub-class-of type="application/zip"/>
+  </mime-type>
+</mime-info>

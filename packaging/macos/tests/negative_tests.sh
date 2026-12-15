@@ -357,6 +357,13 @@ if [ "${1:-}" = "-extract" ]; then
 		CFBundleShortVersionString|CFBundleVersion) printf '%s\n' "${FAKE_PLIST_VERSION:-1.0.0}" ;;
 		LSMinimumSystemVersion) printf '11.0\n' ;;
 		LSUIElement|NSHighResolutionCapable) printf 'true\n' ;;
+		CFBundleDocumentTypes.0.CFBundleTypeRole) printf 'Viewer\n' ;;
+		CFBundleDocumentTypes.0.LSHandlerRank) printf 'Alternate\n' ;;
+		CFBundleDocumentTypes.0.CFBundleTypeExtensions.0) printf 'runba\n' ;;
+		CFBundleDocumentTypes.0.LSItemContentTypes.0) printf 'dev.runba.package\n' ;;
+		UTExportedTypeDeclarations.0.UTTypeIdentifier) printf 'dev.runba.package\n' ;;
+		UTExportedTypeDeclarations.0.UTTypeConformsTo.0) printf 'public.data\n' ;;
+		UTExportedTypeDeclarations.0.UTTypeConformsTo.1) printf 'public.archive\n' ;;
 		*) exit 1 ;;
 	esac
 	exit 0

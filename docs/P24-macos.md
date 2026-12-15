@@ -6,6 +6,29 @@
 
 本文件记录 P24 主仓 macOS 发行接口 v1、应用包布局、正式签名/公证门禁、资源与 sidecar 核查、首装零插件与升级/卸载路径，以及本机实际执行过的静态与隔离负测。任务基线为 P23o 桌面源已合入当前工作树，P24m2 处理 P24r 第 6 项：最终产物成组提升与失败回滚、非预期目标拒绝、无关文件保留，以及由仓库既有 `packaging/linux/icons/runba-*.png` 只读派生应用图标；P24m3 处理 P24r2 第 6 项：回滚改为扫描私有备份目录固定目标名，消除备份 `mv` 完成后尚未内存记账的信号时序窗口，cleanup 期间忽略后续可捕获信号，补充 TERM 注入负测，并同步 `cargo xtask package` 已实现的实际入口。当前执行机是 Windows 11 x64，没有 macOS 实机、未安装 macOS Rust 目标、未执行 Cargo 编译或真实打包。**本轮没有生成真实 `.app`/DMG，没有执行真实签名、公证或实机启动；任何 macOS 发行仍须在真实 Darwin 环境重跑并留下证据。**
 
+## P25a macOS `.runba` UTI 与文档类型（P25gap 1）
+
+### 变更与接口
+
+- `packaging/macos/Info.plist.in` 增加 `.runba` 文档关联：
+  - `CFBundleDocumentTypes`：`CFBundleTypeRole=Viewer`、`LSHandlerRank=Alternate`（只进入“打开方式”候选，不覆盖用户已有默认程序）、`CFBundleTypeExtensions=[runba]`、`CFBundleTypeMIMETypes=[application/x-runba]`、`LSItemContentTypes=[dev.runba.package]`；
+  - `UTExportedTypeDeclarations`：`UTTypeIdentifier=dev.runba.package`、`UTTypeDescription=Runba Plugin Package`、`UTTypeConformsTo=[public.data, public.archive]`、`UTTypeTagSpecification` 的 `public.filename-extension=[runba]` 与 `public.mime-type=[application/x-runba]`。
+  - LaunchServices 打开 `.runba` 时把单个绝对文件路径作为 `argv[1]` 传给 `runba`，对应统一宿主接口 `runba <单个绝对.runba路径>`；已有实例跨进程转交由另人负责。
+- `packaging/macos/package.sh` 定义 `DOCUMENT_UTI=dev.runba.package`，`verify_plist` 通过 `plutil -extract` 新增校验 `Viewer`、`Alternate`、扩展名/UTI/ConformsTo，并检查模板含 `public.filename-extension`/`public.mime-type` 键；更新 `packaging/macos/tests/negative_tests.sh` 的 `plutil` 桩返回对应新键。
+- 新增 `packaging/macos/tests/test-file-association.sh`（静态 + 隔离负测）；未写 `dist`、未运行真实 macOS 打包/签名/公证。
+
+### 实测与限制
+
+```bash
+cd /mnt/c/kong/personal-projects/runba/code/runba
+bash packaging/macos/tests/test-file-association.sh
+bash packaging/macos/tests/negative_tests.sh
+```
+
+- `test-file-association.sh`：**11/11 通过**（WSL Ubuntu/Python plistlib 解析模板与 package.sh 契约、`bash -n`、9 个负向变异拒绝：`LSHandlerRank=Default`、扩展名 `*`、缺 `CFBundleDocumentTypes`、错 UTI、缺 `public.filename-extension`、错 MIME、缺 `Alternate`/UTI plutil 校验、错 `DOCUMENT_UTI`）。
+- 既有 `negative_tests.sh` 在 `plutil` 桩更新后复跑 **57/57 通过**；均为 WSL 静态/桩测试，不代表真实 macOS 工具或 LaunchServices 实测。
+- **未真实验证**：无 Darwin 主机，未运行真实 `plutil -extract` 数组 keypath、Finder 双击/“打开方式”展示、LaunchServices 默认处理选择保持、`locate`/UTI 注册缓存刷新或签名/公证后的文档类型行为；需在 P25 真实 Mac 上验证。
+
 ## 一、发行接口 v1
 
 ### 命令与输入
@@ -172,7 +195,7 @@ Runba.app/                         # 以下为签名前由脚本校验的最小�
 - 图标与资源桩负测：图标源像素尺寸不符被拒、`AppIcon.icns` 文件头非 `icns` 被拒、Resources 出现额外文件导致最小布局校验失败；测试前后计算仓库 `packaging/linux/icons/runba-*.png` 摘要一致，证明源文件只读未改写。
 - 成组发布与信号桩测试（输出为临时桩 DMG/文件，**不是真实 `.app`/DMG 或签名证据**）：本地模式成功替换旧三件套并保留无关文件/子目录；通过临时 `mv` shim 分别在校验文件、manifest 提升时注入中途失败，断言旧三件套与无关文件按内容快照完全恢复、回滚日志出现且无隐藏暂存残留；无旧产物时注入失败会清除已提升半成品并保留无关文件；在备份 `mv` 真实完成后、脚本内存记账前向临时脚本进程注入 TERM，断言备份目录扫描能恢复旧版且退出码为 143；在提升 `mv` 真实完成后注入 TERM，断言新文件被移除、旧三件套与无关文件恢复；恢复期间再注入第二次 TERM，断言不中断回滚且二次信号确实已送达。所有信号均通过临时 shim 向本测试自建的 package.sh 子进程发送，不操作其他进程。
 
-未执行：真实 macOS 上的 bash 3.2 运行、任何 `lipo`/`otool`/`plutil`/`sips`/`iconutil`/`dd`/`codesign`/`ditto`/`hdiutil`/`xcrun`/`spctl` 真实调用、真实 Mach-O 与 PNG 尺寸/icns 生成、真实 `.app`/DMG 组装与挂载、成组发布在真实 macOS 文件系统上的 rename 故障/INT/HUP 注入、Developer ID 签名与公证、Gatekeeper 验收、应用启动与升级/卸载。
+P25a 已追加 `packaging/macos/tests/test-file-association.sh`（静态解析模板/package.sh 与 9 项负向变异，11/11 通过）；`negative_tests.sh` 的 `plutil` 桩同步补充文档类型/UTI 键后 57/57 通过。两者仍为 WSL 静态/桩验证，未执行真实 macOS 上的 bash 3.2 运行、任何 `lipo`/`otool`/`plutil`/`sips`/`iconutil`/`dd`/`codesign`/`ditto`/`hdiutil`/`xcrun`/`spctl` 真实调用、真实 Mach-O 与 PNG 尺寸/icns 生成、真实 `.app`/DMG 组装与挂载、成组发布在真实 macOS 文件系统上的 rename 故障/INT/HUP 注入、Developer ID 签名与公证、Gatekeeper 验收、应用启动与升级/卸载。
 
 ## 五、真实 macOS 待验步骤与缺口
 

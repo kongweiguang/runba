@@ -6,6 +6,27 @@
 
 P24g3 在 P24g2 基线实包基础上修复独立审查 P24r 第 6/7/8 项：整组产物发布中途失败回滚与中断事务恢复、AppImage 工具链严格摘要校验（禁用 PATH/环境变量旁路并每次全新解包）、隔离环境升级部分写入/维护脚本失败及重试恢复验证。产物仍来自 P23l2 保留 staging 快照，**这是基线包，P23l2 最终版确认后仍须重打并重跑验收**。当前验收：合成夹具流程测试 **26/26**，真实基线包验收 **34/34**。
 
+## P25a Linux `.runba` MIME 与桌面打开入口（P25gap 1）
+
+### 变更与接口
+
+- `packaging/linux/runba.desktop`：主入口改为 `Exec=runba %f`（单个文件路径占位符，桌面环境转成单个绝对 `.runba` 路径作为宿主 `runba <单个绝对.runba路径>` 接口参数），增加 `MimeType=application/x-runba;`；`TryExec=runba` 与 `Toggle` 动作保留，不放宽为 `%F`、`%U` 或 Shell 命令。
+- 新增 `packaging/linux/runba.xml`：声明共享 MIME 类型 `application/x-runba`（`*.runba`、`sub-class-of application/zip`、中英文说明）；`package.sh` 将 MIME XML 安装进 AppImage AppDir 与 DEB 的 `/usr/share/mime/packages/runba.xml`，并在 AppImage 解包/DEB 提取校验中核对 desktop 的 `Exec=runba %f`、`MimeType` 与 MIME XML；DEB `Recommends` 增加 `shared-mime-info`。
+- DEB `postinst`/`postrm` 增加 `update-mime-database "${root}/usr/share/mime"`（仅当目录存在且工具可用，失败不阻断），始终限定在 `${DPKG_ROOT:-}` 下；卸载仍只由 dpkg 移除包文件，不删除用户 XDG 数据，不覆盖桌面环境用户的默认打开程序选择。
+- 新增 `packaging/linux/tests/test-file-association.sh`（静态 + 隔离负测）；未改 `dist/linux-x64`、未安装到系统、未写用户目录。
+
+### 实测与限制
+
+```bash
+cd /mnt/c/kong/personal-projects/runba/code/runba
+bash packaging/linux/tests/test-file-association.sh
+RUNBA_P24G_REPORT=/tmp/p25a-linux-report.json bash packaging/linux/tests/run-isolated-tests.sh
+```
+
+- `test-file-association.sh`：**14/14 通过**（desktop/MIME/package/postinst/postrm 契约、shell 语法、在临时目录真实运行 `update-mime-database` 生成隔离 `mime.cache`、11 个负向变异拒绝：缺 MimeType、`%F`、`%*`、缺 glob、错 MIME 类型、缺 AppDir/DEB MIME 安装、缺 postinst MIME 刷新、postrm 绕过 DPKG_ROOT、缺 shared-mime-info、缺 Exec 自检）。
+- 既有 `run-isolated-tests.sh` 在改动后复跑 **26/26 通过**（含 AppImage/DEB 解包布局、desktop-file-validate、隔离 postinst/postrm、无系统安装）；临时报告/工作目录清理，未写 `dist`。
+- **未真实验证**：按派工未运行真实 apt/dpkg 安装、未改系统 MIME 缓存或桌面菜单；真实 GNOME/KDE/xdg-open 双击 `.runba`、用户默认程序选择保持、桌面缓存刷新工具真实系统行为留 P25 干净环境；`runba <单个绝对.runba路径>` 的宿主 CLI 参数解析与已有实例跨进程转交由另人负责。
+
 ## 一、基线输入与真实产物
 
 只从 `/var/tmp/runba-p23l2/target/release/` 只读检查三件普通文件并复制到独立 staging `/var/tmp/runba-p24g2-stage/`；未修改 P23l2 目录或二进制，未干预其构建进程；P24g3 全程只使用 staging 快照，不再访问 P23l2 目录：
@@ -53,10 +74,10 @@ bash packaging/linux/package.sh /var/tmp/runba-p24g2-stage \
 
 ### 包布局与桌面集成
 
-- DEB：`/usr/lib/runba/{runba,runba-plugin-host,runba-script-worker}` 同目录；`/usr/bin/runba -> ../lib/runba/runba`；`/usr/share/applications/runba.desktop`（主入口 `Exec=runba`、`Toggle` 动作 `Exec=runba toggle`、`Icon=runba`、`StartupWMClass=runba`、中英文名称/说明/关键词）；7 档 hicolor 图标；`postinst`/`postrm` 只在 `${DPKG_ROOT:-}` 下刷新桌面/图标缓存，工具缺失或失败不阻断，不杀进程、不触碰用户数据。
-- AppImage：根含 `AppRun`、`runba.desktop`、512×512 `runba.png`、`.DirIcon -> runba.png`，`usr/bin` 三件同目录，另含 `/usr/share` 桌面资源；`AppRun` 优先用 `APPDIR`，否则按自身目录定位 `usr/bin/runba` 并原样转交参数。
+- DEB：`/usr/lib/runba/{runba,runba-plugin-host,runba-script-worker}` 同目录；`/usr/bin/runba -> ../lib/runba/runba`；`/usr/share/applications/runba.desktop`（P25a 起主入口 `Exec=runba %f`、`MimeType=application/x-runba;`、`Toggle` 动作 `Exec=runba toggle`、`Icon=runba`、`StartupWMClass=runba`、中英文名称/说明/关键词）；`/usr/share/mime/packages/runba.xml` 声明 `.runba` MIME；7 档 hicolor 图标；`postinst`/`postrm` 只在 `${DPKG_ROOT:-}` 下刷新桌面/MIME/图标缓存，工具缺失或失败不阻断，不杀进程、不触碰用户数据。
+- AppImage：根含 `AppRun`、`runba.desktop`、512×512 `runba.png`、`.DirIcon -> runba.png`，`usr/bin` 三件同目录，另含 `/usr/share` 桌面/MIME 资源；`AppRun` 优先用 `APPDIR`，否则按自身目录定位 `usr/bin/runba` 并原样转交参数。
 - Linux 用户数据沿用 P06 XDG 路径：配置 `$XDG_CONFIG_HOME/runba`、数据 `$XDG_DATA_HOME/runba`、缓存 `$XDG_CACHE_HOME/runba`、日志 `$XDG_STATE_HOME/runba/logs`。包升级只写 `/usr`，即使 `purge` 也保留用户/插件数据，由用户显式清理。
-- 未声明 `.runba` MIME 关联、未内置登录自启动、未生成 AppStream/copyright（仓库未声明项目许可证）；`Maintainer` 为 `.invalid` 占位；Linux 包未签名。
+- P25a 已声明 `.runba` MIME（`application/x-runba`）与 desktop `%f` 打开入口；仍未内置登录自启动、未生成 AppStream/copyright（仓库未声明项目许可证）；`Maintainer` 为 `.invalid` 占位；Linux 包未签名。
 
 ## 三、整组发布事务与回滚（修复 P24r 6）
 
@@ -178,8 +199,9 @@ RUNBA_P24G2_REPORT=/mnt/c/kong/personal-projects/runba/code/runba/packaging/linu
 - `packaging/linux/package.sh`：打包入口、输入/依赖/版本核对、严格工具解析、runtime 前后校验、调用整组发布。
 - `packaging/linux/fetch-appimagetool.sh`：固定摘要缓存校验与每次全新解包（无持久化 AppRun 复用、无 PATH/环境变量旁路）。
 - `packaging/linux/publish-release.sh`：整组备份/替换/失败逆序回滚与中断事务恢复。
-- `packaging/linux/AppRun`、`runba.desktop`、`runba.svg`、`icons/runba-*.png`、`deb/postinst`、`deb/postrm`。
+- `packaging/linux/AppRun`、`runba.desktop`、`runba.xml`（P25a MIME）、`runba.svg`、`icons/runba-*.png`、`deb/postinst`、`deb/postrm`。
 - `packaging/linux/tests/run-isolated-tests.sh` + `tests/evidence/report.json`：合成夹具流程测试 26/26。
+- `packaging/linux/tests/test-file-association.sh`：P25a `.runba` MIME/desktop 静态与隔离负测 14/14。
 - `packaging/linux/tests/verify-release.sh` + `tests/evidence/real-x64-report.json` + `tests/evidence/real-x64-build.log`：真实基线包验收 34/34 与最新构建日志。
 - `dist/linux-x64/Runba-1.0.0-linux-x64.AppImage`、`.deb`、两个 `.sha256`、`SHA256SUMS`（基线包，待最终重打）。
 - `/var/tmp/runba-p24g2-stage/` 保留基线 staging；`/var/tmp/runba-p24g-tools/` 仅保留已校验 appimagetool 镜像与 type2-runtime，构建时按次全新解包；其余测试临时目录成功结束后清理。

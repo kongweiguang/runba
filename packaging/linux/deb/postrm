@@ -1,6 +1,6 @@
 #!/bin/sh
 # @author kongweiguang
-# DEB 卸载/清除阶段仅刷新系统级桌面与图标缓存；用户 XDG 目录中的配置、数据库、
+# DEB 卸载/清除阶段仅刷新系统级桌面、MIME 与图标缓存；用户 XDG 目录中的配置、数据库、
 # 插件与历史始终保留，避免升级或卸载脚本误删用户数据，清理由用户显式执行。
 set -e
 root="${DPKG_ROOT:-}"
@@ -8,6 +8,9 @@ case "$1" in
   remove|purge)
     if command -v update-desktop-database >/dev/null 2>&1; then
       update-desktop-database -q "${root}/usr/share/applications" >/dev/null 2>&1 || true
+    fi
+    if [ -d "${root}/usr/share/mime" ] && command -v update-mime-database >/dev/null 2>&1; then
+      update-mime-database "${root}/usr/share/mime" >/dev/null 2>&1 || true
     fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
       gtk-update-icon-cache -q -t -f "${root}/usr/share/icons/hicolor" >/dev/null 2>&1 || true
