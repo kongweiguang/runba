@@ -26,7 +26,12 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// 损坏重建；真实 I/O 权限错误单独向上返回，不伪装成损坏。
 pub(crate) enum SnapshotLoad {
     Missing,
-    Loaded(BTreeMap<String, AppEntry>),
+    Loaded {
+        entries: BTreeMap<String, AppEntry>,
+        /// 新版快照记录生成时的发现来源范围；旧版快照缺失该字段时为 None，
+        /// 由调用方视为来源计划未知并按当前计划安全重建（不标为损坏备份）。
+        include_system_sources: Option<bool>,
+    },
     Invalid,
 }
 
@@ -34,6 +39,9 @@ pub(crate) enum SnapshotLoad {
 struct SnapshotPayloadRef<'a> {
     platform: IndexPlatform,
     entries: Vec<&'a AppEntry>,
+    /// 旧版快照没有此字段；缺省省略时序列化字节与旧版完全一致，保持旧校验和可读。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_system_sources: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +49,8 @@ struct SnapshotPayload {
     platform: IndexPlatform,
     #[serde(default)]
     entries: Vec<AppEntry>,
+    #[serde(default)]
+    include_system_sources: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -103,6 +113,7 @@ pub(crate) fn load_snapshot(
     let Ok(payload_bytes) = serde_json::to_vec(&SnapshotPayloadRef {
         platform: payload.platform,
         entries: payload.entries.iter().collect(),
+        include_system_sources: payload.include_system_sources,
     }) else {
         return Ok(SnapshotLoad::Invalid);
     };
@@ -119,7 +130,10 @@ pub(crate) fn load_snapshot(
         }
         entries.insert(entry.id.as_str().to_owned(), entry);
     }
-    Ok(SnapshotLoad::Loaded(entries))
+    Ok(SnapshotLoad::Loaded {
+        entries,
+        include_system_sources: payload.include_system_sources,
+    })
 }
 
 /// 原子写入快照：临时文件与正式文件同目录，写完同步后重命名覆盖；失败时
@@ -127,6 +141,7 @@ pub(crate) fn load_snapshot(
 pub(crate) fn save_snapshot(
     paths: &StoragePaths,
     platform: IndexPlatform,
+    include_system_sources: bool,
     entries: &BTreeMap<String, AppEntry>,
 ) -> Result<(), IndexError> {
     let directory = paths.index_dir();
@@ -135,6 +150,7 @@ pub(crate) fn save_snapshot(
     let payload = SnapshotPayloadRef {
         platform,
         entries: entries.values().collect(),
+        include_system_sources: Some(include_system_sources),
     };
     let payload_bytes = serde_json::to_vec(&payload).map_err(|_| {
         IndexError::new(

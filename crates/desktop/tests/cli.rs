@@ -127,6 +127,7 @@ fn help_lists_commands() {
         "status",
         "rebind",
         "--test-market",
+        "--include-system-apps",
         "Runba.portable",
         "--profile isolated",
         "<插件包路径>",
@@ -344,6 +345,41 @@ fn test_market_cli_requires_absolute_isolated_root_and_independent_profile() {
     }
     assert!(!isolated_root.exists(), "参数错误不得创建隔离根");
     assert!(!market.exists(), "参数错误不得创建测试市场目录");
+}
+
+/// `--include-system-apps` 只能显式配合隔离根使用：缺少隔离根在参数解析期拒绝，
+/// 配合隔离根时仍走隔离测试市场预检，失败也不创建隔离根或触碰正式目录。
+#[test]
+fn include_system_apps_cli_requires_isolated_root_and_keeps_test_validation() {
+    let output = run_runba(&["start", "--include-system-apps"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("错误输出应为 UTF-8");
+    assert!(stderr.contains("--isolated-root"), "{stderr}");
+    assert!(stderr.contains("用法"), "{stderr}");
+
+    let dir = TestDir::new("cli-local-apps-isolated");
+    let isolated_root = dir.path().join("isolated-root");
+    let missing_market = dir.path().join("missing-market");
+    let iso = isolated_root.to_string_lossy().into_owned();
+    let market = missing_market.to_string_lossy().into_owned();
+    let output = run_runba(&[
+        "start",
+        "--hidden",
+        "--profile",
+        "p25search-local-apps",
+        "--shortcut",
+        "Ctrl+Alt+Shift+F8",
+        "--isolated-root",
+        iso.as_str(),
+        "--test-market",
+        market.as_str(),
+        "--include-system-apps",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).expect("错误输出应为 UTF-8");
+    assert!(stderr.contains("隔离测试市场"), "{stderr}");
+    assert!(stderr.contains("snapshot-invalid"), "{stderr}");
+    assert!(!isolated_root.exists(), "无效快照不得创建隔离根");
 }
 
 /// 非法快照布局或隔离根与快照重叠时，CLI 在启动平台与创建隔离目录前失败并保留正式环境。

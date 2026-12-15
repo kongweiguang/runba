@@ -524,6 +524,26 @@ function Invoke-PreviewTests {
         (-not (Test-Path -LiteralPath (Join-Path $script:ChildEnv.LOCALAPPDATA 'Runba'))) -and
         (-not (Test-Path -LiteralPath (Join-Path $script:ChildEnv.USERPROFILE 'AppData\Roaming\Runba')))
     Add-PreviewCheck 'isolated_test_storage_layout_no_production_dirs' ($layoutOk -and $productionFree) "workspace=$workspace"
+    # 试用入口显式开启本机应用发现：隔离索引快照必须记录系统来源范围且有真实条目，
+    # 同时沿袭 Test 隔离目录，不把索引写到正式用户目录。
+    $indexSnapshotPath = Join-Path $workspace 'runba-test\data\index\apps.v1.json'
+    $indexDeadline = (Get-MonotonicSeconds) + 30
+    $indexSummary = $null
+    while ((Get-MonotonicSeconds) -lt $indexDeadline) {
+        if (Test-Path -LiteralPath $indexSnapshotPath -PathType Leaf) {
+            try {
+                $indexSnapshot = Read-PreviewJson $indexSnapshotPath
+                $entryCount = @($indexSnapshot.payload.entries).Count
+                $scopeField = $indexSnapshot.payload.PSObject.Properties['include_system_sources']
+                if ($null -ne $scopeField -and [bool]$scopeField.Value -eq $true -and $entryCount -gt 0) {
+                    $indexSummary = "scope=true entries=$entryCount"
+                    break
+                }
+            } catch { }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    Add-PreviewCheck 'preview_explicitly_enables_local_app_index' ($null -ne $indexSummary) $(if ($indexSummary) { $indexSummary } else { '未观察到 include_system_sources=true 且含条目的应用索引快照' })
     Add-PreviewCheck 'fresh_start_zero_preinstalled_plugins' ((Get-PreviewPluginCount $workspace) -eq 0) '插件注册表为空'
     $appDataMarker = Join-Path $trialRoot 'app\data'
     Add-PreviewCheck 'app_payload_not_mutated_by_run' (

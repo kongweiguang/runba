@@ -51,10 +51,14 @@ pub(crate) fn encode_update_handoff_request(request: &UpdateHandoffRequest) -> S
 const USAGE: &str = "用法：
   runba [start] [--profile <名称>] [--shortcut <快捷键>] [--hidden]
         [--isolated-root <绝对路径>] [--test-market <绝对路径>]
+        [--include-system-apps]
                       启动平台会话（单实例、托盘、全局热键与 IPC；
                       隔离根仅用于测试/验收，使用临时目录与自定义应用来源；
                       --test-market 仅可搭配显式 --isolated-root 与独立 --profile，
-                      读取解包后的离线测试市场快照并始终使用 Test 环境）
+                      读取解包后的离线测试市场快照并始终使用 Test 环境；
+                      --include-system-apps 仅可与 --isolated-root 搭配，显式为
+                      隔离试用开启本机系统应用发现/索引/用户主动启动，仍使用 Test
+                      存储与 Test 插件/剪贴板隔离）
   runba toggle [--profile <名称>]
                       切换已运行实例的显示/隐藏
   runba quit [--profile <名称>]
@@ -85,6 +89,13 @@ const USAGE: &str = "用法：
   isolated（与安装版 default、便携版 portable 均独立，不能唤起或控制它们）。
   控制默认隔离实例请显式使用 `runba toggle|quit|status|rebind --profile isolated`；
   若启动时指定了自定义 --profile，控制命令沿用同一 profile。
+
+隔离本机应用发现（试用显式开关）：
+  默认隔离启动只扫描 <隔离根>/apps 自定义目录，保留原 Test 默认边界。
+  --include-system-apps 仅可与 --isolated-root 一起使用：在当前平台标准系统来源
+  （Windows 开始菜单、桌面快捷方式、App Paths、Store 应用）与 <隔离根>/apps 中
+  发现本机应用，索引/图标缓存仍只写入隔离根 runba-test 下；插件权限、真实系统
+  剪贴板、真实文件对话框、正式市场与系统设置隔离保持不变，不切换到 Production。
 
 隔离测试市场：
   --test-market <绝对路径> 必须同时指定 --isolated-root <绝对路径> 与显式独立
@@ -443,6 +454,7 @@ enum CliCommand {
         hidden: bool,
         isolated_root: Option<String>,
         test_market: Option<String>,
+        include_system_apps: bool,
     },
     Toggle {
         profile: Option<String>,
@@ -465,6 +477,7 @@ enum CliCommand {
         hidden: bool,
         isolated_root: Option<String>,
         test_market: Option<String>,
+        include_system_apps: bool,
     },
 }
 
@@ -491,6 +504,7 @@ struct ParsedOptions {
     hidden: bool,
     isolated_root: Option<String>,
     test_market: Option<String>,
+    include_system_apps: bool,
 }
 
 /// 把错误按“原因、实际状态、恢复操作”输出到 stderr，避免只暴露内部错误码。
@@ -1040,6 +1054,7 @@ fn parse_options(
         hidden: false,
         isolated_root: None,
         test_market: None,
+        include_system_apps: false,
     };
     let mut index = start_index;
     while index < args.len() {
@@ -1087,6 +1102,15 @@ fn parse_options(
                 }
                 options.test_market = Some(value);
             }
+            "--include-system-apps" if allow_isolated => {
+                if inline.is_some() {
+                    return Err("参数 --include-system-apps 不接受值".to_owned());
+                }
+                if options.include_system_apps {
+                    return Err("参数 --include-system-apps 重复指定".to_owned());
+                }
+                options.include_system_apps = true;
+            }
             _ => return Err(format!("未知参数：{arg}")),
         }
         index += 1;
@@ -1125,8 +1149,21 @@ fn validate_market_profile(options: &ParsedOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// 校验 `--include-system-apps` 只能显式配合隔离根使用，避免误以为它能改变安装版/
+/// 便携版行为或借此放宽隔离默认边界；该开关只切换应用来源范围，不切换环境或权限。
+fn validate_include_system_apps(options: &ParsedOptions) -> Result<(), String> {
+    if options.include_system_apps && options.isolated_root.is_none() {
+        return Err(
+            "参数 --include-system-apps 必须同时指定 --isolated-root <绝对路径>；它仅在隔离 Test 环境中显式开启本机应用发现，不改变安装版或便携版的 Production 行为"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn finish_start(options: ParsedOptions) -> Result<CliCommand, String> {
     validate_market_profile(&options)?;
+    validate_include_system_apps(&options)?;
     let shortcut_explicit = options.shortcut.is_some();
     Ok(CliCommand::Start {
         profile: options.profile,
@@ -1137,12 +1174,14 @@ fn finish_start(options: ParsedOptions) -> Result<CliCommand, String> {
         hidden: options.hidden,
         isolated_root: options.isolated_root,
         test_market: options.test_market,
+        include_system_apps: options.include_system_apps,
     })
 }
 
 fn finish_open(options: ParsedOptions, path: String) -> Result<CliCommand, String> {
     runba_platform::validate_open_file_path_text(Path::new(&path))?;
     validate_market_profile(&options)?;
+    validate_include_system_apps(&options)?;
     let shortcut_explicit = options.shortcut.is_some();
     Ok(CliCommand::OpenFile {
         path,
@@ -1154,6 +1193,7 @@ fn finish_open(options: ParsedOptions, path: String) -> Result<CliCommand, Strin
         hidden: options.hidden,
         isolated_root: options.isolated_root,
         test_market: options.test_market,
+        include_system_apps: options.include_system_apps,
     })
 }
 
@@ -1179,6 +1219,7 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             hidden: false,
             isolated_root: None,
             test_market: None,
+            include_system_apps: false,
         });
     }
     if args.len() == 1 {
@@ -1267,6 +1308,7 @@ fn run_start(
     hidden: bool,
     isolated_root: Option<String>,
     test_market: Option<String>,
+    include_system_apps: bool,
     portable: Option<PortableContext>,
     initial_open_file: Option<PathBuf>,
 ) -> ExitCode {
@@ -1283,6 +1325,7 @@ fn run_start(
             hidden,
             isolated_root,
             test_market,
+            include_system_apps,
             portable,
             shortcut_explicit,
             initial_open_file,
@@ -1296,6 +1339,7 @@ fn run_start(
             hidden,
             isolated_root,
             test_market,
+            include_system_apps,
             portable,
             shortcut_explicit,
             initial_open_file,
@@ -1309,6 +1353,7 @@ fn run_start(
             hidden,
             isolated_root,
             test_market,
+            include_system_apps,
             portable,
             shortcut_explicit,
             initial_open_file,
@@ -1331,6 +1376,7 @@ fn build_launcher_options(
     hidden: bool,
     isolated_root: Option<String>,
     test_market: Option<String>,
+    include_system_apps: bool,
     portable: Option<PortableContext>,
 ) -> Result<crate::launcher::LauncherStartOptions, String> {
     use std::sync::Arc;
@@ -1342,10 +1388,16 @@ fn build_launcher_options(
 
     use crate::launcher::{LauncherStartOptions, LivePlugins, PluginIntegration};
 
-    // 防御性再校验：即使绕过 CLI 直接调用，也绝不允许隔离测试市场落入 Production。
+    // 防御性再校验：即使绕过 CLI 直接调用，也绝不允许隔离测试市场或本机应用开关落入 Production。
     if test_market.is_some() && isolated_root.is_none() {
         return Err(
             "--test-market 必须同时搭配 --isolated-root；拒绝把隔离测试市场注入 Production 或正式数据"
+                .to_owned(),
+        );
+    }
+    if include_system_apps && isolated_root.is_none() {
+        return Err(
+            "--include-system-apps 必须同时搭配 --isolated-root；它仅在隔离 Test 环境中显式开启本机应用发现"
                 .to_owned(),
         );
     }
@@ -1407,12 +1459,20 @@ fn build_launcher_options(
             Some(market) => Arc::new(LivePlugins::with_market(market)),
             None => Arc::new(LivePlugins::for_environment(StorageEnvironment::Test)),
         };
-        (
-            paths,
-            IndexConfig::only_directories([apps]),
-            Duration::from_millis(500),
-            integration,
-        )
+        // 隔离默认保持只扫描 <隔离根>/apps 的 Test 边界；只有显式 --include-system-apps
+        // 才启用当前平台标准系统应用来源，并保留 <隔离根>/apps 作为自定义来源兼容旧夹具。
+        // 存储路径、插件/剪贴板拒绝绑定与离线测试市场都不改变，绝不进入 Production。
+        let index_config = if include_system_apps {
+            IndexConfig::default().with_custom_directory(apps)
+        } else {
+            IndexConfig::only_directories([apps])
+        };
+        let refresh_interval = if include_system_apps {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_millis(500)
+        };
+        (paths, index_config, refresh_interval, integration)
     } else if let Some(portable) = portable {
         // 便携分支保持 Production 环境、默认系统索引与真实权限绑定，仅把存储根放同级 data/。
         let portable_dir = portable.data_root.parent().ok_or_else(|| {
@@ -1475,11 +1535,13 @@ fn build_launcher_options(
 
 /// Windows 真实启动路径：转发已有实例、解析隔离/便携/正式路径并驱动 GPUI 会话。
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_start_windows(
     config: SessionConfig,
     hidden: bool,
     isolated_root: Option<String>,
     test_market: Option<String>,
+    include_system_apps: bool,
     portable: Option<PortableContext>,
     shortcut_explicit: bool,
     initial_open_file: Option<PathBuf>,
@@ -1519,6 +1581,7 @@ fn run_start_windows(
         hidden,
         isolated_root,
         test_market,
+        include_system_apps,
         portable,
     ) {
         Ok(options) => options,
@@ -1584,11 +1647,13 @@ fn run_start_windows(
 /// 第二个同 profile 实例由平台会话锁检测并转发 show，CLI 识别转发结果后正常退出；
 /// 不伪造 PID/清理字段，退出失败保留具体平台或宿主错误。
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn run_start_unix(
     config: SessionConfig,
     hidden: bool,
     isolated_root: Option<String>,
     test_market: Option<String>,
+    include_system_apps: bool,
     portable: Option<PortableContext>,
     shortcut_explicit: bool,
     initial_open_file: Option<PathBuf>,
@@ -1617,8 +1682,14 @@ fn run_start_unix(
     #[cfg(target_os = "macos")]
     let _ = &initial_open_file;
 
-    let options = match build_launcher_options(config, hidden, isolated_root, test_market, portable)
-    {
+    let options = match build_launcher_options(
+        config,
+        hidden,
+        isolated_root,
+        test_market,
+        include_system_apps,
+        portable,
+    ) {
         Ok(options) => options,
         Err(error) => {
             report_message_error("storage", error);
@@ -1862,6 +1933,7 @@ where
             hidden,
             isolated_root,
             test_market,
+            include_system_apps,
         } => {
             let has_isolated_root = isolated_root.is_some();
             let portable = if has_isolated_root {
@@ -1884,6 +1956,7 @@ where
                 hidden,
                 isolated_root,
                 test_market,
+                include_system_apps,
                 portable,
                 None,
             )
@@ -1896,6 +1969,7 @@ where
             hidden,
             isolated_root,
             test_market,
+            include_system_apps,
         } => {
             let path = match runba_platform::validate_open_file_path(Path::new(&path)) {
                 Ok(path) => path,
@@ -1925,6 +1999,7 @@ where
                 hidden,
                 isolated_root,
                 test_market,
+                include_system_apps,
                 portable,
                 Some(path),
             )
@@ -2021,6 +2096,7 @@ mod tests {
             true,
             Some(isolated_root.to_string_lossy().into_owned()),
             Some(snapshot.to_string_lossy().into_owned()),
+            false,
             None,
         )
         .map_err(|error| format!("{error}（工作区：{}）", workspace.root().display()))
@@ -2051,6 +2127,7 @@ mod tests {
                 hidden: false,
                 isolated_root: None,
                 test_market: None,
+                include_system_apps: false,
             }
         );
         let absolute_root = if cfg!(windows) {
@@ -2076,6 +2153,7 @@ mod tests {
                 hidden: true,
                 isolated_root: Some(absolute_root.to_owned()),
                 test_market: None,
+                include_system_apps: false,
             }
         );
         assert_eq!(
@@ -2087,6 +2165,7 @@ mod tests {
                 hidden: false,
                 isolated_root: None,
                 test_market: None,
+                include_system_apps: false,
             }
         );
         // 显式 `--shortcut Alt+Space` 也必须保留“显式指定”标记，避免与默认值混淆后
@@ -2107,9 +2186,47 @@ mod tests {
                 hidden: false,
                 isolated_root: None,
                 test_market: None,
+                include_system_apps: false,
             }
         );
         assert!(parse_args(&args(&["start", "--isolated-root", "relative/path"])).is_err());
+        assert_eq!(
+            parse_args(&args(&[
+                "start",
+                "--profile",
+                "dev",
+                "--isolated-root",
+                absolute_root,
+                "--include-system-apps",
+            ]))
+            .unwrap(),
+            CliCommand::Start {
+                profile: Some("dev".to_owned()),
+                shortcut: DEFAULT_SHORTCUT.to_owned(),
+                shortcut_explicit: false,
+                hidden: false,
+                isolated_root: Some(absolute_root.to_owned()),
+                test_market: None,
+                include_system_apps: true,
+            }
+        );
+        let missing_isolated = parse_args(&args(&["start", "--include-system-apps"]))
+            .expect_err("本机应用开关必须搭配隔离根");
+        assert!(
+            missing_isolated.contains("--isolated-root"),
+            "{missing_isolated}"
+        );
+        assert!(
+            parse_args(&args(&[
+                "start",
+                "--isolated-root",
+                absolute_root,
+                "--include-system-apps",
+                "--include-system-apps",
+            ]))
+            .is_err(),
+            "重复指定应拒绝"
+        );
     }
 
     /// 客户端命令只接受自身允许选项；重复、缺值和未知参数必须拒绝。
@@ -2143,6 +2260,7 @@ mod tests {
             args(&["toggle", "--hidden"]),
             args(&["toggle", "--isolated-root", "C:\\tmp"]),
             args(&["toggle", "--test-market", "C:\\tmp"]),
+            args(&["toggle", "--include-system-apps"]),
             args(&["toggle", "--profile"]),
             args(&["toggle", "--profile", "a", "--profile", "b"]),
             args(&["status", "extra"]),
@@ -2176,6 +2294,7 @@ mod tests {
                 hidden: false,
                 isolated_root: None,
                 test_market: None,
+                include_system_apps: false,
             }
         );
         assert_eq!(
@@ -2185,6 +2304,7 @@ mod tests {
                 "dev",
                 "--isolated-root",
                 absolute_root,
+                "--include-system-apps",
                 "--hidden",
             ]))
             .unwrap(),
@@ -2196,6 +2316,7 @@ mod tests {
                 hidden: true,
                 isolated_root: Some(absolute_root.to_owned()),
                 test_market: None,
+                include_system_apps: true,
             }
         );
         let wrong_suffix = if cfg!(windows) {
@@ -2273,6 +2394,7 @@ mod tests {
                 hidden: true,
                 isolated_root: Some(iso.to_owned()),
                 test_market: Some(market.to_owned()),
+                include_system_apps: false,
             }
         );
         assert_eq!(
@@ -2292,6 +2414,7 @@ mod tests {
                 hidden: false,
                 isolated_root: Some(iso.to_owned()),
                 test_market: Some(market.to_owned()),
+                include_system_apps: false,
             }
         );
         let cases = [
@@ -2578,6 +2701,7 @@ mod tests {
             true,
             Some(isolated_root.to_string_lossy().into_owned()),
             None,
+            false,
             Some(PortableContext {
                 data_root: portable_root.clone(),
             }),
@@ -2608,7 +2732,7 @@ mod tests {
             true,
         );
         assert_eq!(config.profile, PORTABLE_DEFAULT_PROFILE);
-        let options = build_launcher_options(config, true, None, None, Some(portable))
+        let options = build_launcher_options(config, true, None, None, false, Some(portable))
             .expect("构建便携启动选项");
         let live = options
             .integration
@@ -2664,7 +2788,7 @@ mod tests {
             .expect("便携上下文");
         let config =
             build_session_config("p24h-blocked".to_owned(), DEFAULT_SHORTCUT.to_owned(), true);
-        let error = build_launcher_options(config, true, None, None, Some(portable))
+        let error = build_launcher_options(config, true, None, None, false, Some(portable))
             .err()
             .expect("data 被文件占用应失败");
         assert!(error.contains("便携数据目录"), "{error}");
@@ -2768,15 +2892,61 @@ mod tests {
             true,
         );
         let direct = build_launcher_options(
-            config,
+            config.clone(),
             true,
             None,
             Some(nested_snapshot.to_string_lossy().into_owned()),
+            false,
             None,
         )
         .err()
         .expect("缺少隔离根时直接调用也不得进入 Production");
         assert!(direct.contains("--isolated-root"), "{direct}");
+        let direct_local = build_launcher_options(config, true, None, None, true, None)
+            .err()
+            .expect("缺少隔离根时本机应用开关也不得进入 Production");
+        assert!(direct_local.contains("--isolated-root"), "{direct_local}");
+    }
+
+    /// 显式开启本机系统应用发现时仍必须保持隔离根 Test 存储与离线测试市场绑定，
+    /// 只把索引来源改为标准系统来源加隔离 apps，刷新周期回到常规 15 秒。
+    #[test]
+    fn isolated_include_system_apps_keeps_test_environment_and_local_discovery() {
+        let workspace = TestWorkspace::new("p25search-isolated-system-apps");
+        let snapshot = workspace.root().join("snapshot");
+        write_minimal_snapshot(&snapshot);
+        let isolated_root = workspace.root().join("isolated-root");
+        let config = build_session_config(
+            "runba-preview".to_owned(),
+            DEFAULT_SHORTCUT.to_owned(),
+            false,
+        );
+        let options = build_launcher_options(
+            config,
+            false,
+            Some(isolated_root.to_string_lossy().into_owned()),
+            Some(snapshot.to_string_lossy().into_owned()),
+            true,
+            None,
+        )
+        .expect("应能构建显式本机应用发现的隔离选项");
+        assert_eq!(
+            options.storage_paths.environment(),
+            StorageEnvironment::Test
+        );
+        assert!(options.storage_paths.data_dir().starts_with(&isolated_root));
+        assert!(options.index_config.includes_system_sources());
+        assert_eq!(
+            options.index_config.custom_directories(),
+            &[isolated_root.join("apps")]
+        );
+        assert_eq!(options.refresh_interval, Duration::from_secs(15));
+        let live = options
+            .integration
+            .as_live_plugins()
+            .expect("隔离组合仍应为 Test LivePlugins");
+        live.shutdown();
+        drop(options);
     }
 
     /// 生成当前宿主平台允许的测试安装包文件名，避免跨平台单测因扩展名类型不符失败。

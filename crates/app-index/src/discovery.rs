@@ -54,6 +54,10 @@ pub(crate) struct RootScanItem {
 pub(crate) struct DiscoveryPlan {
     pub platform: IndexPlatform,
     pub roots: Vec<SourceRoot>,
+    /// 是否启用当前平台标准系统来源；为 false 时只扫描自定义目录。
+    /// 该标志写入索引快照并在冷启动时核对，防止旧空快照或不同来源计划
+    /// 被误当作当前计划的完整结果而跳过本机应用重建。
+    pub include_system_sources: bool,
     pub windows_app_paths: bool,
     pub windows_store: bool,
     pub macos_launch_services: bool,
@@ -98,6 +102,7 @@ impl DiscoveryPlan {
         Self {
             platform,
             roots,
+            include_system_sources: include_system,
             windows_app_paths: include_system && platform == IndexPlatform::Windows,
             windows_store: include_system && platform == IndexPlatform::Windows,
             macos_launch_services: include_system && platform == IndexPlatform::MacOs,
@@ -872,6 +877,7 @@ mod tests {
 
         let plan =
             DiscoveryPlan::from_inputs(IndexPlatform::Windows, true, Vec::new(), env, &known);
+        assert!(plan.include_system_sources);
         assert!(plan.windows_app_paths && plan.windows_store);
         assert!(!plan.macos_launch_services);
         let custom_plan = DiscoveryPlan::from_inputs(
@@ -881,6 +887,7 @@ mod tests {
             BTreeMap::new(),
             &known,
         );
+        assert!(!custom_plan.include_system_sources);
         assert!(!custom_plan.windows_app_paths && !custom_plan.windows_store);
     }
 

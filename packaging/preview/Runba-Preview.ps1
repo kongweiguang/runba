@@ -258,14 +258,16 @@ try {
     }
     Write-Host 'Runba 本机离线试用（Test 隔离模式，非正式发行/非正式市场）'
     Write-Host "试用目录：$root"
-    Write-Host "隔离数据：$workspace（仅 Test 环境，不写正式用户目录）"
+    Write-Host "隔离数据：$workspace（仅 Test 环境，不写正式用户目录；首次启动扫描本机应用）"
     Write-Host "测试市场：$market（公开测试密钥 $($manifest.testKeyIdHex)，不预装插件，不联网）"
+    Write-Host '本机应用发现与用户主动启动已为试用显式开启；真实剪贴板/文件对话框/正式市场仍按 Test 限制拒绝。'
     $startArguments = @(
         'start',
         '--profile', $PreviewProfile,
         '--shortcut', $PreviewShortcut,
         '--isolated-root', $workspace,
-        '--test-market', $market
+        '--test-market', $market,
+        '--include-system-apps'
     )
     if ($Hidden) { $startArguments += '--hidden' }
     & $runbaExe @startArguments

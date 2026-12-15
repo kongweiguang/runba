@@ -90,8 +90,29 @@ impl AppIndex {
             root_cache: vec![None; root_count],
             dirty: false,
         };
+        let expected_system_sources = index.plan.include_system_sources;
         match load_snapshot(&index.paths, platform)? {
-            SnapshotLoad::Loaded(entries) => {
+            SnapshotLoad::Loaded {
+                entries,
+                include_system_sources,
+            } => {
+                // 只有快照记录的发现来源范围与当前计划一致才直接恢复；旧版快照缺少范围
+                // 或当前显式开启了本机系统来源时按当前计划重建，避免旧试用空快照恢复后
+                // 搜索不到任何应用；快照仍是可重建缓存，不保留为损坏备份。
+                if include_system_sources != Some(expected_system_sources) {
+                    let (entry_count, skipped_candidates, cache_removed) = index.rebuild()?;
+                    return Ok((
+                        index,
+                        OpenReport {
+                            restored_from_snapshot: false,
+                            rebuilt: true,
+                            corrupt_backup: None,
+                            entry_count,
+                            skipped_candidates,
+                            cache_removed,
+                        },
+                    ));
+                }
                 let count = entries.len();
                 index.entries = entries;
                 Ok((
@@ -141,7 +162,12 @@ impl AppIndex {
     fn rebuild(&mut self) -> Result<(usize, usize, usize), IndexError> {
         let (entries, skipped) = self.discover_merged()?;
         let cache_removed = cleanup_icon_cache(&entries, &self.paths.icon_cache_dir());
-        save_snapshot(&self.paths, self.plan.platform, &entries)?;
+        save_snapshot(
+            &self.paths,
+            self.plan.platform,
+            self.plan.include_system_sources,
+            &entries,
+        )?;
         self.entries = entries;
         self.dirty = false;
         Ok((self.entries.len(), skipped, cache_removed))
@@ -224,7 +250,12 @@ impl AppIndex {
             self.dirty = true;
         }
         if self.dirty {
-            save_snapshot(&self.paths, self.plan.platform, &self.entries)?;
+            save_snapshot(
+                &self.paths,
+                self.plan.platform,
+                self.plan.include_system_sources,
+                &self.entries,
+            )?;
             self.dirty = false;
         }
         if force_cleanup || report.changed() {
@@ -412,6 +443,80 @@ mod tests {
         assert!(third_report.restored_from_snapshot);
         assert_eq!(third_report.entry_count, 0);
         let _ = index.refresh().expect("显式刷新空索引");
+    }
+
+    /// 旧版空快照（缺少发现来源范围字段）与来源范围不一致的快照必须按当前计划
+    /// 重建并写回新范围，不误标为损坏、也不让旧试用空索引在升级后继续空结果。
+    #[test]
+    fn legacy_or_scope_mismatched_snapshot_rebuilds_without_corrupt_backup() {
+        use sha2::{Digest, Sha256};
+
+        let (env, custom, target, config) = custom_setup("p07-snapshot-scope");
+        write_native_entry(&custom, "Scope Tool", &target, &[]);
+        let (index, first) = AppIndex::open(env.paths(), config.clone()).expect("首次打开");
+        assert!(first.rebuilt);
+        let snapshot_path = index.snapshot_path();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snapshot_path).expect("读快照"))
+                .expect("解析快照");
+        assert_eq!(
+            saved["payload"]["include_system_sources"],
+            serde_json::json!(false),
+            "新快照必须记录实际发现来源范围"
+        );
+
+        // 构造旧版预览生成的空快照：payload 只含 platform/entries，校验和按旧序列化计算。
+        let legacy_payload = format!(
+            r#"{{"platform":"{}","entries":[]}}"#,
+            IndexPlatform::current().as_str()
+        );
+        let digest = Sha256::digest(legacy_payload.as_bytes());
+        let mut checksum = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut checksum, "{byte:02x}");
+        }
+        let legacy = serde_json::json!({
+            "format": crate::model::SNAPSHOT_FORMAT,
+            "version": crate::model::SNAPSHOT_VERSION,
+            "checksum": checksum,
+            "payload": serde_json::from_str::<serde_json::Value>(&legacy_payload)
+                .expect("解析旧 payload"),
+        });
+        std::fs::write(
+            &snapshot_path,
+            serde_json::to_vec(&legacy).expect("序列化旧快照"),
+        )
+        .expect("写旧空快照");
+
+        let (rebuilt, report) =
+            AppIndex::open(env.paths(), config.clone()).expect("旧快照按当前计划重建");
+        assert!(report.rebuilt && !report.restored_from_snapshot);
+        assert!(report.corrupt_backup.is_none());
+        assert_eq!(report.entry_count, 1);
+        assert!(!crate::model::corrupt_backup_path(&env.paths()).exists());
+        let saved_after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snapshot_path).expect("读新快照"))
+                .expect("解析新快照");
+        assert_eq!(
+            saved_after["payload"]["include_system_sources"],
+            serde_json::json!(false)
+        );
+        let (_, restored) = AppIndex::open(env.paths(), config.clone()).expect("重建后恢复");
+        assert!(restored.restored_from_snapshot && !restored.rebuilt);
+        assert_eq!(restored.entry_count, 1);
+
+        // 范围不一致（例如从仅自定义目录切到显式系统来源）同样触发重建，保留目标条目。
+        let mut entries = BTreeMap::new();
+        for entry in rebuilt.entries() {
+            entries.insert(entry.id().as_str().to_owned(), entry.clone());
+        }
+        save_snapshot(&env.paths(), IndexPlatform::current(), true, &entries)
+            .expect("写入另一来源范围快照");
+        let (_, mismatch) = AppIndex::open(env.paths(), config).expect("范围不匹配重建");
+        assert!(mismatch.rebuilt && !mismatch.restored_from_snapshot);
+        assert!(mismatch.corrupt_backup.is_none());
+        assert_eq!(mismatch.entry_count, 1);
     }
 
     /// 快照损坏、校验和被篡改或版本过新时都保留原件到 `.corrupt` 再按当前

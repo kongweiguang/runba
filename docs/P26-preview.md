@@ -27,7 +27,9 @@
 - **执行策略不绕过**：`Runba-Preview.cmd` 只调用 `pwsh.exe`/`powershell.exe` 的 `-NoLogo -NoProfile -File`，不携带任何执行策略覆盖参数，不修改系统/用户执行策略或注册表；默认 `RemoteSigned` 下本地脚本可直接运行。
 - **无提权与低侵入**：不写注册表、不创建快捷方式/启动项/服务、不要求管理员权限，不修改系统环境变量；入口只在试用目录的 `workspace/` 下由宿主创建 Test 数据，退出后整个目录可删除。宿主 Test 环境按既有策略拒绝真实系统剪贴板、文件对话框、通知、自动粘贴、真实密钥服务与联网等能力；这不是绕过策略，而是复用既有隔离限制。
 
-## 二、输入产物与校验和（实测）
+## 二、输入产物与校验和（P26t2 当时实测，历史）
+
+> 以下为 P26t2 当时实测记录；P25search 重打后的当前 `dist/windows-x64` 校验和、根因修复与真实验收见第七节。
 
 2026-12-15 本机 Windows 11 x64、PowerShell 7.7.0、Node v24.18.0。`prepare-preview.ps1` 实际按以下两份当前校验和验证通过后才解包（验证前后源文件未变）：
 
@@ -103,7 +105,7 @@ pwsh -NoProfile -File .\packaging\preview\prepare-preview.ps1
 - **回归**：`packaging/preview/test-preview.ps1` 新增 `uppercase_required_paths_with_corrupt_required_file_blocked_before_launch`，精确复现第 4 项（9 个必需条目大写前缀 + 损坏 `market/catalog.json`），实测退出 1、非超时、未创建 `workspace/`；全套 25/25 PASS，并在进程级 `RemoteSigned` 下通过。
 - **隔离与产物**：验证仍仅在私有桌面与独立 Job、系统临时沙箱内进行，无系统追踪、无真实桌面/系统剪贴板/用户数据/`target/soak` 访问；`dist/preview` 已按新模板更新（复制 3 个已变更的受管入口/说明文件，保留 21 个受管载荷），新 `preview-manifest.json` 摘要见第三节。
 
-## 六、改动文件
+## 六、改动文件（P26t/P26t2）
 
 - `packaging/preview/prepare-preview.ps1`
 - `packaging/preview/Runba-Preview.cmd`
@@ -114,3 +116,80 @@ pwsh -NoProfile -File .\packaging\preview\prepare-preview.ps1
 - 生成物 `dist/preview/`（不纳入提交）
 
 未修改共享文档、其他源码、正式发行物或测试市场源包；未提交、推送或发布。
+
+## 七、P25search 返工：试用入口本机应用发现、真实搜索与旧空索引兼容
+
+2026-12-15 用户反馈：双击 `dist/preview/Runba-Preview.cmd` 后搜索不出任何内容。以下为本轮从独立副本复现、根因修复、重编 Windows 成品与真实验收记录。
+
+### 1. 复现（现有入口独立副本）
+
+将当时在用的 `dist/preview` 文件（`app/`、`market/`、`Runba-Preview.cmd`、`Runba-Preview.ps1`、`README.md`、`preview-manifest.json`，不复制用户 `workspace`）复制到系统临时目录，在私有桌面/独立 Job 启动，状态为 `profile=runba-preview`、`visible=true`、`shortcut.state=active`；读取隔离快照 `workspace/runba-test/data/index/apps.v1.json` 得 **entries=0**，且缺少发现来源范围字段（`legacy-missing`）。输入真实英文查询 `figma` 后窗口逻辑高度 370（无结果空态），未发现任何本机应用。证据保存在 `target/p25search/evidence/`：`repro-old.json`、`01-repro-old-home.png`、`02-repro-old-search-figma.png`。复现来源：当时 `dist/preview/app/runba.exe` SHA-256 `acdcc99ec0b9d424c6cda51235165c7c7c56aa2e776e1fc04942b3c35ae35bac`、`preview-manifest.json` SHA-256 `7548d89d16aaf35aa54b6fe2afb3d656810c0d785e9148ddb2d377c6d4864724`。
+
+### 2. 根因
+
+`crates/desktop/src/cli.rs` 的隔离分支固定使用 `IndexConfig::only_directories([<isolated-root>/apps])`，只扫描空的 `workspace/apps`，不扫描开始菜单、桌面快捷方式、Windows App Paths 与 Store 等标准系统来源；预览入口也未传任何显式本机应用开关。已有旧试用 `workspace/runba-test/data/index/apps.v1.json` 是 0 条目旧格式快照，升级后若直接恢复空快照也不会触发重建，因此真实用户首次/再次打开都只剩空首页与无结果搜索。
+
+### 3. 修复内容
+
+- **显式隔离试用开关（不切换 Production）**：新增 `runba start --isolated-root <绝对路径> --include-system-apps`（仅 `start`/省略 `start` 与本地包打开入口允许；默认隔离启动仍只扫描 `<隔离根>/apps`，原 Test 默认边界不变）。`--include-system-apps` 缺少 `--isolated-root` 时在参数解析期以退出码 2 拒绝；CLI 与 `build_launcher_options` 均做防御校验。隔离分支仅在显式开启时使用 `IndexConfig::default().with_custom_directory(<隔离根>/apps)`，仍使用 `<隔离根>/runba-test/{config,data,cache,logs}` Test 存储、`LivePlugins` Test 权限拒绝绑定与 `--test-market` 本地离线测试市场；刷新周期回到常规 15 秒（默认 500ms 不变）。插件权限、真实系统剪贴板、真实文件对话框、正式市场、数据与系统设置隔离均保持原样。
+- **旧空索引/旧试用数据兼容**：`crates/app-index` 快照 payload 增加可选 `include_system_sources` 字段并保持旧版缺字段快照校验和可读；`AppIndex::open` 仅当快照来源范围与当前计划一致才直接恢复，旧版缺失字段或范围不一致时按当前计划重建并写回新快照，不标记为损坏、不产生 `.corrupt` 备份、不丢设置/插件/历史。重建在宿主窗口显示前的初始化阶段完成，首次打开窗口即带真实推荐应用与“全新安装”搜索提示。
+- **预览入口与说明**：`packaging/preview/Runba-Preview.ps1` 固定传递 `--include-system-apps` 并更新启动反馈；README 与使用手册试用章节补充本机应用发现/索引/用户主动启动、旧数据兼容与 Test 限制。
+- **Windows 成品重打**：重编 Release 三件并重打 `dist/windows-x64`（`cargo xtask package --prebuilt target/release`，未签名/本地测试模式），未触碰在用 `dist/preview` 与其 `workspace`，也未触碰 `tests/platform/linux`。
+
+### 4. 实测环境与结果
+
+最终 `dist/windows-x64` 校验和（`SHA256SUMS.txt`）：
+
+- setup：`91f1982d5d72fc24f23073cbf3c725dd58dd62e67e9bc358ea872e36cb7db95a` `Runba-1.0.0-windows-x64-setup.exe`
+- portable：`d274b4ef3270ca7ab330ad68394199a1c55edd3161ff0f251b9a25157a4a9ec5` `Runba-1.0.0-windows-x64-portable.zip`（大小 39,649,268）
+- 三件：`runba.exe` `84bb6de2036a1cb6fe2bf3b28f4c13adf0999e9e1f5a871d6707bf70b75f9dcd`、`runba-script-worker.exe` `ce32b714d7630faea8ebd141f8cc35f8b79dab83fdba4615eaf5e6f25a7b7ab1`、`runba-plugin-host.exe` `3113528bf0adb27ce1ffb1f7aa77ed57331d8cabf89488e702c5749528bbc465`
+
+`dist/developer/SHA256SUMS` 仍与 P26t2 时一致，测试市场与六包源文件未改。
+
+验证命令（均在私有桌面与 `KILL_ON_JOB_CLOSE` 独立 Job 中执行；进程 `TEMP/TMP` 指向临时目录、清空 `RUNBA_*` 并注入无效市场环境变量；本机真实 `APPDATA`/`USERPROFILE` 仅用于只读发现应用来源；不联网、不改系统/注册表、不触碰真实桌面/系统剪贴板/用户 `dist/preview/workspace`/`target/soak`）：
+
+```powershell
+$env:PSExecutionPolicyPreference = 'RemoteSigned'
+pwsh -NoProfile -File .\packaging\preview\test-preview-search.ps1 `
+  -EvidenceDir target\p25search\evidence -Report target\p25search\report.json
+pwsh -NoProfile -File .\packaging\preview\test-preview.ps1 -Report "$env:TEMP\p26t-final-regression.json"
+```
+
+`test-preview-search.ps1` 实测 **11/11 PASS**，退出码 0；`target/p25search/report.json`、截图与 `repro-old.json` 位于 `target/p25search/evidence/`：
+
+1. **真实本机来源与首次可用反馈**：从最终产物生成独立临时预览，首次启动后索引快照 `entries=283`、`include_system_sources=true`；窗口首见于私有桌面（逻辑高度 237.3），显示真实本机应用推荐与“全新安装 · 输入应用名或拼音首字母开始搜索…”提示；截图 `01-preview-first-home.png`。
+2. **真实中文/拼音/首字母/英文搜索**：在真实索引中选中 `飞书`（中文）、`feishu`（拼音）、`fs`（首字母）与 `Figma`（英文），逐条输入后窗口显示搜索结果（逻辑高度分别为 208 / 208 / 300 / 208，低于无结果空态 370），截图 `02-preview-search-chinese.png`、`02-preview-search-pinyin.png`、`02-preview-search-initials.png`、`02-preview-search-english.png` 均非空白。
+3. **键盘回车打开真实无害应用**：搜索真实开始菜单快捷方式 `x64 Native Tools Command Prompt for VS 2022`（目标 `C:\Windows\System32\cmd.exe`），回车后启动器隐藏、自有 Job 出现新 `cmd.exe` 子进程（实测 PID `79252`），持久化历史记录 `id=app:w:c09253a8…`、`query=x64 Native Tools Command Prompt for VS 2022` 并进入最近使用；截图 `03-preview-search-launch-target.png`。只启动真实系统命令提示符快捷方式，不启动联网第三方应用。
+4. **重启**：同一 `workspace` 再次启动，索引恢复仍为 283 条、范围字段为 true；`feishu` 搜索仍可显示结果（截图 `05-preview-restart-search.png`），再次回车启动同类 cmd 子进程（PID `94452`），历史中同一应用/查询记录累计 2 条；有序退出每次退出码 0、Job 句柄全部关闭。
+5. **旧版空索引升级保留设置**：在已有真实历史/最近使用/固定应用与 `windowPinned=true` 的 `workspace` 中，将索引快照替换为旧版格式空快照（无 `include_system_sources` 字段、entries=0，SHA-256 `64ee15c19a2e…`），并放入用户数据哨兵；重新启动后不产生 `.corrupt` 备份，快照自动重建为 `entries=283`、`include_system_sources=true`、SHA-256 `b2ec447d212b…`；固定项、窗口固定、历史、最近使用与哨兵均保留，`feishu` 搜索正常（截图 `06-preview-legacy-upgrade-home.png`、`07-preview-legacy-upgrade-search.png`）。
+6. **隔离与未触碰核对**：验收前后 `dist/preview/preview-manifest.json` 摘要一致（本脚本未覆盖在用 `dist/preview`/`workspace`）；临时 `workspace` 为 Test 环境、插件注册表 0 个插件，无 `runba-production` 或 `app/data`；私有桌面关闭且当前桌面前后均为 `Default`。
+
+`test-preview.ps1`（P26t2 回归）在最终产物上 **26/26 PASS**（含新增 `preview_explicitly_enables_local_app_index`：scope=true、entries=236 在模拟沙箱 PATH 用户目录下仍发现公共应用来源）；此前 `cargo test --locked --offline -p runba-app-index`（36 单元+2 公共 API 通过，1 个只读真实来源探针单独通过）、`cargo test ... -p runba-desktop --lib cli::tests`（20/20）、`--test cli`（15/15）、`cargo clippy ... -p runba-app-index -p runba-desktop --all-targets -- -D warnings` 与 `cargo xtask package --prebuilt target/release` 均通过。真实来源只读探针记录 `start_menu=177 desktop=13 app_paths=41 store=52 total=283`。
+
+### 5. 主控更新 `dist/preview` 的交付步骤
+
+本任务按授权没有直接覆盖在用的 `dist/preview` 及其 `workspace`；最终 `dist/windows-x64` 已重打完成。主控验收通过后，在仓库根目录执行一次（保持现有 `workspace` 与用户数据，只更新受管程序/入口/市场文件）：
+
+```powershell
+pwsh -NoProfile -File .\packaging\preview\prepare-preview.ps1
+```
+
+随后让用户重新双击 `dist\preview\Runba-Preview.cmd`。已有旧版 `workspace` 中的旧空 `apps.v1.json` 会按当前来源范围自动重建（保留固定项、窗口固定、历史、设置与插件数据），无需删除 `workspace`；首次重新打开会扫描本机应用并在就绪后显示真实应用推荐与“全新安装”搜索提示。入口固定参数已包含 `--include-system-apps`，仍保持 `--profile runba-preview --isolated-root <...>\workspace --test-market <...>\market` 的 Test 隔离边界。
+
+### 6. 本轮改动文件与未覆盖
+
+本轮改动：
+
+- `crates/app-index/src/discovery.rs`、`crates/app-index/src/snapshot.rs`、`crates/app-index/src/index.rs`（快照来源范围兼容重建及相关单元测试）
+- `crates/desktop/src/cli.rs`、`crates/desktop/tests/cli.rs`（`--include-system-apps` 隔离开关与测试）
+- `packaging/preview/Runba-Preview.ps1`、`packaging/preview/README.md`、`packaging/preview/test-preview.ps1`、新增 `packaging/preview/test-preview-search.ps1`
+- `docs/P26-preview.md`、`docs/使用手册.md`（本地离线试用入口章节）
+- 生成物 `dist/windows-x64/` 已重打；`dist/preview/` 未由本任务改写
+
+未覆盖：
+
+- 未执行主控对在用 `dist/preview` 的更新步骤，也未读写真实用户的 `dist/preview/workspace`；旧版兼容通过精确旧格式空快照+已有真实 Launcher 状态（历史/最近/固定/windowPinned）的独立临时副本验证。主控验收后需按上方步骤更新并用真实 workspace 复跑一次。
+- 真实启动验收只启动了真实发现的无害系统命令提示符快捷方式（`cmd.exe`），未启动第三方 GUI/Store 应用或联网应用；未逐个验证所有本机应用启动。
+- 仅本地 Windows 11 x64/PS 7.7 私有桌面；未执行 PowerShell 5.1 回退、真实桌面物理双击/真实热键/真实系统剪贴板、正式市场/正式更新源；Test 环境插件权限/剪贴板/正式市场隔离继续沿用 P26t2 与既有宿主测试，未放宽。标准 Windows 来源（开始菜单/桌面/App Paths/Store）只读访问，不写注册表或系统设置；索引与图标缓存仅落在临时/试用隔离目录。
+- `tests/platform/linux` 及其他并行任务文件未触碰；未提交、未推送、未改共享文档。
+- 验证后其他并行任务继续修改了 `crates/app-index/src/shortcut.rs`、`icon.rs`、`windows.rs` 与 `Cargo.toml`（本任务未触碰）；最后一次单独复跑 app-index 单元测试因该并行改动中 `shortcut.rs` 的 moved value 编译错误中断，主控合入时需统一编译复跑；本任务验证时的 app-index 36+2 项、clippy 与最终成品 11/11、P26t2 26/26 均已实际通过。
