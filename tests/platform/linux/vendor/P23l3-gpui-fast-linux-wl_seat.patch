@@ -1,0 +1,181 @@
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -250,7 +250,7 @@
+         Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
+     pub wm_base: xdg_wm_base::XdgWmBase,
+     pub shm: wl_shm::WlShm,
+-    pub seat: wl_seat::WlSeat,
++    pub seat: Option<wl_seat::WlSeat>,
+     pub viewporter: Option<wp_viewporter::WpViewporter>,
+     pub fractional_scale_manager:
+         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+@@ -272,7 +272,7 @@
+         globals: GlobalList,
+         executor: ForegroundExecutor,
+         qh: QueueHandle<WaylandClientStatePtr>,
+-        seat: wl_seat::WlSeat,
++        seat: Option<wl_seat::WlSeat>,
+         frame_ping: Ping,
+     ) -> anyhow::Result<Self> {
+         let dialog_v = XdgWmDialogV1::interface().version;
+@@ -363,7 +363,7 @@
+     globals: Globals,
+     pub gpu_context: GpuContext,
+     pub compositor_gpu: Option<CompositorGpuHint>,
+-    wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
++    wl_seat: Option<wl_seat::WlSeat>, // TODO: Multi seat support
+     wl_pointer: Option<wl_pointer::WlPointer>,
+     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
+     pinch_scale: f32,
+@@ -1041,7 +1041,6 @@
+ 
+         let (frame_ping, frame_ping_source) =
+             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
+-        let seat = seat.context("Wayland compositor does not provide wl_seat")?;
+         let foreground_executor = common.borrow().foreground_executor.clone();
+         let background_executor = common.borrow().background_executor.clone();
+         let globals = Globals::new(
+@@ -1053,15 +1052,21 @@
+         )
+         .context("failed to bind required Wayland globals")?;
+ 
+-        let data_device = globals
+-            .data_device_manager
+-            .as_ref()
+-            .map(|data_device_manager| data_device_manager.get_data_device(&seat, &qh, ()));
++        let data_device = seat.as_ref().and_then(|seat| {
++            globals
++                .data_device_manager
++                .as_ref()
++                .map(|data_device_manager| data_device_manager.get_data_device(seat, &qh, ()))
++        });
+ 
+-        let primary_selection = globals
+-            .primary_selection_manager
+-            .as_ref()
+-            .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
++        let primary_selection = seat.as_ref().and_then(|seat| {
++            globals
++                .primary_selection_manager
++                .as_ref()
++                .map(|primary_selection_manager| {
++                    primary_selection_manager.get_device(seat, &qh, ())
++                })
++        });
+ 
+         let cursor = Cursor::new(&conn, &globals, 24);
+ 
+@@ -1334,7 +1339,10 @@
+                         .get(SerialKind::MousePress)
+                         .as_raw()
+                         .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
+-                    (serial != 0).then(|| (serial, state.wl_seat.clone()))
++                    if serial == 0 {
++                        return None;
++                    }
++                    state.wl_seat.clone().map(|seat| (serial, seat))
+                 });
+                 (Some(parent), popup_grab.flatten())
+             }
+@@ -1424,13 +1432,14 @@
+ 
+     pub(crate) fn open_uri(&self, uri: &str) {
+         let state = self.0.borrow();
+-        if let (Some(activation), Some(context)) = (
++        if let (Some(activation), Some(context), Some(seat)) = (
+             state.globals.activation.clone(),
+             state.serial_tracker.activation_context(),
++            state.wl_seat.as_ref(),
+         ) {
+             let token = activation
+                 .get_activation_token(&state.globals.qh, PendingActivation::Uri(uri.to_string()));
+-            token.set_serial(context.serial.as_raw(), &state.wl_seat);
++            token.set_serial(context.serial.as_raw(), seat);
+             token.set_surface(&context.requesting_surface);
+             token.commit();
+         } else {
+@@ -1441,13 +1450,14 @@
+ 
+     pub(crate) fn reveal_path(&self, path: PathBuf) {
+         let state = self.0.borrow();
+-        if let (Some(activation), Some(context)) = (
++        if let (Some(activation), Some(context), Some(seat)) = (
+             state.globals.activation.clone(),
+             state.serial_tracker.activation_context(),
++            state.wl_seat.as_ref(),
+         ) {
+             let token =
+                 activation.get_activation_token(&state.globals.qh, PendingActivation::Path(path));
+-            token.set_serial(context.serial.as_raw(), &state.wl_seat);
++            token.set_serial(context.serial.as_raw(), seat);
+             token.set_surface(&context.requesting_surface);
+             token.commit();
+         } else {
+@@ -1641,8 +1651,11 @@
+                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
+                         wl_keyboard.release();
+                     }
+-                    state.wl_seat.release();
+-                    state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
++                    if let Some(wl_seat) = state.wl_seat.take() {
++                        wl_seat.release();
++                    }
++                    state.wl_seat =
++                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ()));
+                 }
+                 "wl_output" => {
+                     let Ok(version) = wl_output_version(version) else {
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -1918,7 +1918,9 @@
+             // token: KWin and Mutter mark the window as demanding attention and end their
+             // launch feedback once the token is passed to `activate`.
+             if let Some(context) = state.client.activation_context() {
+-                token.set_serial(context.serial.as_raw(), &state.globals.seat);
++                if let Some(seat) = &state.globals.seat {
++                    token.set_serial(context.serial.as_raw(), seat);
++                }
+                 token.set_surface(&context.requesting_surface);
+             } else {
+                 token.set_surface(&state.surface);
+@@ -2153,9 +2155,11 @@
+     fn show_window_menu(&self, position: Point<Pixels>) {
+         let state = self.borrow();
+         let serial = state.client.get_serial(SerialKind::MousePress);
+-        if let Some(toplevel) = state.surface_state.toplevel() {
++        if let (Some(toplevel), Some(seat)) =
++            (state.surface_state.toplevel(), state.globals.seat.as_ref())
++        {
+             toplevel.show_window_menu(
+-                &state.globals.seat,
++                seat,
+                 serial.as_raw(),
+                 f32::from(position.x) as i32,
+                 f32::from(position.y) as i32,
+@@ -2166,8 +2170,10 @@
+     fn start_window_move(&self) {
+         let state = self.borrow();
+         let serial = state.client.get_serial(SerialKind::MousePress);
+-        if let Some(toplevel) = state.surface_state.toplevel() {
+-            toplevel._move(&state.globals.seat, serial.as_raw());
++        if let (Some(toplevel), Some(seat)) =
++            (state.surface_state.toplevel(), state.globals.seat.as_ref())
++        {
++            toplevel._move(seat, serial.as_raw());
+         }
+     }
+ 
+@@ -2182,9 +2188,11 @@
+ 
+     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
+         let state = self.borrow();
+-        if let Some(toplevel) = state.surface_state.toplevel() {
++        if let (Some(toplevel), Some(seat)) =
++            (state.surface_state.toplevel(), state.globals.seat.as_ref())
++        {
+             toplevel.resize(
+-                &state.globals.seat,
++                seat,
+                 state.client.get_serial(SerialKind::MousePress).as_raw(),
+                 edge.to_xdg(),
+             )
