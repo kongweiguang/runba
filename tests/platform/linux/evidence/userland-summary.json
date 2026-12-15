@@ -1,0 +1,28 @@
+{
+  "font": {
+    "file": "<assets>/debs/fonts-noto-cjk_20220127+repack1-1_all.deb",
+    "sha256": "e804b3474a79bd70d5f03f590e2d06dbc5ce17f48be7cfaf6c48086471edd5be",
+    "dir": "<assets>/fonts/usr/share/fonts/opentype/noto"
+  },
+  "weston": {
+    "root": "<assets>/weston-root",
+    "version": "weston 9.0.0",
+    "packages": [
+      "libegl1-mesa=4e17553704733e448d560f213e2200bdd0db0ba4c2ea0b5f2014355dfbb43cc0",
+      "libfreerdp2-2=a2f3031b89d1e353b5e69a8dfff0a467924912bdb5de1e1ce79395160ca541a4",
+      "libinput-bin=c85828ba08b90f4b85fd317378d6551497ed06f287b1f5e55fe44571fc2b8bcd",
+      "libinput10=1159d6abc72227717fecac0c783cc95a6ac95d9c2b9eb0015c17b86f377060e4",
+      "libmtdev1=39c6a23f9ee6734029395dcb239af89589efea15e611174c785ce6c8841406cb",
+      "libwacom-common=a54bf57ec81a2dc9ba624a99aa49dc7a933834411e902ed66f1cc2b4713394bd",
+      "libwacom9=8d2b65dacab053530e7e205d476870adb34137247ed6f8f8182502a5fe879d8e",
+      "libweston-9-0=a54f399cb3b9f28314945875e40072eeb766a1fe0022659b66e88de43fa9c012",
+      "libwinpr2-2=6375cc536107ec7b76c0802a310099ef4b25f03b6847a66422787b8e6db53fa8",
+      "libxcb-composite0=4bd7c8631ff166a43e476e31c04da8cb84e587f1d6e6d4562f86cb1cef43f51c",
+      "weston=f6abfdd55c0bdb62097e14cea2d4834ba4546f28210a68aa31c8cd9bab4e6969"
+    ]
+  },
+  "shim": {
+    "path": "<assets>/weston-module-shim.so",
+    "sha256": "b5f25647341450a08b104aee1e56e43486e680f2fea086311c23ec251d86afbc"
+  }
+}

@@ -1,0 +1,980 @@
+{
+  "task": "P25l5 Linux release recheck (latest P25f3 six packages + real .runba open-file requests on X11 and Wayland)",
+  "gitHead": "308ec7c",
+  "gitDirtyEntries": 30,
+  "build": {
+    "profile": "release",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "retainedForPackaging": [
+      "runba",
+      "runba-plugin-host",
+      "runba-script-worker"
+    ]
+  },
+  "binaries": {
+    "runba": {
+      "path": "release/runba",
+      "sha256": "1b8f60714e9fd7698a1d9a9e7a04a2a2b8b34e791eac2b1a11be79730265a9ad"
+    },
+    "runba-plugin-host": {
+      "path": "release/runba-plugin-host",
+      "sha256": "10d9973ab56d3e8d794e4c6c143bf02614923d13ee74cd1ce9a5a95a9abead22"
+    },
+    "runba-script-worker": {
+      "path": "release/runba-script-worker",
+      "sha256": "80ab4764375ede35858b90b6916b88e144a8ce15f26fec03a301c2eaa520428b"
+    },
+    "runba-p23-seed-market": {
+      "path": "release/runba-p23-seed-market",
+      "sha256": "bb4f2f063588f9bbb123ec2ae2a74ee86302b408c5718da662cfec06fab7ab2d"
+    }
+  },
+  "pluginPackage": {
+    "id": "runba.calculator",
+    "version": "1.0.0",
+    "sha256": "4720b4207197903892403e4983c14111ea9b00a4ed88decc3f9b9c2147676d82"
+  },
+  "officialMarket": {
+    "zipSha256": "5575b28827211bd3d97cfc1eca3c3f74de79c6168e8e30648f74bbd0c341947e",
+    "layout": "P24k6 artifacts/ + /packages/ 映射",
+    "artifactsVerified": {
+      "zipSha256": "5575b28827211bd3d97cfc1eca3c3f74de79c6168e8e30648f74bbd0c341947e",
+      "packageCount": 6,
+      "packages": {
+        "runba.calculator": {
+          "version": "1.0.0",
+          "size": 115563,
+          "sha256": "4720b4207197903892403e4983c14111ea9b00a4ed88decc3f9b9c2147676d82",
+          "matchesDistArtifact": true
+        },
+        "runba.clipboard": {
+          "version": "1.0.0",
+          "size": 70983,
+          "sha256": "b399a573d2043c25633cbb4aee95989b725904c41d3a397a34ba9676bffd2eb0",
+          "matchesDistArtifact": true
+        },
+        "runba.code-helper": {
+          "version": "1.0.0",
+          "size": 150204,
+          "sha256": "2d17754192e0ebf299ea009aaf9c1755e0db95a1e5137ba2348a20425e70e360",
+          "matchesDistArtifact": true
+        },
+        "runba.json-editor": {
+          "version": "1.0.0",
+          "size": 74352,
+          "sha256": "43570c68dbcfb2bcee8f0897f36e4e7a9b7f6680745ab36c89ca764245ad4b54",
+          "matchesDistArtifact": true
+        },
+        "runba.password": {
+          "version": "1.0.0",
+          "size": 61333,
+          "sha256": "3b7e0538697045ca90d143b6c73f17cc7f8611ce93a19b0b61ad11601deed0c7",
+          "matchesDistArtifact": true
+        },
+        "runba.qrcode": {
+          "version": "1.0.0",
+          "size": 107098,
+          "sha256": "c59658c7a986176c9839071e1bee23befebaf79e1d10ff5a83c365157e81fc0b",
+          "matchesDistArtifact": true
+        }
+      },
+      "allMatch": true
+    },
+    "snapshot": {
+      "sequence": 1,
+      "pluginOrder": [
+        "runba.calculator",
+        "runba.clipboard",
+        "runba.code-helper",
+        "runba.json-editor",
+        "runba.password",
+        "runba.qrcode"
+      ],
+      "catalogSha256": "f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488",
+      "signatureSha256": "557f14de9b0f1441c71086fc5dddfd9001552870e70890215aa6e0f978a307c3",
+      "fileCount": 12,
+      "bytes": 596828,
+      "digest": "c499e9c1a26bf2a461fbab4e5a868527dff65df8ea8f8592f50eff51c85bcfb7",
+      "packages": {
+        "runba.calculator": {
+          "version": "1.0.0",
+          "size": 115563,
+          "sha256": "4720b4207197903892403e4983c14111ea9b00a4ed88decc3f9b9c2147676d82",
+          "artifact": "artifacts/runba.calculator-1.0.0.runba"
+        },
+        "runba.clipboard": {
+          "version": "1.0.0",
+          "size": 70983,
+          "sha256": "b399a573d2043c25633cbb4aee95989b725904c41d3a397a34ba9676bffd2eb0",
+          "artifact": "artifacts/runba.clipboard-1.0.0.runba"
+        },
+        "runba.code-helper": {
+          "version": "1.0.0",
+          "size": 150204,
+          "sha256": "2d17754192e0ebf299ea009aaf9c1755e0db95a1e5137ba2348a20425e70e360",
+          "artifact": "artifacts/runba.code-helper-1.0.0.runba"
+        },
+        "runba.json-editor": {
+          "version": "1.0.0",
+          "size": 74352,
+          "sha256": "43570c68dbcfb2bcee8f0897f36e4e7a9b7f6680745ab36c89ca764245ad4b54",
+          "artifact": "artifacts/runba.json-editor-1.0.0.runba"
+        },
+        "runba.password": {
+          "version": "1.0.0",
+          "size": 61333,
+          "sha256": "3b7e0538697045ca90d143b6c73f17cc7f8611ce93a19b0b61ad11601deed0c7",
+          "artifact": "artifacts/runba.password-1.0.0.runba"
+        },
+        "runba.qrcode": {
+          "version": "1.0.0",
+          "size": 107098,
+          "sha256": "c59658c7a986176c9839071e1bee23befebaf79e1d10ff5a83c365157e81fc0b",
+          "artifact": "artifacts/runba.qrcode-1.0.0.runba"
+        }
+      }
+    },
+    "cache": {
+      "cacheGeneration": "seq-1-f9d913b79836-3749-1",
+      "sourceHost": "snapshot.runba.invalid",
+      "keyIdHex": "D5BE4E41EF38FB79",
+      "lastDigest": "f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488",
+      "generationFilesComplete": true,
+      "verifiedAtUnixMs": 1797314866428
+    },
+    "install": {
+      "pluginCount": 6,
+      "ids": [
+        "runba.calculator",
+        "runba.clipboard",
+        "runba.code-helper",
+        "runba.json-editor",
+        "runba.password",
+        "runba.qrcode"
+      ],
+      "version": "1.0.0",
+      "activeCount": 6,
+      "sourceKinds": [
+        "market-test"
+      ],
+      "officialFalseCount": 6,
+      "catalogSequence": 1,
+      "catalogDigest": "f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488",
+      "packageHashesMatch": true,
+      "installDirsExist": true,
+      "noProductionWrites": true
+    },
+    "offlineInstall": {
+      "pluginCount": 6,
+      "ids": [
+        "runba.calculator",
+        "runba.clipboard",
+        "runba.code-helper",
+        "runba.json-editor",
+        "runba.password",
+        "runba.qrcode"
+      ],
+      "version": "1.0.0",
+      "activeCount": 6,
+      "sourceKinds": [
+        "market-test"
+      ],
+      "officialFalseCount": 6,
+      "catalogSequence": 1,
+      "catalogDigest": "f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488",
+      "packageHashesMatch": true,
+      "installDirsExist": true,
+      "noProductionWrites": true
+    }
+  },
+  "openFile": {
+    "summary": {
+      "alpha": {
+        "fileName": "插件 包 Alpha.runba",
+        "size": 633,
+        "sha256": "b1c1dda4009d7e42c6eb1bc8d7e35e43464fa1fba98d01ef5be3497b9b67dd17"
+      },
+      "beta": {
+        "fileName": "插件 包 Beta.runba",
+        "size": 634,
+        "sha256": "9d90bdd21e49d2e6db1866353854e2e501c39d72af2589ca2e23ca0ee7a3e18c"
+      },
+      "cliExitCodes": {
+        "forward": 0,
+        "secondQueued": 0,
+        "invalidSuffix": 2,
+        "symlink": 1,
+        "retry": 0
+      },
+      "x11QuitExitCode": 0,
+      "coldQuitExitCode": 0,
+      "confirmationWithoutInstall": true,
+      "pathUsesSpacesAndUnicode": true
+    },
+    "wayland": {
+      "forwardExitCode": 0,
+      "toplevelReferencesBefore": 15,
+      "toplevelReferencesAfter": 24,
+      "screenshotDiff": {
+        "comparable": true,
+        "size": [
+          1024,
+          768
+        ],
+        "bbox": [
+          0,
+          32,
+          1024,
+          768
+        ],
+        "changedPixels": 753527,
+        "changedRatio": 0.958159,
+        "extrema": [
+          [
+            0,
+            253
+          ],
+          [
+            0,
+            255
+          ],
+          [
+            0,
+            239
+          ]
+        ]
+      },
+      "nativeWaylandOpenRequest": true
+    }
+  },
+  "environment": {
+    "display": ":90",
+    "wm": "openbox",
+    "node": "v24.18.0",
+    "wayland": "userland weston 9.0.0 (x11 backend on isolated Xvfb; headless no-seat path verified)",
+    "font": "userland extracted fonts-noto-cjk (Ubuntu jammy signed package verified by sha256)"
+  },
+  "userlandAssets": {
+    "font": {
+      "file": "<assets>/debs/fonts-noto-cjk_20220127+repack1-1_all.deb",
+      "sha256": "e804b3474a79bd70d5f03f590e2d06dbc5ce17f48be7cfaf6c48086471edd5be",
+      "dir": "<assets>/fonts/usr/share/fonts/opentype/noto"
+    },
+    "weston": {
+      "root": "<assets>/weston-root",
+      "version": "weston 9.0.0",
+      "packages": [
+        "libegl1-mesa=4e17553704733e448d560f213e2200bdd0db0ba4c2ea0b5f2014355dfbb43cc0",
+        "libfreerdp2-2=a2f3031b89d1e353b5e69a8dfff0a467924912bdb5de1e1ce79395160ca541a4",
+        "libinput-bin=c85828ba08b90f4b85fd317378d6551497ed06f287b1f5e55fe44571fc2b8bcd",
+        "libinput10=1159d6abc72227717fecac0c783cc95a6ac95d9c2b9eb0015c17b86f377060e4",
+        "libmtdev1=39c6a23f9ee6734029395dcb239af89589efea15e611174c785ce6c8841406cb",
+        "libwacom-common=a54bf57ec81a2dc9ba624a99aa49dc7a933834411e902ed66f1cc2b4713394bd",
+        "libwacom9=8d2b65dacab053530e7e205d476870adb34137247ed6f8f8182502a5fe879d8e",
+        "libweston-9-0=a54f399cb3b9f28314945875e40072eeb766a1fe0022659b66e88de43fa9c012",
+        "libwinpr2-2=6375cc536107ec7b76c0802a310099ef4b25f03b6847a66422787b8e6db53fa8",
+        "libxcb-composite0=4bd7c8631ff166a43e476e31c04da8cb84e587f1d6e6d4562f86cb1cef43f51c",
+        "weston=f6abfdd55c0bdb62097e14cea2d4834ba4546f28210a68aa31c8cd9bab4e6969"
+      ]
+    },
+    "shim": {
+      "path": "<assets>/weston-module-shim.so",
+      "sha256": "b5f25647341450a08b104aee1e56e43486e680f2fea086311c23ec251d86afbc"
+    }
+  },
+  "smoke": "exit=0 status=ok checks=14/14 workspaceRemoved=True",
+  "checks": [
+    {
+      "id": "isolated_smoke",
+      "status": "PASS",
+      "detail": "exit=0 status=ok checks=14/14 workspaceRemoved=True"
+    },
+    {
+      "id": "x11_prior_window_active",
+      "status": "PASS",
+      "detail": "隔离前置窗口 0x200001 为 Openbox 活动窗口且持有 X 输入焦点"
+    },
+    {
+      "id": "x11_hotkey_registration",
+      "status": "PASS",
+      "detail": "XGrabKey 注册日志已写入（PATH 无 xprop/xdotool/wmctrl）"
+    },
+    {
+      "id": "x11_hidden_start",
+      "status": "PASS",
+      "detail": "--hidden 启动后无可见窗口"
+    },
+    {
+      "id": "x11_hotkey_toggle_show",
+      "status": "PASS",
+      "detail": "XTest Ctrl+Alt+Space 唤醒可见窗口，隐藏态到可见 573ms"
+    },
+    {
+      "id": "x11_hotkey_wake_latency",
+      "status": "PASS",
+      "detail": "隐藏态热键唤起到窗口可见 573ms（阈值 800ms）"
+    },
+    {
+      "id": "x11_window_details",
+      "status": "PASS",
+      "detail": "0x600001 800x237 242,64 state=IsViewable active=none focus=0x600001"
+    },
+    {
+      "id": "x11_window_geometry",
+      "status": "PASS",
+      "detail": "800 宽真实 X11 窗口 0x600001 800x237 242,64 state=IsViewable"
+    },
+    {
+      "id": "x11_show_acquires_input_focus",
+      "status": "PASS",
+      "detail": "显示后原始 XTest 键入直接进入启动器：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 67, 1042, 301], \"changedPixels\": 88162, \"changedRatio\": 0.086096, \"extrema\": [[0, 243], [0, 244], [0, 247]]} active=none input_focus=0x600001 prior=0x200001"
+    },
+    {
+      "id": "x11_search_render",
+      "status": "PASS",
+      "detail": "{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 67, 1042, 301], \"changedPixels\": 88162, \"changedRatio\": 0.086096, \"extrema\": [[0, 243], [0, 244], [0, 247]]}"
+    },
+    {
+      "id": "x11_search_window",
+      "status": "PASS",
+      "detail": "0x600001 800x208 242,64 state=IsViewable"
+    },
+    {
+      "id": "x11_discovery_launch",
+      "status": "PASS",
+      "detail": "索引发现 .desktop 并启动隔离夹具：runba-p23-fixture-ran;arg1=fixture-arg;"
+    },
+    {
+      "id": "x11_hide_for_launch",
+      "status": "PASS",
+      "detail": "启动成功后启动器窗口隐藏"
+    },
+    {
+      "id": "x11_reopen_restores",
+      "status": "PASS",
+      "detail": "重开后保留查询界面 {\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 67, 1042, 301], \"changedPixels\": 88162, \"changedRatio\": 0.086096, \"extrema\": [[0, 243], [0, 244], [0, 247]]}"
+    },
+    {
+      "id": "x11_reopen_window",
+      "status": "PASS",
+      "detail": "0x600006 800x208 242,64 state=IsViewable"
+    },
+    {
+      "id": "x11_launcher_esc_clears",
+      "status": "PASS",
+      "detail": "启动器 Esc 清空当前查询：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [264, 88, 973, 231], \"changedPixels\": 1728, \"changedRatio\": 0.001687, \"extrema\": [[0, 221], [0, 221], [0, 228]]}"
+    },
+    {
+      "id": "x11_launcher_esc_then_raw_type",
+      "status": "PASS",
+      "detail": "Esc 清空后原始键入直接进入输入框：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [264, 88, 973, 231], \"changedPixels\": 1728, \"changedRatio\": 0.001687, \"extrema\": [[0, 221], [0, 221], [0, 228]]}"
+    },
+    {
+      "id": "x11_ipc_hide",
+      "status": "PASS",
+      "detail": "IPC toggle 后窗口隐藏"
+    },
+    {
+      "id": "x11_focus_restored",
+      "status": "PASS",
+      "detail": "隐藏后 Openbox 活动窗口与输入焦点均为前置窗口 0x200001"
+    },
+    {
+      "id": "x11_native_focus_no_fallback",
+      "status": "PASS",
+      "detail": "PATH 无 xprop/xdotool/wmctrl 时日志无焦点降级，x11rb 原生捕获/恢复生效"
+    },
+    {
+      "id": "x11_single_instance_forward",
+      "status": "PASS",
+      "detail": "第二实例转发 show，原 pid=2387 存活且窗口可见"
+    },
+    {
+      "id": "x11_ipc_wake_latency",
+      "status": "PASS",
+      "detail": "隐藏态 IPC show 转发唤起到窗口可见 261ms（阈值 800ms）"
+    },
+    {
+      "id": "x11_hotkey_cycle",
+      "status": "PASS",
+      "detail": "同一全局快捷键完成显示→隐藏→再次显示，再次唤起 236ms"
+    },
+    {
+      "id": "x11_hotkey_warm_latency",
+      "status": "PASS",
+      "detail": "隐藏态热键再次唤起 236ms（阈值 800ms）"
+    },
+    {
+      "id": "x11_quit",
+      "status": "PASS",
+      "detail": "IPC quit 退出码 0，有序退出且清理=true，无残留 session.sock"
+    },
+    {
+      "id": "x11_quit_restart_cycles",
+      "status": "PASS",
+      "detail": "连续 5 次 quit 返回后立即 start 均成功完成隐藏启动、快捷键注册与有序退出，无抢锁/套接字失败"
+    },
+    {
+      "id": "plugin_local_takeover_rejected",
+      "status": "PASS",
+      "detail": "本地来源安装原版官方包被 official-id-takeover 拒绝（退出码 1）"
+    },
+    {
+      "id": "plugin_install",
+      "status": "PASS",
+      "detail": "临时签名市场经 P16 预检/P11 事务安装原版 runba.calculator 1.0.0（sha256=4720b4207197903892403e4983c14111ea9b00a4ed88decc3f9b9c2147676d82，official=true，health_checked=true）"
+    },
+    {
+      "id": "plugin_worker",
+      "status": "PASS",
+      "detail": "release 脚本工作进程已启动：   3440 <target>/release/runba-script-worker"
+    },
+    {
+      "id": "plugin_instant_render",
+      "status": "PASS",
+      "detail": "{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 67, 1042, 434], \"changedPixels\": 267873, \"changedRatio\": 0.261595, \"extrema\": [[0, 255], [0, 255], [0, 255]]}"
+    },
+    {
+      "id": "plugin_instant_window",
+      "status": "PASS",
+      "detail": "0x200001 800x200 242,64 state=IsViewable"
+    },
+    {
+      "id": "plugin_instant_panel_visible",
+      "status": "PASS",
+      "detail": "回车执行即时结果后进入 NSH 面板且窗口保持可见"
+    },
+    {
+      "id": "plugin_instant_opens_panel",
+      "status": "PASS",
+      "detail": "{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 479738, \"changedRatio\": 0.468494, \"extrema\": [[0, 255], [0, 255], [0, 255]]}"
+    },
+    {
+      "id": "plugin_panel_window",
+      "status": "PASS",
+      "detail": "0x200001 800x600 242,64 state=IsViewable"
+    },
+    {
+      "id": "plugin_panel_escape_back",
+      "status": "PASS",
+      "detail": "Esc 关闭 NSH 面板并返回启动器：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 479738, \"changedRatio\": 0.468494, \"extrema\": [[0, 255], [0, 255], [0, 255]]} details=0x200001 800x200 242,64 state=IsViewable"
+    },
+    {
+      "id": "plugin_escape_then_raw_type",
+      "status": "PASS",
+      "detail": "Esc 返回后原始键入直接进入启动器：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 73, 1042, 272], \"changedPixels\": 64278, \"changedRatio\": 0.062771, \"extrema\": [[0, 225], [0, 225], [0, 240]]}"
+    },
+    {
+      "id": "plugin_worksheet_window",
+      "status": "PASS",
+      "detail": "0x200001 800x208 242,64 state=IsViewable"
+    },
+    {
+      "id": "plugin_nsh_panel_visible",
+      "status": "PASS",
+      "detail": "从搜索结果打开 NSH 视图命令后窗口保持可见"
+    },
+    {
+      "id": "plugin_nsh_panel_render",
+      "status": "PASS",
+      "detail": "{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 479734, \"changedRatio\": 0.46849, \"extrema\": [[0, 245], [0, 246], [0, 255]]}"
+    },
+    {
+      "id": "plugin_nsh_panel_command_back",
+      "status": "PASS",
+      "detail": "鼠标点击返回关闭视图命令面板：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 479734, \"changedRatio\": 0.46849, \"extrema\": [[0, 245], [0, 246], [0, 255]]}"
+    },
+    {
+      "id": "plugin_mouse_back_then_raw_type",
+      "status": "PASS",
+      "detail": "鼠标返回后原始键入到达启动器：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 67, 1042, 434], \"changedPixels\": 264265, \"changedRatio\": 0.258071, \"extrema\": [[0, 255], [0, 255], [0, 255]]}"
+    },
+    {
+      "id": "plugin_quit",
+      "status": "PASS",
+      "detail": "插件场景有序退出、清理=true、无残留脚本工作进程"
+    },
+    {
+      "id": "official_market_p25f3_packages",
+      "status": "PASS",
+      "detail": "离线测试市场 ZIP 内嵌六包与插件仓最新 P25f3 dist/artifacts 六包逐字节一致：{\"zipSha256\": \"5575b28827211bd3d97cfc1eca3c3f74de79c6168e8e30648f74bbd0c341947e\", \"packageCount\": 6, \"packages\": {\"runba.calculator\": {\"version\": \"1.0.0\", \"size\": 115563, \"sha256\": \"4720b4207197903892403e4983c14111ea9b00a4ed88decc3f9b9c2147676d82\", \"matchesDistArtifact\": true}, \"runba.clipboard\": {\"version\": \"1.0.0\", \"size\": 70983, \"sha256\": \"b399a573d2043c25633cbb4aee95989b725904c41d3a397a34ba9676bffd2eb0\", \"matchesDistArtifact\": true}, \"runba.code-helper\": {\"version\": \"1.0.0\", \"size\": 150204, \"sha256\": \"2d17754192e0ebf299ea009aaf9c1755e0db95a1e5137ba2348a20425e70e360\", \"matchesDistArtifact\": true}, \"runba.json-editor\": {\"version\": \"1.0.0\", \"size\": 74352, \"sha256\": \"43570c68dbcfb2bcee8f0897f36e4e7a9b7f6680745ab36c89ca764245ad4b54\", \"matchesDistArtifact\": true}, \"runba.password\": {\"version\": \"1.0.0\", \"size\": 61333, \"sha256\": \"3b7e0538697045ca90d143b6c73f17cc7f8611ce93a19b0b61ad11601deed0c7\", \"matchesDistArtifact\": true}, \"runba.qrcode\": {\"version\": \"1.0.0\", \"size\": 107098, \"sha256\": \"c59658c7a986176c9839071e1bee23befebaf79e1d10ff5a83c365157e81fc0b\", \"matchesDistArtifact\": true}}, \"allMatch\": true} "
+    },
+    {
+      "id": "official_market_snapshot_verified",
+      "status": "PASS",
+      "detail": "离线测试市场 ZIP sha256=5575b28827211bd3d97cfc1eca3c3f74de79c6168e8e30648f74bbd0c341947e 安全解包，P24k6 artifacts/ 布局、目录签名、六原 ID 与包摘要通过：sequence=1 keyId=D5BE4E41EF38FB79 catalog=f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488 digest=c499e9c1a26bf2a461fbab4e5a868527dff65df8ea8f8592f50eff51c85bcfb7 plugins=runba.calculator,runba.clipboard,runba.code-helper,runba.json-editor,runba.password,runba.qrcode"
+    },
+    {
+      "id": "official_market_fresh_layout",
+      "status": "PASS",
+      "detail": "--test-market 隐藏启动后六插件零预装、Test SQLite 与隔离目录就绪：{\"pluginCount\": 0, \"sqliteExists\": true, \"requiredDirsPresent\": true, \"noProductionWrites\": true} "
+    },
+    {
+      "id": "official_market_update_entry_isolated_safe",
+      "status": "PASS",
+      "detail": "品牌菜单『检查更新』在 Test 隔离模式不崩溃、不弹真实系统弹框、不访问网络且窗口保持可见；Production 原生更新对话框待真机验证"
+    },
+    {
+      "id": "official_market_center_opens",
+      "status": "PASS",
+      "detail": "品牌菜单打开独立插件中心窗口：0x200006 1120x760 80,27 state=IsViewable"
+    },
+    {
+      "id": "official_market_cache_verified",
+      "status": "PASS",
+      "detail": "插件中心自动刷新离线快照并通过 P24k6 缓存代数校验：{\"cacheGeneration\": \"seq-1-f9d913b79836-3749-1\", \"sourceHost\": \"snapshot.runba.invalid\", \"keyIdHex\": \"D5BE4E41EF38FB79\", \"lastDigest\": \"f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488\", \"generationFilesComplete\": true, \"verifiedAtUnixMs\": 1797314866428} "
+    },
+    {
+      "id": "official_market_install_six",
+      "status": "PASS",
+      "detail": "真实插件中心窗口经显式 --test-market 安装六款原 ID 包全部 active 1.0.0：{\"pluginCount\": 6, \"ids\": [\"runba.calculator\", \"runba.clipboard\", \"runba.code-helper\", \"runba.json-editor\", \"runba.password\", \"runba.qrcode\"], \"version\": \"1.0.0\", \"activeCount\": 6, \"sourceKinds\": [\"market-test\"], \"officialFalseCount\": 6, \"catalogSequence\": 1, \"catalogDigest\": \"f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488\", \"packageHashesMatch\": true, \"installDirsExist\": true, \"noProductionWrites\": true} "
+    },
+    {
+      "id": "official_market_cache_after_install",
+      "status": "PASS",
+      "detail": "安装后插件中心根 state/cacheGeneration 与 generations/<代> 三件仍完整一致：{\"cacheGeneration\": \"seq-1-f9d913b79836-3749-1\", \"sourceHost\": \"snapshot.runba.invalid\", \"keyIdHex\": \"D5BE4E41EF38FB79\", \"lastDigest\": \"f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488\", \"generationFilesComplete\": true, \"verifiedAtUnixMs\": 1797314866428} "
+    },
+    {
+      "id": "official_market_snapshot_readonly",
+      "status": "PASS",
+      "detail": "六款安装前后测试市场快照整目录摘要保持一致：c499e9c1a26bf2a461fbab4e5a868527dff65df8ea8f8592f50eff51c85bcfb7"
+    },
+    {
+      "id": "official_market_center_back",
+      "status": "PASS",
+      "detail": "Esc 关闭插件中心并返回启动器：0x20000b 800x370 242,64 state=IsViewable"
+    },
+    {
+      "id": "official_market_quit",
+      "status": "PASS",
+      "detail": "测试市场场景有序退出码 0、清理=true"
+    },
+    {
+      "id": "official_market_offline_retained",
+      "status": "PASS",
+      "detail": "不带 --test-market 重启后六款仍 active 且持久化来源保持 market-test/official=false：{\"pluginCount\": 6, \"ids\": [\"runba.calculator\", \"runba.clipboard\", \"runba.code-helper\", \"runba.json-editor\", \"runba.password\", \"runba.qrcode\"], \"version\": \"1.0.0\", \"activeCount\": 6, \"sourceKinds\": [\"market-test\"], \"officialFalseCount\": 6, \"catalogSequence\": 1, \"catalogDigest\": \"f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488\", \"packageHashesMatch\": true, \"installDirsExist\": true, \"noProductionWrites\": true} "
+    },
+    {
+      "id": "official_market_offline_plugin_usable",
+      "status": "PASS",
+      "detail": "离线重启后已安装计算稿纸即时结果仍渲染：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 67, 1042, 434], \"changedPixels\": 267855, \"changedRatio\": 0.261577, \"extrema\": [[0, 255], [0, 255], [0, 255]]}"
+    },
+    {
+      "id": "official_market_offline_panel_clipboard",
+      "status": "PASS",
+      "detail": "离线重启后 clipboard 视图命令 'clipboard' 打开真实 NSH 面板并由 Esc 返回启动器：open_diff={\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 479679, \"changedRatio\": 0.468437, \"extrema\": [[0, 255], [0, 255], [0, 255]]} panel=0x200001 800x600 242,64 state=IsViewable"
+    },
+    {
+      "id": "official_market_offline_panel_code_helper",
+      "status": "PASS",
+      "detail": "离线重启后 code-helper 视图命令 'batch' 打开真实 NSH 面板并由 Esc 返回启动器：open_diff={\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 479660, \"changedRatio\": 0.468418, \"extrema\": [[0, 255], [0, 255], [0, 255]]} panel=0x200001 800x600 242,64 state=IsViewable"
+    },
+    {
+      "id": "official_market_offline_panel_json_editor",
+      "status": "PASS",
+      "detail": "离线重启后 json-editor 视图命令 'jsonfmt' 打开真实 NSH 面板并由 Esc 返回启动器：open_diff={\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 479688, \"changedRatio\": 0.468445, \"extrema\": [[0, 245], [0, 246], [0, 248]]} panel=0x200001 800x600 242,64 state=IsViewable"
+    },
+    {
+      "id": "official_market_offline_panel_password",
+      "status": "PASS",
+      "detail": "离线重启后 password 视图命令 'password' 打开真实 NSH 面板并由 Esc 返回启动器：open_diff={\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 479662, \"changedRatio\": 0.46842, \"extrema\": [[0, 255], [0, 255], [0, 255]]} panel=0x200001 800x600 242,64 state=IsViewable"
+    },
+    {
+      "id": "official_market_offline_panel_qrcode",
+      "status": "PASS",
+      "detail": "离线重启后 qrcode 视图命令 'qrcode' 打开真实 NSH 面板并由 Esc 返回启动器：open_diff={\"comparable\": true, \"size\": [1280, 800], \"bbox\": [242, 64, 1042, 664], \"changedPixels\": 477730, \"changedRatio\": 0.466533, \"extrema\": [[0, 255], [0, 255], [0, 255]]} panel=0x200001 800x600 242,64 state=IsViewable"
+    },
+    {
+      "id": "official_market_offline_center_access",
+      "status": "PASS",
+      "detail": "离线重启不带 --test-market 时插件中心窗口仍可访问：0x200006 1120x760 80,27 state=IsViewable"
+    },
+    {
+      "id": "official_market_offline_quit",
+      "status": "PASS",
+      "detail": "离线重启场景有序退出码 0、清理=true"
+    },
+    {
+      "id": "open_file_fixture",
+      "status": "PASS",
+      "detail": "生成最小合法本地 .runba 测试包（路径含空格/中文）：alpha=b1c1dda4009d7e42c6eb1bc8d7e35e43464fa1fba98d01ef5be3497b9b67dd17 beta=9d90bdd21e49d2e6db1866353854e2e501c39d72af2589ca2e23ca0ee7a3e18c"
+    },
+    {
+      "id": "open_file_hidden_start",
+      "status": "PASS",
+      "detail": "打开请求场景 --hidden 启动后无可见窗口"
+    },
+    {
+      "id": "open_file_forward",
+      "status": "PASS",
+      "detail": "真实 CLI 以含空格/中文绝对路径请求已有实例打开 .runba：退出码 0，输出已转交打开插件包请求"
+    },
+    {
+      "id": "open_file_center_confirmation",
+      "status": "PASS",
+      "detail": "已有实例转发后自动打开独立插件中心窗口 0x200001 并进入本地包预检确认弹层，确认前零插件写入：{\"pluginCount\": 0, \"sqliteExists\": true, \"requiredDirsPresent\": true, \"noProductionWrites\": true} "
+    },
+    {
+      "id": "open_file_second_queued",
+      "status": "PASS",
+      "detail": "确认弹层期间第二请求经真实 CLI 转交成功、界面出现排队回执（顶栏待打开计数）且未覆盖当前确认：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [241, 51, 278, 59], \"changedPixels\": 154, \"changedRatio\": 0.00015, \"extrema\": [[0, 38], [0, 39], [0, 41]]}"
+    },
+    {
+      "id": "open_file_second_no_install",
+      "status": "PASS",
+      "detail": "第二打开请求排队期间仍零插件写入，未覆盖/自动确认：{\"pluginCount\": 0, \"sqliteExists\": true, \"requiredDirsPresent\": true, \"noProductionWrites\": true} "
+    },
+    {
+      "id": "open_file_invalid_rejected",
+      "status": "PASS",
+      "detail": "真实 CLI 错误后缀与符号链接 .runba 打开请求均被拒绝（退出码 2/1），未进入安装链路"
+    },
+    {
+      "id": "open_file_cancel_advances",
+      "status": "PASS",
+      "detail": "Esc 取消当前确认未安装并自动推进队列中的 Beta 预检确认：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [412, 208, 568, 215], \"changedPixels\": 545, \"changedRatio\": 0.000532, \"extrema\": [[0, 79], [0, 81], [0, 85]]}"
+    },
+    {
+      "id": "open_file_cancel_no_install",
+      "status": "PASS",
+      "detail": "取消 Alpha 后未写入任何插件且 Beta 仅进入待确认，不自动安装：{\"pluginCount\": 0, \"sqliteExists\": true, \"requiredDirsPresent\": true, \"noProductionWrites\": true} "
+    },
+    {
+      "id": "open_file_cancel_retry",
+      "status": "PASS",
+      "detail": "取消后同一路径再次由真实 CLI 请求重新进入确认弹层且不自动安装：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [412, 208, 568, 215], \"changedPixels\": 545, \"changedRatio\": 0.000532, \"extrema\": [[0, 79], [0, 81], [0, 85]]}"
+    },
+    {
+      "id": "open_file_quit",
+      "status": "PASS",
+      "detail": "打开请求场景有序退出码 0、清理=true，无残留插件写入"
+    },
+    {
+      "id": "open_file_cold_start",
+      "status": "PASS",
+      "detail": "真实 CLI 冷启动携带绝对 .runba 路径自动打开独立插件中心窗口 0x200001 并进入确认弹层，确认前零安装：{\"pluginCount\": 0, \"sqliteExists\": true, \"requiredDirsPresent\": true, \"noProductionWrites\": true} "
+    },
+    {
+      "id": "open_file_cold_quit",
+      "status": "PASS",
+      "detail": "冷启动打开请求场景有序退出码 0、清理=true"
+    },
+    {
+      "id": "cjk_font_configured",
+      "status": "PASS",
+      "detail": "Fontconfig 临时配置发现 30 个中文字体条目：<assets>/fonts/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc: Noto Serif CJK TC:style=Bold"
+    },
+    {
+      "id": "cjk_font_render",
+      "status": "PASS",
+      "detail": "CJK 字体启用后首页画面相对无字体基线变化：{\"comparable\": true, \"size\": [1280, 800], \"bbox\": [263, 90, 801, 512], \"changedPixels\": 74319, \"changedRatio\": 0.072577, \"extrema\": [[0, 255], [0, 255], [0, 255]]}"
+    },
+    {
+      "id": "cjk_home_window",
+      "status": "PASS",
+      "detail": "0x200001 800x237 242,64 state=IsViewable"
+    },
+    {
+      "id": "wayland_weston_started",
+      "status": "PASS",
+      "detail": "用户态解包 Weston 9.0.0 x11 后端在隔离 Xvfb 启动并监听 p23wayland"
+    },
+    {
+      "id": "wayland_globals",
+      "status": "PASS",
+      "detail": "Weston 公布 wl_seat 与 xdg_wm_base"
+    },
+    {
+      "id": "wayland_ipc_show",
+      "status": "PASS",
+      "detail": "原生 Wayland 会话 IPC toggle 成功且进程存活"
+    },
+    {
+      "id": "wayland_native_surface",
+      "status": "PASS",
+      "detail": "原生 Wayland 创建 xdg_toplevel 与 800 宽 SHM buffer 并 attach/commit"
+    },
+    {
+      "id": "wayland_render_screenshot",
+      "status": "PASS",
+      "detail": "Weston screenshooter 捕获原生 Wayland 运行画面（非纯色，采样色数 396）"
+    },
+    {
+      "id": "wayland_open_file_forward",
+      "status": "PASS",
+      "detail": "原生 Wayland 会话经 Unix IPC 转交含空格/中文的真实 .runba 打开请求：退出码 0"
+    },
+    {
+      "id": "wayland_open_file_center",
+      "status": "PASS",
+      "detail": "原生 Wayland 收到打开请求后新增 xdg_toplevel surface（15->24）、截图出现插件中心确认弹层且隔离根零插件写入：diff={\"comparable\": true, \"size\": [1024, 768], \"bbox\": [0, 32, 1024, 768], \"changedPixels\": 753527, \"changedRatio\": 0.958159, \"extrema\": [[0, 253], [0, 255], [0, 239]]} empty={\"pluginCount\": 0, \"sqliteExists\": true, \"requiredDirsPresent\": true, \"noProductionWrites\": true} "
+    },
+    {
+      "id": "wayland_quit",
+      "status": "PASS",
+      "detail": "原生 Wayland 会话有序退出且清理=true"
+    },
+    {
+      "id": "wayland_headless_started",
+      "status": "PASS",
+      "detail": "用户态 Weston 9.0.0 headless 后端启动并监听 p23headless"
+    },
+    {
+      "id": "wayland_headless_no_seat",
+      "status": "PASS",
+      "detail": "Weston headless 未公布 wl_seat，确认进入无 seat 原生 Wayland 路径"
+    },
+    {
+      "id": "wayland_headless_no_panic",
+      "status": "PASS",
+      "detail": "无 wl_seat 下 Runba 未 panic 且进程存活"
+    },
+    {
+      "id": "wayland_headless_ipc_show",
+      "status": "PASS",
+      "detail": "无 wl_seat 下 IPC toggle 成功且进程存活"
+    },
+    {
+      "id": "wayland_headless_native_surface",
+      "status": "PASS",
+      "detail": "无 wl_seat 下创建 xdg_toplevel 与 SHM buffer 并 attach/commit"
+    },
+    {
+      "id": "wayland_headless_quit",
+      "status": "PASS",
+      "detail": "无 wl_seat 原生 Wayland 会话有序退出且清理=true"
+    }
+  ],
+  "passed": 92,
+  "failed": 0,
+  "screenshots": {
+    "cjk-home.png": {
+      "bytes": 52022,
+      "sha256": "7c079a7e53347eb32dced6e97d59a1a5f4e464bbb10d87f2cb5f9cb720e25382"
+    },
+    "official-market-center.png": {
+      "bytes": 107893,
+      "sha256": "6486ed6dc3358da8d933e84f4d6bf494c8143401865fc7010fb821dff87ce6ae"
+    },
+    "official-market-confirm.png": {
+      "bytes": 108788,
+      "sha256": "070af0a9059bd08fb50ec11da42bf169e2abc81650ec786c47d8ec2f695be47f"
+    },
+    "official-market-installed.png": {
+      "bytes": 120423,
+      "sha256": "09e4e13b67699af32311f220f3a22a309409b6bb9d51038f02d35827af49b17d"
+    },
+    "official-market-offline-center.png": {
+      "bytes": 52970,
+      "sha256": "a898872fd8c350d2311c4b620c23a96e2fc0dad9e61260b07ea7e8ecb4648b3f"
+    },
+    "official-market-offline-home.png": {
+      "bytes": 44018,
+      "sha256": "d3efda6e67996bb598e687809571e80d3c4f2d049571c8a3d5c08eb33aca460c"
+    },
+    "official-market-offline-instant.png": {
+      "bytes": 36156,
+      "sha256": "0fcbc4ad98672351f76d83ada47d82b207cb281be34926288080dc9d54c13a93"
+    },
+    "official-market-panel-clipboard.png": {
+      "bytes": 24859,
+      "sha256": "df68d795d3156d77250eb9b825fd87596a4ad2b5123742529c313d3e15236b65"
+    },
+    "official-market-panel-code-helper.png": {
+      "bytes": 31668,
+      "sha256": "1d27abf6b3fdf609c980e7bb70ae40fedb5f72b0bd82788c092cc1ffbdf2c0bc"
+    },
+    "official-market-panel-json-editor.png": {
+      "bytes": 33926,
+      "sha256": "9f60f610dee5e27068f483fdad7fe8150e149e6781845becd1cf03e6309c0316"
+    },
+    "official-market-panel-password.png": {
+      "bytes": 72798,
+      "sha256": "bbed339096d7b194ea4c5bb6185f008cdbee7abcb65fb44251ddf944b4f39c40"
+    },
+    "official-market-panel-qrcode.png": {
+      "bytes": 36228,
+      "sha256": "1052272499d73a11c7999d00944f6e8716f9b16bb3f46b2a2819acda0f5060b9"
+    },
+    "open-file-cold-confirm.png": {
+      "bytes": 91890,
+      "sha256": "ac5893de3eda5fb7e4295ac20ec6985d1c1d16445fcea95445e71b9b53beeecb"
+    },
+    "open-file-confirm.png": {
+      "bytes": 91890,
+      "sha256": "ac5893de3eda5fb7e4295ac20ec6985d1c1d16445fcea95445e71b9b53beeecb"
+    },
+    "open-file-queued.png": {
+      "bytes": 92204,
+      "sha256": "39d4a6d6a80a0449f00ac45422dbfe3526afe8b089ca6cb8409a031e3bd69b88"
+    },
+    "open-file-retry-confirm.png": {
+      "bytes": 91890,
+      "sha256": "ac5893de3eda5fb7e4295ac20ec6985d1c1d16445fcea95445e71b9b53beeecb"
+    },
+    "open-file-second-confirm.png": {
+      "bytes": 91981,
+      "sha256": "ac898cf742f76237eb5a41490c1fd4f82dffb73ace4a443155f5b0bf5b76ac75"
+    },
+    "plugin-home.png": {
+      "bytes": 44018,
+      "sha256": "d3efda6e67996bb598e687809571e80d3c4f2d049571c8a3d5c08eb33aca460c"
+    },
+    "plugin-instant.png": {
+      "bytes": 36010,
+      "sha256": "b8b2b61260850dfc0bd8d7325fcf718a81f7d0486505fb932755aaf683f5826c"
+    },
+    "plugin-panel-command-back.png": {
+      "bytes": 36339,
+      "sha256": "4ea133c990ce0d02c37f395bf648d17e3b190ac98ed01b691426275f926db387"
+    },
+    "plugin-panel-command-type.png": {
+      "bytes": 48078,
+      "sha256": "b1cf532e76960b46563a80ef1e11014b5048f2381e6a2a8ef108a4ccf2e12217"
+    },
+    "plugin-panel-command.png": {
+      "bytes": 35779,
+      "sha256": "04fec8820344c47f2551d2849cf6d77121492cc443ce65771fbc3fe22da28cda"
+    },
+    "plugin-panel-escape.png": {
+      "bytes": 36010,
+      "sha256": "b8b2b61260850dfc0bd8d7325fcf718a81f7d0486505fb932755aaf683f5826c"
+    },
+    "plugin-panel.png": {
+      "bytes": 33471,
+      "sha256": "9f1b70c9be80ba6d8f9add5a251ff7cc163ad3cfe9881d45d467598936b4e79d"
+    },
+    "plugin-worksheet.png": {
+      "bytes": 36339,
+      "sha256": "4ea133c990ce0d02c37f395bf648d17e3b190ac98ed01b691426275f926db387"
+    },
+    "wayland-open-file.png": {
+      "bytes": 89538,
+      "sha256": "8e67c6b1f87478e05e2bf77ab5cf7e76f3f08bd34892a6cab75752f881190a16"
+    },
+    "wayland-weston.png": {
+      "bytes": 41780,
+      "sha256": "fa1c2966dec708fb0043bdd0b4617523a7aae3a6f44991d5dfcc931bd79dcf58"
+    },
+    "x11-esc-clear.png": {
+      "bytes": 37973,
+      "sha256": "afbd9033dac69b37611fa5ece94158f2abe2c5893ddeecfbc937eb118d22d8ae"
+    },
+    "x11-esc-retype.png": {
+      "bytes": 38347,
+      "sha256": "2e2e6229b328d092c710c5e0385903610ca38d2396b97f468d51fd8d71ac3144"
+    },
+    "x11-home.png": {
+      "bytes": 37596,
+      "sha256": "9e2e8c2c7a0c9fa9fe340f20b4f8da657ef88721a80d4b9449dcd63155bb81aa"
+    },
+    "x11-raw-focus.png": {
+      "bytes": 38347,
+      "sha256": "2e2e6229b328d092c710c5e0385903610ca38d2396b97f468d51fd8d71ac3144"
+    },
+    "x11-reopen.png": {
+      "bytes": 38347,
+      "sha256": "2e2e6229b328d092c710c5e0385903610ca38d2396b97f468d51fd8d71ac3144"
+    },
+    "x11-search.png": {
+      "bytes": 38347,
+      "sha256": "2e2e6229b328d092c710c5e0385903610ca38d2396b97f468d51fd8d71ac3144"
+    }
+  },
+  "appLogTails": {
+    "x11": [
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space",
+      "Runba：托盘不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)",
+      "Runba：请在桌面环境的键盘快捷键设置中为命令 runba toggle 绑定 Ctrl+Alt+Space。",
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space。",
+      "Runba：X11 XGrabKey 已注册，退出时释放",
+      "Runba：托盘/菜单不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)；仍可用全局快捷键或 runba toggle/quit。",
+      "Dropped Escape call with ulEscapeCode : 0x03007703",
+      "Runba 1.0.0 会话已有序退出（profile=p23l-x11，pid=2387，平台=linux，清理=true）。"
+    ],
+    "plugin": [
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space",
+      "Runba：托盘不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)",
+      "Runba：请在桌面环境的键盘快捷键设置中为命令 runba toggle 绑定 Ctrl+Alt+Space。",
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space。",
+      "Runba：X11 XGrabKey 已注册，退出时释放",
+      "Runba：托盘/菜单不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)；仍可用全局快捷键或 runba toggle/quit。",
+      "Dropped Escape call with ulEscapeCode : 0x03007703",
+      "Runba 1.0.0 会话已有序退出（profile=p23l-plugin，pid=3302，平台=linux，清理=true）。"
+    ],
+    "font": [
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space",
+      "Runba：托盘不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)",
+      "Runba：请在桌面环境的键盘快捷键设置中为命令 runba toggle 绑定 Ctrl+Alt+Space。",
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space。",
+      "Runba：X11 XGrabKey 已注册，退出时释放",
+      "Runba：托盘/菜单不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)；仍可用全局快捷键或 runba toggle/quit。",
+      "Dropped Escape call with ulEscapeCode : 0x03007703",
+      "Runba 1.0.0 会话已有序退出（profile=p23l-font，pid=5625，平台=linux，清理=true）。"
+    ],
+    "wayland": [
+      "[4280147.847] wl_display@1.delete_id(18)",
+      "[4280147.852] wl_display@1.delete_id(27)",
+      "[4280147.856] wl_display@1.delete_id(25)",
+      "[4280147.860] wl_display@1.delete_id(28)",
+      "[4280147.864] wl_display@1.delete_id(26)",
+      "[4280147.869] wl_keyboard@14.leave(14, nil)",
+      "[4280149.897]  -> wl_pointer@15.release()",
+      "[4280149.908]  -> wl_data_device@11.release()",
+      "[4280149.976]  -> wl_surface@12.destroy()",
+      "Runba 1.0.0 会话已有序退出（profile=p23l-wayland，pid=5789，平台=linux，清理=true）。"
+    ],
+    "waylandHeadless": [
+      "[4280957.799] wl_display@1.delete_id(20)",
+      "[4280957.805] wl_callback@18.done(233165)",
+      "[4282078.551]  -> wl_buffer@22.destroy()",
+      "[4282078.606]  -> wl_buffer@21.destroy()",
+      "[4282084.294]  -> xdg_toplevel@14.destroy()",
+      "[4282084.315]  -> xdg_surface@13.destroy()",
+      "[4282084.319]  -> wp_viewport@15.destroy()",
+      "[4282084.324]  -> wl_surface@12.destroy()",
+      "[4282086.230]  -> wl_surface@10.destroy()",
+      "Runba 1.0.0 会话已有序退出（profile=p23l-wayland-headless，pid=5967，平台=linux，清理=true）。"
+    ],
+    "market": [
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space",
+      "Runba：托盘不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)",
+      "Runba：请在桌面环境的键盘快捷键设置中为命令 runba toggle 绑定 Ctrl+Alt+Space。",
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space。",
+      "Runba：X11 XGrabKey 已注册，退出时释放",
+      "Runba：托盘/菜单不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)；仍可用全局快捷键或 runba toggle/quit。",
+      "Dropped Escape call with ulEscapeCode : 0x03007703",
+      "Runba 1.0.0 会话已有序退出（profile=p25l-market，pid=3749，平台=linux，清理=true）。"
+    ],
+    "marketOffline": [
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space",
+      "Runba：托盘不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)",
+      "Runba：请在桌面环境的键盘快捷键设置中为命令 runba toggle 绑定 Ctrl+Alt+Space。",
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space。",
+      "Runba：X11 XGrabKey 已注册，退出时释放",
+      "Runba：托盘/菜单不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)；仍可用全局快捷键或 runba toggle/quit。",
+      "Dropped Escape call with ulEscapeCode : 0x03007703",
+      "Runba 1.0.0 会话已有序退出（profile=p25l-market，pid=4274，平台=linux，清理=true）。"
+    ],
+    "openFile": [
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space",
+      "Runba：托盘不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)",
+      "Runba：请在桌面环境的键盘快捷键设置中为命令 runba toggle 绑定 Ctrl+Alt+Space。",
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space。",
+      "Runba：X11 XGrabKey 已注册，退出时释放",
+      "Runba：托盘/菜单不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)；仍可用全局快捷键或 runba toggle/quit。",
+      "Dropped Escape call with ulEscapeCode : 0x03007703",
+      "Runba 1.0.0 会话已有序退出（profile=p25l-open，pid=5232，平台=linux，清理=true）。"
+    ],
+    "openFileCold": [
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space",
+      "Runba：托盘不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)",
+      "Runba：请在桌面环境的键盘快捷键设置中为命令 runba toggle 绑定 Ctrl+Alt+Space。",
+      "Runba：原生全局快捷键已注册：Ctrl+Alt+Space。",
+      "Runba：X11 XGrabKey 已注册，退出时释放",
+      "Runba：托盘/菜单不可用：StatusNotifierItem 托盘不可用（需要桌面提供 org.kde.StatusNotifierWatcher）：D-Bus connection error: Failed to connect to address `unix:path=<work>/runtime/bus`: No such file or directory (os error 2)；仍可用全局快捷键或 runba toggle/quit。",
+      "Dropped Escape call with ulEscapeCode : 0x03007703",
+      "Runba 1.0.0 会话已有序退出（profile=p25l-open-cold，pid=5470，平台=linux，清理=true）。"
+    ]
+  }
+}

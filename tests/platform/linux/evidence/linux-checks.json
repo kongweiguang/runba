@@ -1,0 +1,543 @@
+{
+  "task": "P23l4 Linux libtest, clippy and Portal close-timeout regression",
+  "date": "2026-12-15",
+  "toolchain": "rustc 1.100.0 (0ef1bc386 2026-11-09) / cargo 1.100.0 (3acc79c0c 2026-11-05)",
+  "profile": "release",
+  "offline": true,
+  "locked": true,
+  "manifestOrLockChangedByThisTask": false,
+  "libtest": {
+    "command": "cargo test --locked --offline --release --workspace --lib --no-fail-fast",
+    "exit_code": 0,
+    "summary": "308 passed / 0 failed / 0 ignored（20 个 lib 测试目标）",
+    "passedCrates": {
+      "runba-app-index": "31/31",
+      "runba-application": "9/9",
+      "runba-clipboard-native": "0/0",
+      "runba-contracts": "5/5",
+      "runba-desktop": "84/84",
+      "runba-domain": "5/5",
+      "runba-infrastructure": "49/49",
+      "runba-launcher-view": "13/13",
+      "runba-market-signature": "11/11",
+      "runba-nsh-runtime": "2/2",
+      "runba-p01-prototype": "0/0",
+      "runba-platform": "55/55",
+      "runba-plugin-center": "11/11",
+      "runba-plugin-host": "1/1",
+      "runba-plugin-manager": "13/13",
+      "runba-plugin-runtime": "1/1",
+      "runba-script-runtime": "3/3",
+      "runba-search": "0/0",
+      "runba-settings-view": "14/14",
+      "runba-ui": "1/1"
+    },
+    "resolvedFailures": [
+      {
+        "target": "runba-app-index",
+        "test": "discovery::tests::merge_candidates_dedups_by_real_target_and_arguments",
+        "fix": "测试改用 IndexPlatform::current() 校验宿主真实临时文件路径，保留 skipped=1、merged=2、来源优先级、参数去重和稳定 ID 断言；同时按 cfg 条件声明 virtual_candidates 的 mut 变量消除 Linux unused_mut。"
+      },
+      {
+        "target": "runba-launcher-view",
+        "test": "model::tests::contexts_detect_kind_and_keep_file_names_only",
+        "fix": "测试按宿主平台与 MAIN_SEPARATOR 构造真实路径（Windows 反斜杠、Unix 正斜杠），保留纯文件名、origin_paths、图片扩展名大小写和文件集合标签断言。"
+      },
+      {
+        "target": "runba-infrastructure",
+        "test": "paths::tests::windows_default_paths_are_separated_by_environment",
+        "fix": "resolve_default_paths 按目标平台分隔符拼接（join_platform_path），paths_overlap_for 按目标平台拆分组件与大小写；新增 windows_layout_validation_is_host_independent 回归，验证在任意宿主都拒绝嵌套 Windows 路径。"
+      },
+      {
+        "target": "runba-desktop",
+        "test": "cli::tests::portable_storage_errors_are_explicit_before_platform_start",
+        "fix": "便携启动前新增 validate_portable_data_root，明确区分 data 根被文件占用与缺失；ensure_storage_dirs_writable 为底层文件系统错误补充检查路径/文件占用/权限/磁盘空间的恢复建议，保留原错误类别与不修改数据原则。"
+      }
+    ],
+    "newRegressions": [
+      {
+        "target": "runba-infrastructure",
+        "test": "paths::tests::windows_layout_validation_is_host_independent"
+      },
+      {
+        "target": "runba-platform",
+        "test": "unix::native_linux::tests::portal_close_is_bounded_by_timeout_and_shutdown"
+      },
+      {
+        "target": "runba-platform",
+        "test": "unix::native_linux::tests::portal_shutdown_join_is_bounded_when_worker_ignores_cancel"
+      }
+    ],
+    "targeted": [
+      {
+        "command": "cargo test --locked --offline --release -p runba-platform --lib",
+        "result": "55 passed / 0 failed（含 wake/ipc/session 与新增 Portal 关闭超时回归）"
+      }
+    ]
+  },
+  "clippy": {
+    "allowedFilesScoped": {
+      "command": "cargo clippy --locked --offline --release --lib -p runba-platform -p runba-app-index -p runba-launcher-view -p runba-infrastructure -p runba-plugin-center -p runba-desktop -- -D warnings -A clippy::collapsible-if -A clippy::large-enum-variant",
+      "exit_code": 0,
+      "result": "本任务允许文件（含 wake/native_linux/discovery/model/paths/cli）无新增警告；两个 allow 仅用于绕过范围外并发文件既有诊断"
+    },
+    "resolvedDiagnostics": [
+      "crates/platform/src/unix/wake.rs: WakeCallback/WakeSlot 类型别名消除 type_complexity；控制行解析改为 while let 消除 while_let_loop",
+      "crates/platform/src/unix/native_linux.rs: PortalThread::shutdown 合并 if let 链消除 collapsible_if",
+      "crates/app-index/src/discovery.rs: 按 cfg 声明可变候选/跳过计数消除 Linux unused_mut",
+      "crates/plugin-center/src/production_config.rs: 核对当前工作树第 217 行已使用 block.as_chunks::<4>()，无该 clippy 诊断（未改动此文件）"
+    ],
+    "workspaceStrict": {
+      "command": "cargo clippy --locked --offline --release --workspace --all-targets -- -D warnings",
+      "exit_code": 101,
+      "result": "仍未通过：剩余诊断全部位于本任务授权写入范围之外或并行任务正在修改的文件；未越权修改",
+      "blockingDiagnostics": [
+        "crates/xtask/src/main.rs:640 missing field build_only in PackageOptions（并行 P24x 构建错误，整包 clippy 在此编译失败）",
+        "crates/xtask/src/package.rs:820,1107 manual_is_multiple_of；827,1459 chunks_exact_to_as_chunks（并行 P24x 文件）",
+        "crates/platform/src/unix/session.rs:501 collapsible_if（P23q 文件，本任务允许写入仅 wake/native_linux.rs）",
+        "crates/app-index/src/model.rs:575-576 unused_imports；crates/app-index/src/shortcut.rs:551 unused TestEnv（既有测试 cfg 警告，本任务允许写入仅 discovery.rs）",
+        "crates/plugin-center/src/view.rs:112 large_enum_variant（既有/并行文件，本任务允许写入仅 production_config.rs；lib/bins 范围检查时发现）"
+      ]
+    }
+  },
+  "portalCloseTimeout": {
+    "rootCause": "错误/取消分支直接 session.close().await，失联 Portal 会让 D-Bus Close 永久等待；PortalThread::shutdown 又无超时 join，阻塞 native.shutdown 与会话锁释放。",
+    "fix": "portal_loop 四处错误分支统一经 close_portal_session，与 shutdown 信号及 300ms async_io Timer 竞争，任一先完成即取消 Close；PortalThread::shutdown 使用 1000ms 有界等待 is_finished，超时 detach 句柄避免阻塞主线程，测试以 40ms 有界场景覆盖忽略取消失败分支。",
+    "files": [
+      "crates/platform/src/unix/native_linux.rs"
+    ],
+    "notVerified": "未在真实 Wayland/xdg-desktop-portal 环境制造无响应 Close；回归使用 Futures 超时/取消与线程阻塞夹具验证边界行为。"
+  },
+  "vendor": {
+    "license": "tests/platform/linux/vendor/gpui-fast-linux/LICENSE（完整 Apache-2.0 全文，10,238 字节）",
+    "changeNote": "tests/platform/linux/vendor/README-P23l3.md 已修正 NOTICE 说明并补充上游修复后的移除步骤；补丁见 tests/platform/linux/vendor/P23l3-gpui-fast-linux-wl_seat.patch",
+    "manifestOrLockChanged": false
+  },
+  "p23l5": {
+    "task": "P23l5 app-index/session clippy cleanup and vendor audit",
+    "scope": "仅 crates/app-index、crates/platform/src/unix/session.rs、tests/platform/linux、docs/P23-linux.md",
+    "changes": [
+      "crates/platform/src/unix/session.rs: wait_for_session_release 的嵌套 if 改为 let-chain，消除 collapsible_if",
+      "crates/app-index/src/model.rs: 仅 Windows 测试使用的 v1 契约导入加 #[cfg(windows)]，消除 Linux unused_imports",
+      "crates/app-index/src/shortcut.rs: 仅 Windows 测试使用的 TestEnv 导入加 #[cfg(windows)]，保留跨平台 LnkSpec/build_lnk",
+      "tests/platform/linux/vendor/README-P23l3.md: 增加作者标记与上游 crates.io 校验值/仓库说明，确认 LICENSE 全文与移除步骤",
+      "tests/platform/linux/evidence/linux-checks.json 与 docs/P23-linux.md: 追加 P23l5 记录"
+    ],
+    "rustfmtCheck": "rustfmt --edition 2024 对 3 个修改 Rust 文件退出 0；git diff --check 退出 0",
+    "wslSmallChecks": {
+      "clippyTargetedStrict": {
+        "command": "cargo clippy --locked --offline --release -p runba-app-index -p runba-platform --all-targets -- -D warnings",
+        "exit_code": 0,
+        "elapsed": "13.63s",
+        "result": "允许模块 Linux clippy 告警全部消除；未使用 allow 属性"
+      },
+      "libtestTargeted": {
+        "command": "cargo test --locked --offline --release --lib -p runba-app-index -p runba-platform",
+        "exit_code": 0,
+        "result": "runba-app-index 31/31、runba-platform 55/55 通过"
+      },
+      "fullWorkspaceOrGui": "按 P23l5 要求未重编全部、未重跑 GUI/完整 workspace；保留 Linux 增量 target/cargo-home/用户态资产与 P23l3 artifacts"
+    },
+    "otherOwnersDiagnostics": [
+      {
+        "module": "xtask（他人）",
+        "command": "cargo clippy --locked --offline --release -p xtask --bin xtask -- -D warnings",
+        "exit_code": 101,
+        "diagnostics": [
+          "crates/xtask/src/package.rs:820 manual_is_multiple_of",
+          "crates/xtask/src/package.rs:827 chunks_exact_to_as_chunks",
+          "crates/xtask/src/package.rs:1107 manual_is_multiple_of",
+          "crates/xtask/src/package.rs:1459 chunks_exact_to_as_chunks"
+        ]
+      },
+      {
+        "module": "plugin-center（其他人/P24k4）",
+        "command": "cargo clippy --locked --offline --release -p runba-plugin-center --lib -- -D warnings",
+        "exit_code": 101,
+        "diagnostics": [
+          "crates/plugin-center/src/view.rs:3094 non-exhaustive match: SourceKind::MarketTest not covered（当前并行工作树编译错误）",
+          "crates/plugin-center/src/view.rs:112 large_enum_variant（此前编译通过时的既有 clippy 告警）"
+        ]
+      }
+    ],
+    "vendorAndPathAudit": {
+      "authorHeaderAdded": true,
+      "upstreamMarker": "gpui-fast-linux 0.1.22 / crates.io checksum bdf78290e51db6ea03940888af6cca2e1c0075a32637a369d9a43cfd2c486100 / https://github.com/longbridge/gpui-fast",
+      "license": "tests/platform/linux/vendor/gpui-fast-linux/LICENSE（Apache-2.0 全文，10238 字节）",
+      "pathLeakScan": "vendor README/patch、evidence 未发现本机绝对路径或用户名；上游原始 src 测试中的通用临时路径字面量为上游自带，未修改"
+    }
+  },
+  "p25l": {
+    "task": "P25l Linux full revalidation and six-package isolated offline test market",
+    "date": "2026-12-15",
+    "scope": "仅写 tests/platform/linux、docs/P23-linux.md 与 WSL 隔离缓存；未改 host/测试之外源码、锁或清单",
+    "baseline": {
+      "gitHead": "5c3c98d",
+      "gitDirtyEntries": 84,
+      "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09) / cargo 1.100.0 (3acc79c0c 2026-11-05)",
+      "note": "构建与验收包含当前工作树（含并行 P25v3/P22c 改动）；未修改其文件"
+    },
+    "releaseBuild": {
+      "command": "bash tests/platform/linux/build_linux.sh",
+      "exit_code": 0,
+      "elapsed": "21.19s",
+      "profile": "release",
+      "locked": true,
+      "offline": true,
+      "binaries": {
+        "runba": {
+          "size": 140838688,
+          "sha256": "55df6f471daf2e073428bab949822afa6dde549c589d56865e8079c1df7aaf74"
+        },
+        "runba-plugin-host": {
+          "size": 17907256,
+          "sha256": "c39cadd750d507fa9be0436ea924bd0d14720cc76e7c87ca3cd0cae84c438218"
+        },
+        "runba-script-worker": {
+          "size": 2460632,
+          "sha256": "c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed"
+        }
+      },
+      "artifactStaging": "保留 WSL 共享隔离缓存的 artifacts staging 三件与 SHA256SUMS/manifest.json（task=P25l，sha256sum -c 三项 OK）；保留 target/cargo-home/userland 增量缓存"
+    },
+    "libtest": {
+      "command": "cargo test --locked --offline --release --workspace --lib --no-fail-fast",
+      "exit_code": 0,
+      "summary": "335 passed / 0 failed / 0 ignored（20 个 lib 目标）",
+      "note": "在最新 P25v3 并行工作树重建后重跑"
+    },
+    "clippy": {
+      "command": "cargo clippy --locked --offline --release --workspace --all-targets -- -D warnings",
+      "exit_code": 101,
+      "result": "未通过；剩余诊断位于本任务授权写入范围外，记录给主控，未修改",
+      "diagnostics": [
+        {
+          "path": "crates/search/tests/app_index.rs",
+          "lines": "8,9,12",
+          "detail": "Linux 目标下 unused_imports：IndexPlatform、ActionKind/IconKind/MatchField/ResultKind/ResultSource、assert_match/assert_valid_outcome；这些导入仅被 #[cfg(windows)] mod windows_apps 使用，顶层导入未 cfg 门控"
+        },
+        {
+          "path": "crates/plugin-manager/src/files.rs",
+          "line": 205,
+          "detail": "clippy::needless_bool：is_link_or_reparse 在非 Windows 下 if symlink { true } ... false，可简化为 metadata.file_type().is_symlink() 并为 #[cfg(windows)] 重解析检查保留分支"
+        }
+      ]
+    },
+    "gui": {
+      "command": "bash tests/platform/linux/run_p23_linux.sh",
+      "exit_code": 0,
+      "summary": "71 passed / 0 failed；22 张截图；report.json task=P25l",
+      "screenshots": 22,
+      "newScenario": {
+        "name": "场景 E：P25l 六款原版官方包离线测试市场（显式 --test-market 临时解包快照）",
+        "marketZipSha256": "737472332c8d3147dbd48a81dfc8ee6d2cf5885f2fb3fe3b7f74012df289e901",
+        "snapshotDigest": "29fc63319f30496176823ea717a8d2ebd35bc727228dc20f4a22619947e6f659",
+        "snapshotDigestUnchanged": true,
+        "layout": "P24k6 artifacts/ + /packages/",
+        "catalogSha256": "ebdb10f6179c6ea3bb6379719d817f73a457cf5e062e044918e0dc3c4194c8ef",
+        "keyIdHex": "D5BE4E41EF38FB79",
+        "pluginOrder": [
+          "runba.calculator",
+          "runba.clipboard",
+          "runba.code-helper",
+          "runba.json-editor",
+          "runba.password",
+          "runba.qrcode"
+        ],
+        "pluginCount": 6,
+        "activeCount": 6,
+        "sourceKinds": [
+          "market-test"
+        ],
+        "officialFalseCount": 6,
+        "installDirsExist": true,
+        "packageHashesMatch": true,
+        "noProductionWrites": true,
+        "cacheGeneration": "seq-1-ebdb10f6179c-2691-1",
+        "cacheSourceHost": "snapshot.runba.invalid",
+        "cacheGenerationFilesComplete": true,
+        "freshStartZeroPlugins": true,
+        "pluginCenterOpenedFromBrandMenu": true,
+        "installedViaPluginCenterClicks": 6,
+        "offlineRestartWithoutTestMarket": {
+          "sixActivePersisted": true,
+          "sourceEnumRemainsMarketTest": true,
+          "calculatorInstantRenderChangedPixels": 267855,
+          "pluginCenterWindowAccessible": true,
+          "quitClean": true
+        }
+      }
+    },
+    "updateEntryDiagnostic": {
+      "isolatedTestCheck": "品牌菜单『检查更新』点击可达、不崩溃、不弹真实系统对话框且不访问网络",
+      "productNote": "Test/Development 环境 UpdateRuntime 不创建协调器，因此该入口在隔离模式为无可见反馈的安全空操作；Production 原生 rfd 更新对话框、配置更新源后的下载/交接/安装流程未在隔离环境验证",
+      "action": "仅记录诊断，不改产品源码"
+    },
+    "newOrChangedTests": [
+      "tests/platform/linux/market_snapshot.py：安全解包与 P24k6 快照/缓存/注册表校验",
+      "tests/platform/linux/x11_driver.py：新增 find-title 与 all_titled_windows 供插件中心窗口定位",
+      "tests/platform/linux/run_p23_linux.sh：新增场景 E、更新入口隔离检查、P25l 报告字段与 22 张截图归档",
+      "tests/platform/linux/preserve_release_artifacts.sh：任务标记更新为 P25l",
+      "docs/P23-linux.md：新增 P25l 验收记录"
+    ],
+    "gaps": [
+      "严格 workspace clippy 仍受 crates/search 测试导入与 crates/plugin-manager needless_bool 阻断（范围外）",
+      "仅在 WSL Xvfb/Openbox + 用户态 Weston/Weston headless 隔离环境验证；真实 GNOME/KDE Wayland Portal、IME、剪贴板/密钥环、真机 GPU/多屏未验",
+      "六款插件均通过插件中心安装并核对注册表；仅 calculator 离线重启后验证即时结果，其余五款仅验证安装/active/离线保留，未逐一打开每款面板",
+      "更新入口仅在 Test 隔离模式验证安全空操作；Production 更新对话框与真实更新源未验"
+    ]
+  },
+  "p25l2": {
+    "task": "P25l2 Linux clippy cleanup and remaining five plugin offline panels",
+    "date": "2026-12-15",
+    "scope": "仅改 crates/search/tests/app_index.rs、crates/plugin-manager/src/files.rs（Linux 诊断）、tests/platform/linux、docs/P23-linux.md；未重建 P25l Linux 原生二进制",
+    "changes": [
+      "crates/search/tests/app_index.rs：将仅 windows_apps 使用的 IndexPlatform、ActionKind/IconKind/MatchField/ResultKind/ResultSource、assert_match/assert_valid_outcome 导入移入 #[cfg(windows)] mod windows_apps；外层仅保留跨平台测试使用的导入",
+      "crates/plugin-manager/src/files.rs：is_link_or_reparse 在非 Windows 直接返回 file_type().is_symlink()；Windows 分支保留 file_type().is_symlink() || (file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)，junction/重解析点语义不倒退",
+      "tests/platform/linux/run_p23_linux.sh：场景 E 离线重启后新增其余五款插件真实面板打开/关闭检查；新增窗口高度/面板等待辅助，报告任务更新为 P25l2，截图归档增至 27 张",
+      "docs/P23-linux.md：新增 P25l2 记录"
+    ],
+    "clippy": {
+      "command": "cargo clippy --locked --offline --release --workspace --all-targets -- -D warnings",
+      "exit_code": 0,
+      "elapsed": "16.12s",
+      "result": "Linux 全 workspace 严格 clippy 通过，无 allow/放宽条件"
+    },
+    "targetedTests": [
+      {
+        "command": "cargo test --locked --offline --release -p runba-search --test app_index",
+        "result": "1 passed / 0 failed"
+      },
+      {
+        "command": "cargo test --locked --offline --release -p runba-plugin-manager",
+        "result": "lib 13/13、p11_install 5/5、p11_lifecycle 12/12、p11_market 3/3 全通过（合计 33 passed / 0 failed）"
+      }
+    ],
+    "gui": {
+      "command": "bash tests/platform/linux/run_p23_linux.sh（复用 P25l 已构建二进制，未重编）",
+      "exit_code": 0,
+      "summary": "76 passed / 0 failed；27 张截图；report.json task=P25l2",
+      "binarySha256": "55df6f471daf2e073428bab949822afa6dde549c589d56865e8079c1df7aaf74",
+      "sourceGitHead": "5c3c98d",
+      "sourceDirtyEntries": 88,
+      "offlinePanels": [
+        {
+          "plugin": "runba.clipboard",
+          "query": "clipboard",
+          "panelSize": "800x600",
+          "openChangedPixels": 479679,
+          "escClosed": true
+        },
+        {
+          "plugin": "runba.code-helper",
+          "query": "batch",
+          "panelSize": "800x600",
+          "openChangedPixels": 479660,
+          "escClosed": true
+        },
+        {
+          "plugin": "runba.json-editor",
+          "query": "jsonfmt",
+          "panelSize": "800x600",
+          "openChangedPixels": 479688,
+          "escClosed": true
+        },
+        {
+          "plugin": "runba.password",
+          "query": "password",
+          "panelSize": "800x600",
+          "openChangedPixels": 479662,
+          "escClosed": true
+        },
+        {
+          "plugin": "runba.qrcode",
+          "query": "qrcode",
+          "panelSize": "800x600",
+          "openChangedPixels": 477730,
+          "escClosed": true
+        }
+      ],
+      "note": "五款插件均在离线重启（不带 --test-market）后通过原始键入查询+回车打开真实内嵌 NSH 面板，截图校验渲染后 Esc 关闭回启动器；原有六款测试市场安装/离线保留/calculator 即时结果检查保持通过"
+    },
+    "preservation": {
+      "releaseBinaries": "未重编；target/release 与 artifacts staging 仍为 P25l 哈希 55df... / c39c... / c296...，SHA256SUMS 保持可用",
+      "windowsReparse": "Windows 分支保留原有 file_type().is_symlink() 与 FILE_ATTRIBUTE_REPARSE_POINT 检查；受‘Windows 正在重构建、不要大重编’约束未在本轮 Windows 编译/实跑，仅代码审查与 Linux 测试"
+    },
+    "gaps": [
+      "未重编 release/未跑全量 workspace libtest（按任务仅局部测试与严格 clippy）",
+      "Windows junction/重解析点未在本轮 Windows 实机编译验证；逻辑分支原样保留",
+      "真实 GNOME/KDE Wayland Portal/IME/剪贴板/密钥环仍属既有缺口"
+    ]
+  },
+  "p25l4": {
+    "task": "P25l4 final Linux acceptance (blocked by cross-module compile error)",
+    "date": "2026-12-15",
+    "status": "blocked",
+    "commands": [
+      {
+        "command": "P23_STRICT_CLIPPY=1 bash tests/platform/linux/check_linux.sh",
+        "exit_code": 101,
+        "result": "runba-desktop lib 编译失败，未进入检查输出"
+      },
+      {
+        "command": "P23_REBUILD=1 bash tests/platform/linux/run_p23_linux.sh",
+        "exit_code": 101,
+        "result": "build_linux.sh 的 release cargo build 失败，未进入测试/资产更新"
+      }
+    ],
+    "diagnostic": {
+      "code": "E0407",
+      "message": "method `take_open_files` is not a member of trait `HostShell`",
+      "path": "crates/desktop/src/launcher/unix_platform.rs:209-211",
+      "rootCause": "runtime.rs:116-119 在 RuntimeHost trait 定义 take_open_files，runtime.rs:1067 通过 RuntimeHost 调用，Windows 在 runtime.rs:149-152 的 RuntimeHost impl 实现；Unix 的 take_open_files 被误放进 unix_platform.rs:148 开始的 impl HostShell for UnixHostShell 内，实际 impl RuntimeHost for UnixHostShell 从 214 行开始，HostShell trait（backend.rs:443-465）无此方法",
+      "suggestedFix": "将 unix_platform.rs:209-211 的 take_open_files 方法移入 impl RuntimeHost for UnixHostShell（与 Windows RuntimeHost 实现一致），不要在 HostShell trait 增加方法",
+      "scopeBoundary": "P25l4 只允许写 tests/platform/linux、docs/P23-linux.md 与既有隔离构建目录，unix_platform.rs 不在写入范围，未修改"
+    },
+    "artifacts": "本次失败未覆盖 release 三件与 staging；仍保留上一轮 P25l 哈希 55df.../c39c.../c296...",
+    "notRun": [
+      "严格 workspace clippy 完整通过",
+      "workspace libtest",
+      "release 重建",
+      "Xvfb/Weston GUI",
+      "最新 P25f3 六包测试市场验收"
+    ]
+  },
+  "p25l5": {
+    "task": "P25l5 Linux release rebuild and real .runba open-file acceptance",
+    "date": "2026-12-15",
+    "scope": "仅写 tests/platform/linux、docs/P23-linux.md 与既有隔离构建目录；未改主仓源码、锁或清单",
+    "commands": [
+      {
+        "command": "P23_REBUILD=1 bash tests/platform/linux/run_p23_linux.sh",
+        "exit_code": 0,
+        "result": "92 passed / 0 failed；33 张截图；report.json task=P25l5；build_linux release 29.25s；seed_market 42.89s"
+      },
+      {
+        "command": "bash tests/platform/linux/preserve_release_artifacts.sh；在保留 artifacts 目录内执行 sha256sum -c SHA256SUMS",
+        "exit_code": 0,
+        "result": "三件已保存且 SHA256SUMS 三项 OK；manifest task=P25l5"
+      }
+    ],
+    "baseline": {
+      "commit": "aadc11c",
+      "note": "P25o4 已修正 Unix 文件接收方法归属；主控记录 Linux 严格 clippy 与 449 项 libtest 通过。本轮仅改 tests/platform/linux 与 docs，未重跑 check_linux.sh",
+      "sourceGitHead": "308ec7c",
+      "sourceDirtyEntries": 30
+    },
+    "releaseBinaries": {
+      "runba": {
+        "size": 143566920,
+        "sha256": "1b8f60714e9fd7698a1d9a9e7a04a2a2b8b34e791eac2b1a11be79730265a9ad"
+      },
+      "runba-plugin-host": {
+        "size": 17910944,
+        "sha256": "10d9973ab56d3e8d794e4c6c143bf02614923d13ee74cd1ce9a5a95a9abead22"
+      },
+      "runba-script-worker": {
+        "size": 2460672,
+        "sha256": "80ab4764375ede35858b90b6916b88e144a8ce15f26fec03a301c2eaa520428b"
+      }
+    },
+    "seedMarket": {
+      "size": 18884824,
+      "sha256": "bb4f2f063588f9bbb123ec2ae2a74ee86302b408c5718da662cfec06fab7ab2d"
+    },
+    "officialMarket": {
+      "zipSha256": "5575b28827211bd3d97cfc1eca3c3f74de79c6168e8e30648f74bbd0c341947e",
+      "packagesVerifiedAgainstDistArtifacts": true,
+      "packages": {
+        "runba.calculator": {
+          "size": 115563,
+          "sha256": "4720b4207197903892403e4983c14111ea9b00a4ed88decc3f9b9c2147676d82"
+        },
+        "runba.clipboard": {
+          "size": 70983,
+          "sha256": "b399a573d2043c25633cbb4aee95989b725904c41d3a397a34ba9676bffd2eb0"
+        },
+        "runba.code-helper": {
+          "size": 150204,
+          "sha256": "2d17754192e0ebf299ea009aaf9c1755e0db95a1e5137ba2348a20425e70e360"
+        },
+        "runba.json-editor": {
+          "size": 74352,
+          "sha256": "43570c68dbcfb2bcee8f0897f36e4e7a9b7f6680745ab36c89ca764245ad4b54"
+        },
+        "runba.password": {
+          "size": 61333,
+          "sha256": "3b7e0538697045ca90d143b6c73f17cc7f8611ce93a19b0b61ad11601deed0c7"
+        },
+        "runba.qrcode": {
+          "size": 107098,
+          "sha256": "c59658c7a986176c9839071e1bee23befebaf79e1d10ff5a83c365157e81fc0b"
+        }
+      },
+      "keyIdHex": "D5BE4E41EF38FB79",
+      "catalogSha256": "f9d913b798367739b3db7a1f9cfbd2dce5fd2ef341d95bda19a2c7a9f2f21488",
+      "snapshotDigest": "c499e9c1a26bf2a461fbab4e5a868527dff65df8ea8f8592f50eff51c85bcfb7",
+      "cacheGeneration": "seq-1-f9d913b79836-3749-1",
+      "install": "六款 active 1.0.0，source.kind=market-test、official=false，离线重启保留",
+      "calculatorOfflineInstantChangedPixels": 267855,
+      "fivePanelsChangedPixels": {
+        "runba.clipboard": 479679,
+        "runba.code-helper": 479660,
+        "runba.json-editor": 479688,
+        "runba.password": 479662,
+        "runba.qrcode": 477730
+      }
+    },
+    "openFile": {
+      "x11": {
+        "existingInstanceForwardExitCode": 0,
+        "forwardNotice": "Runba 已在运行，已转交打开插件包请求。",
+        "pluginCenterWindow": "0x200001",
+        "confirmationShown": true,
+        "pluginCountBeforeConfirm": 0,
+        "secondQueuedExitCode": 0,
+        "queuedUiChangedPixels": 154,
+        "cancelAdvanceChangedPixels": 545,
+        "retryChangedPixels": 545,
+        "pluginCountAfterCancelAndRetry": 0,
+        "quitExitCode": 0
+      },
+      "coldStart": {
+        "hiddenArgvOpenExitCode": 0,
+        "pluginCenterWindow": "0x200001",
+        "confirmationShown": true,
+        "pluginCountBeforeConfirm": 0,
+        "quitExitCode": 0
+      },
+      "wayland": {
+        "forwardExitCode": 0,
+        "toplevelReferencesBefore": 15,
+        "toplevelReferencesAfter": 24,
+        "screenshotChangedPixels": 753527,
+        "screenshotChangedRatio": 0.958159,
+        "pluginCountBeforeConfirm": 0,
+        "quitExitCode": 0
+      },
+      "fixtures": {
+        "插件 包 Alpha.runba": {
+          "size": 633,
+          "sha256": "b1c1dda4009d7e42c6eb1bc8d7e35e43464fa1fba98d01ef5be3497b9b67dd17"
+        },
+        "插件 包 Beta.runba": {
+          "size": 634,
+          "sha256": "9d90bdd21e49d2e6db1866353854e2e501c39d72af2589ca2e23ca0ee7a3e18c"
+        }
+      },
+      "invalidRejected": {
+        "wrongSuffixExitCode": 2,
+        "symlinkExitCode": 1
+      }
+    },
+    "notRun": [
+      "未重跑 P23_STRICT_CLIPPY=1 check_linux.sh 与全量 libtest（基线 P25o4 已通过；本轮只改 tests/docs 与隔离构建目录）",
+      "未点击确认安装本地打开包（按 P25o 约束只验证预检/确认弹层、取消、重试与零写入）"
+    ],
+    "gaps": [
+      "真实 GNOME/KDE Wayland Portal/GlobalShortcuts、Fcitx5/IBus、真实剪贴板/密钥环/多屏/GPU/托盘仍待真机",
+      "Wayland 打开请求验证了 Unix IPC 转发、新增 xdg_toplevel、画面确认弹层与零写入；Weston 下未注入键盘确认安装",
+      "Production 更新原生对话框与真实更新源仍未验"
+    ]
+  }
+}

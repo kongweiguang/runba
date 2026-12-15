@@ -1,0 +1,34 @@
+interface: 'wl_compositor', version: 4, name: 1
+interface: 'wl_subcompositor', version: 1, name: 2
+interface: 'wp_viewporter', version: 1, name: 3
+interface: 'zxdg_output_manager_v1', version: 2, name: 4
+	xdg_output_v1
+		output: 13
+		name: 'headless'
+		logical_x: 0, logical_y: 0
+		logical_width: 1024, logical_height: 768
+interface: 'wp_presentation', version: 1, name: 5
+	presentation clock id: 4 (CLOCK_MONOTONIC_RAW)
+interface: 'zwp_relative_pointer_manager_v1', version: 1, name: 6
+interface: 'zwp_pointer_constraints_v1', version: 1, name: 7
+interface: 'zwp_input_timestamps_manager_v1', version: 1, name: 8
+interface: 'wl_data_device_manager', version: 3, name: 9
+interface: 'wl_shm', version: 1, name: 10
+	formats: RGB565 XRGB8888 ARGB8888
+interface: 'weston_debug_v1', version: 1, name: 11
+interface: 'zwp_linux_explicit_synchronization_v1', version: 2, name: 12
+interface: 'wl_output', version: 3, name: 13
+	x: 0, y: 0, scale: 1,
+	physical_width: 1024 mm, physical_height: 768 mm,
+	make: 'weston', model: 'headless',
+	subpixel_orientation: unknown, output_transform: normal,
+	mode:
+		width: 1024 px, height: 768 px, refresh: 60.000 Hz,
+		flags: current preferred
+interface: 'zwp_input_panel_v1', version: 1, name: 14
+interface: 'zwp_text_input_manager_v1', version: 1, name: 15
+interface: 'xdg_wm_base', version: 1, name: 16
+interface: 'zxdg_shell_v6', version: 1, name: 17
+interface: 'wl_shell', version: 1, name: 18
+interface: 'weston_desktop_shell', version: 1, name: 19
+interface: 'weston_screenshooter', version: 1, name: 20
