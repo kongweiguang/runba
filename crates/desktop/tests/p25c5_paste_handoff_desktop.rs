@@ -458,6 +458,76 @@ async fn wait_probe_result_and_restored(
     }
 }
 
+/// 隐藏态等待的唤醒来源：主循环活动通知，或后台探针已收到回执。
+enum ProbeWait {
+    /// 主循环的 Notify 被唤醒或 `next_wait_timeout` 到期，需要继续 tick。
+    Activity,
+    /// 探针线程已完成回执并通过独立结果通道返回。
+    ProbeResult(Result<(), String>),
+}
+
+/// 从 std 同步通道读取探针结果；空队列返回 `None`，断开视为测试基础设施错误。
+fn take_probe_result(
+    receiver: &std::sync::mpsc::Receiver<Result<(), String>>,
+    label: &str,
+) -> Result<Option<Result<(), String>>, String> {
+    match receiver.try_recv() {
+        Ok(value) => Ok(Some(value)),
+        Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            Err(format!("{label}：探针结果通道提前关闭"))
+        }
+    }
+}
+
+/// 非阻塞等待探针结果通道就绪。
+///
+/// 标准库通道没有异步唤醒句柄，不能阻塞 GPUI 主线程；这里只让出事件循环并
+/// 以短间隔检查结果通道，真实主循环状态推进仍由 `wait_for_activity` 驱动。
+async fn wait_probe_result_ready(
+    cx: &gpui_kit::AsyncApp,
+    receiver: &std::sync::mpsc::Receiver<Result<(), String>>,
+    label: &str,
+) -> Result<Result<(), String>, String> {
+    loop {
+        if let Some(result) = take_probe_result(receiver, label)? {
+            return Ok(result);
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(4))
+            .await;
+    }
+}
+
+/// 并发等待主循环活动或探针结果，同时保留主循环休眠回归的 watchdog。
+///
+/// 交接被回绝后协调器会回到空闲态，`next_wait_timeout` 合法恢复为 300 秒；
+/// 此时不能再要求运行时的 Notify 来唤醒测试去读取独立结果通道，否则会与后台
+/// 线程回执入队竞争。只有探针真正完成（意味着所需 tick 已执行）才提前结束等待；
+/// 若交接仍待处理而主循环漏唤醒，探针不会完成，watchdog 仍会按原断言报错。
+async fn wait_probe_or_activity(
+    cx: &gpui_kit::AsyncApp,
+    session: &LauncherRuntime,
+    receiver: &std::sync::mpsc::Receiver<Result<(), String>>,
+    label: &str,
+    watchdog: Duration,
+) -> Result<ProbeWait, String> {
+    let timeout = session.next_wait_timeout();
+    let activity = session.wait_for_activity(cx, timeout);
+    let probe = wait_probe_result_ready(cx, receiver, label);
+    let timer = cx.background_executor().timer(watchdog);
+    pin_mut!(activity, probe, timer);
+    let race = select(activity, probe);
+    pin_mut!(race);
+    match select(race, timer).await {
+        Either::Left((Either::Left((_notified, _)), _)) => Ok(ProbeWait::Activity),
+        Either::Left((Either::Right((result, _)), _)) => result.map(ProbeWait::ProbeResult),
+        Either::Right(_) => Err(format!(
+            "真实主循环等待未被唤醒：next_wait_timeout={timeout:?} watchdog={watchdog:?}"
+        )),
+    }
+}
+
 /// 初始隐藏态探针：经真实等待驱动主循环直到回绝，且窗口始终保持隐藏。
 async fn wait_probe_rejected_while_hidden(
     cx: &mut gpui_kit::AsyncApp,
@@ -466,17 +536,20 @@ async fn wait_probe_rejected_while_hidden(
     label: &str,
 ) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(1);
-    let mut result = None;
     loop {
         let _ = session.tick(cx).await?;
-        if result.is_none() {
-            match receiver.try_recv() {
-                Ok(value) => result = Some(value),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err(format!("{label}：探针结果通道提前关闭"));
-                }
+        if let Some(result) = take_probe_result(&receiver, label)? {
+            if session.window().is_some() || session.status().visible {
+                return Err(format!(
+                    "{label}：原本隐藏的启动器在交接后不应被强制显示（window={} visible={}）",
+                    session.window().is_some(),
+                    session.status().visible
+                ));
             }
+            return match result {
+                Ok(()) => Err(format!("{label}：探针意外成功")),
+                Err(error) => Ok(error),
+            };
         }
         if session.window().is_some() || session.status().visible {
             return Err(format!(
@@ -485,18 +558,28 @@ async fn wait_probe_rejected_while_hidden(
                 session.status().visible
             ));
         }
-        match &result {
-            Some(Ok(())) => return Err(format!("{label}：探针意外成功")),
-            Some(Err(error)) => return Ok(error.clone()),
-            None => {}
-        }
         if Instant::now() >= deadline {
             return Err(format!("{label}：隐藏态交接未在 1 秒内回绝"));
         }
         let bound = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(700));
-        wait_real_step(cx, session, bound).await?;
+        match wait_probe_or_activity(cx, session, &receiver, label, bound).await? {
+            ProbeWait::Activity => {}
+            ProbeWait::ProbeResult(result) => {
+                if session.window().is_some() || session.status().visible {
+                    return Err(format!(
+                        "{label}：原本隐藏的启动器在交接后不应被强制显示（window={} visible={}）",
+                        session.window().is_some(),
+                        session.status().visible
+                    ));
+                }
+                return match result {
+                    Ok(()) => Err(format!("{label}：探针意外成功")),
+                    Err(error) => Ok(error),
+                };
+            }
+        }
     }
 }
 

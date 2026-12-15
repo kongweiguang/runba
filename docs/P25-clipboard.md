@@ -980,3 +980,58 @@ Host UI 会话造成的干扰。保留 P25j2 等并行改动；未提交、未�
    协议，可在拒绝回执时立即清理对应待接受条目。
 3. **真实系统剪贴板与真实用户桌面**：沿用前序任务边界，仅用内存剪贴板替身与私有桌面验收，
    未触碰真实系统剪贴板、真实前台窗口或用户数据。
+
+---
+
+# P25c9 返工：隐藏态交接真实等待与探针回执竞争
+
+2026-12-15 · 执行者：Pi C / P25c9 · 范围：`crates/desktop/tests/p25c5_paste_handoff_desktop.rs`、本文件
+
+## 一、根因核实
+
+主控 `cargo xtask check` 在 `target/p26-final-check.log` 报隐藏态子进程失败：
+`真实主循环等待未被唤醒：next_wait_timeout=300s watchdog=700ms`。复核后确认是**测试调度竞态**，
+不是 `runtime.rs` 或 `handoff.rs` 的生产唤醒缺失，因此本轮未修改运行时代码：
+
+1. 初始隐藏态交接请求由探针线程投递；主线程下一 tick 取出请求并隐藏（本身已隐藏）、
+   再下一 tick 复核无效目标并回绝。回绝后控制器回到空闲态，`next_wait_timeout()` 合法返回
+   空闲兜底 300 秒；因为启动器原本就隐藏，不需要 `show_launcher()` 唤醒。
+2. `wait_probe_rejected_while_hidden` 每次 tick 后立即 `try_recv` 探针结果。回绝 tick 内主线程
+   只向后台等待线程投递错误回执；后台线程转换为测试结果通道的消息存在调度间隙，下一行
+   `try_recv` 常先看到空队列。随后测试用 `next_wait_timeout()=300s` 调用真实等待并设置
+   700ms watchdog，但后台探针结果此时已到达独立通道，运行时没有理由再发 Notify，于是
+   被 watchdog 误报。
+3. 修复前本机连续 10 轮复现 **5 次失败**，失败点均为隐藏态同一断言。
+
+## 二、测试修复
+
+仅修改 `crates/desktop/tests/p25c5_paste_handoff_desktop.rs`：
+
+- 新增 `take_probe_result`、`wait_probe_result_ready` 与 `wait_probe_or_activity`：
+  - 主循环真实等待仍使用 `session.next_wait_timeout()` 与 `wait_for_activity`；
+  - 同时以不阻塞 GPUI 主线程的短间隔检查标准库探针结果通道，在探针真正完成时立即结束
+    等待，避免在交接已结束、运行时合法空闲 300 秒时要求运行时额外唤醒测试；
+  - watchdog 仍保留：若交接仍待处理而运行时漏唤醒或 `next_wait_timeout` 仍为 300 秒，
+    探针不会收到回执，700ms watchdog 仍按原断言报错；若探针处理中未在 1 秒内回绝仍失败。
+- 保留隐藏窗口不得被强制显示、探针必须返回失效原因、1 秒内回绝等全部原断言，无重试循环、
+  无超时放宽。
+
+## 三、实测证据
+
+环境：Windows 11 / PowerShell 7.7 / Rust 1.100.0；测试只使用 `RunbaP25c5-*` 私有桌面与隔离临时根，
+不触碰真实用户桌面、系统剪贴板、系统设置、系统追踪或 `target/soak`。
+
+| 命令 | 结果 |
+|---|---|
+| 修复前 `cargo test -p runba-desktop --test p25c5_paste_handoff_desktop --locked --offline -- --nocapture` 连续 10 轮 | **5 通过 / 5 失败**，失败均为隐藏态 `next_wait_timeout=300s watchdog=700ms` |
+| 修复后同一私有桌面测试连续 12 轮（每轮含 main 与 hidden 两个私有桌面子进程） | **12/12 通过**（24 个子进程全部退出码 0） |
+| `cargo clippy -p runba-desktop --test p25c5_paste_handoff_desktop --locked --offline -- -D warnings` | 通过 |
+| `cargo clippy -p runba-desktop --all-targets --locked --offline -- -D warnings` | 通过 |
+| `rustfmt --edition 2024 --check`（本次修改文件）与 `git diff --check` | 通过 |
+
+## 四、未覆盖与边界
+
+1. 本轮只修复隐藏态测试调度竞态；`runtime.rs`、`handoff.rs` 未改，生产隐藏态交接仍按原逻辑在
+   无窗口可恢复时回到空闲兜底。
+2. 私有桌面验证不等于真实用户桌面或真实系统剪贴板/前台按键验收；真实平台焦点、`SendInput`、
+   真实剪贴板历史与多显示器等仍由 P23/P25 实机验收覆盖。
