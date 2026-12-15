@@ -627,7 +627,7 @@ fn item_menu_actions_and_disabled_entries() {
     assert!(events.iter().any(|event| matches!(
         event,
         LauncherEvent::CopyText { text, label }
-            if text == "runba.calculator:calc" && label == "插件 ID 已复制"
+            if text == "runba.calculator" && label == "插件 ID 已复制"
     )));
 
     // 无 target 的条目：复制路径/定位禁用，向下应跳到“固定到首页”。
@@ -989,7 +989,7 @@ fn theme_and_global_shortcut_events() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, LauncherEvent::PasteRequested))
+            .any(|event| matches!(event, LauncherEvent::PasteRequested { .. }))
     );
     assert!(
         events

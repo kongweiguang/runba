@@ -93,7 +93,8 @@ impl Drop for SourceInner {
     }
 }
 
-/// Windows 正式受控事件源（非 Windows 由平台隔离层明确回退为 unsupported）。
+/// 受控事件源：Windows 注册系统剪贴板监听，Linux X11 使用 XFixes 选择事件，
+/// macOS 使用受权后的 changeCount 观察；不支持的平台由隔离层明确回退为 unsupported。
 pub struct NativeClipboardHistoryEventSource {
     inner: Arc<SourceInner>,
 }

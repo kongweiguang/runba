@@ -154,17 +154,20 @@ pub trait PluginIntegration: Send + Sync {
     /// P21 设置入口。
     fn open_settings(&self) {}
 
-    /// P24 更新检查接线点。
+    /// P24 手动检查更新接线点；真实实现由 `LivePlugins` 在共享阻塞池执行并给出可见反馈。
     fn check_updates(&self) {}
 
-    /// P21 独立快捷键设置接线点。
+    /// P21 独立快捷键设置接线点；`LivePlugins` 会打开设置窗口并预选该条目，
+    /// 真实绑定仍走设置服务与平台事务式注册；`NoPlugins` 保持空实现。
     fn request_shortcut(&self, _item_id: &str) {}
 
-    /// P20 受控剪贴板接线点；P17 默认不读写真实系统剪贴板。
+    /// P20 受控剪贴板接线点；由用户显式菜单动作触发。
+    /// `LivePlugins` 异步写入并回填成功/失败反馈；`NoPlugins` 不读写真实系统剪贴板。
     fn copy_text(&self, _text: &str, _label: &str) {}
 
-    /// P20 受控粘贴接线点；P17 不自动读取系统剪贴板。
-    fn paste_requested(&self) {}
+    /// P20 受控粘贴接线点；只有用户显式 Ctrl+V 才请求读取剪贴板，`token` 是视图请求令牌。
+    /// `LivePlugins` 读取文本后原样回填令牌与原子结果；`NoPlugins` 不自动读取系统剪贴板。
+    fn paste_requested(&self, _token: u64) {}
 
     /// 取消进行中的即时计算（查询清空/切换/退出时）；默认无操作。
     fn cancel_instant(&self) {}

@@ -3137,8 +3137,6 @@ dependencies = [
 [[package]]
 name = "gpui-fast-linux"
 version = "0.1.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdf78290e51db6ea03940888af6cca2e1c0075a32637a369d9a43cfd2c486100"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_unix 0.22.1",
@@ -7811,7 +7809,12 @@ dependencies = [
 name = "runba-clipboard-native"
 version = "0.1.0"
 dependencies = [
+ "arboard",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]
@@ -7833,6 +7836,7 @@ dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "clipboard-win",
+ "ed25519-dalek",
  "embed-resource",
  "futures",
  "getrandom 0.3.4",
@@ -7850,6 +7854,7 @@ dependencies = [
  "runba-contracts",
  "runba-infrastructure",
  "runba-launcher-view",
+ "runba-market-signature",
  "runba-nsh-runtime",
  "runba-platform",
  "runba-plugin-center",
@@ -7860,9 +7865,13 @@ dependencies = [
  "runba-search",
  "runba-settings-view",
  "runba-ui",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
+ "ureq",
+ "url",
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
@@ -7890,11 +7899,13 @@ dependencies = [
  "embed-resource",
  "gpui-kit",
  "image",
+ "raw-window-handle",
  "runba-contracts",
  "runba-platform",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]
@@ -7954,6 +7965,7 @@ dependencies = [
  "async-io",
  "futures",
  "ksni",
+ "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "runba-application",

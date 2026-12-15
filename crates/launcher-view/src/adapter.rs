@@ -24,6 +24,8 @@ use crate::controller::LauncherOptions;
 use crate::model::LauncherData;
 use crate::theme::{MAX_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT};
 use crate::view::LauncherView;
+#[cfg(target_os = "linux")]
+use crate::window::focus_launcher_window;
 use crate::window::{logical_bounds_from_physical, open_view_window};
 
 /// 桥接队列中的主线程意图；所有尺寸使用平台侧物理像素放置结果。
@@ -257,12 +259,15 @@ pub struct GpuiLauncherDriver {
 
 impl GpuiLauncherDriver {
     /// 在 GPUI 应用上下文内创建驱动与视图实体；视图此时不绘制任何窗口。
+    ///
+    /// 新会话启动时清空进程级宿主动作队列，避免上一个会话尚未消费的反馈或上下文串入。
     pub fn new(
         bridge: LauncherUiBridge,
         data: LauncherData,
         options: LauncherOptions,
         cx: &mut App,
     ) -> Self {
+        crate::host_ui::clear_host_ui_updates();
         let view = cx.new(|cx| LauncherView::new(data, options, cx));
         Self {
             bridge,
@@ -298,6 +303,9 @@ impl GpuiLauncherDriver {
     /// 打开窗口是异步 GPUI 任务，因此该方法为 `async`；调用方 `await` 后再回到平台轮询。
     /// `Relocate` 无法原地移动 GPUI 窗口时先移除再以 `focus=false` 重新创建，不抢用户焦点。
     pub async fn tick(&mut self, cx: &mut AsyncApp) {
+        // 只有命令处理前后都保持可见的窗口才接收后台剪贴板结果；隐藏后重新显示
+        // 不能把隐藏期间产生的旧反馈/敏感上下文补交给新界面。
+        let visible_before_commands = self.window.is_some();
         let commands = self.bridge.take_commands();
         for command in commands {
             match command {
@@ -306,12 +314,17 @@ impl GpuiLauncherDriver {
                     self.apply_max_height(cx, &placement);
                     if self.window.is_some() {
                         if let Some(handle) = self.window {
-                            let _ = cx.update(|app| {
-                                handle.update(app, |view, window, cx| {
-                                    window.activate_window();
-                                    window.focus(view.focus_handle(), cx);
-                                })
-                            });
+                            #[cfg(target_os = "linux")]
+                            Self::ensure_linux_focus(handle, cx).await;
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                let _ = cx.update(|app| {
+                                    handle.update(app, |view, window, cx| {
+                                        window.activate_window();
+                                        window.focus(view.focus_handle(), cx);
+                                    })
+                                });
+                            }
                         }
                     } else {
                         self.open_window(cx, placement, true).await;
@@ -342,6 +355,42 @@ impl GpuiLauncherDriver {
             cx.update(|app| {
                 self.view.update(app, |view, cx| {
                     view.set_hide_shortcut(shortcut, cx);
+                });
+            });
+        }
+        // 后台剪贴板/快捷键动作只把纯数据排入队列；在此回到 GPUI 主线程应用。
+        // 隐藏/刚显示时先丢弃队列并取消待粘贴，防止过时或敏感内容落到新上下文。
+        let visible_after_commands = self.window.is_some();
+        if visible_before_commands && visible_after_commands {
+            let host_updates = crate::host_ui::take_host_ui_updates();
+            if !host_updates.is_empty() {
+                cx.update(|app| {
+                    self.view.update(app, |view, cx| {
+                        for update in host_updates {
+                            match update {
+                                crate::host_ui::HostUiUpdate::PasteSucceeded {
+                                    token,
+                                    context,
+                                    feedback,
+                                } => {
+                                    view.apply_paste_success(token, context, feedback, cx);
+                                }
+                                crate::host_ui::HostUiUpdate::PasteFailed { token, feedback } => {
+                                    view.apply_paste_failure(token, feedback, cx);
+                                }
+                                crate::host_ui::HostUiUpdate::Feedback(feedback) => {
+                                    view.apply_feedback(feedback, cx);
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        } else {
+            crate::host_ui::clear_host_ui_updates();
+            cx.update(|app| {
+                self.view.update(app, |view, _cx| {
+                    view.cancel_pending_host_ui_actions();
                 });
             });
         }
@@ -393,11 +442,16 @@ impl GpuiLauncherDriver {
         match open_view_window(cx, self.view.clone(), bounds, true, focus, false).await {
             Ok(handle) => {
                 if focus {
-                    let _ = cx.update(|app| {
-                        handle.update(app, |view, window, cx| {
-                            window.focus(view.focus_handle(), cx);
-                        })
-                    });
+                    #[cfg(target_os = "linux")]
+                    Self::ensure_linux_focus(handle, cx).await;
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = cx.update(|app| {
+                            handle.update(app, |view, window, cx| {
+                                window.focus(view.focus_handle(), cx);
+                            })
+                        });
+                    }
                 }
                 self.window = Some(handle);
             }
@@ -405,6 +459,39 @@ impl GpuiLauncherDriver {
                 self.last_error = Some(error);
                 self.window = None;
                 self.bridge.report_open_failure();
+            }
+        }
+    }
+
+    /// Linux 窗口显示后完成 GPUI 内部聚焦并重试原生 X11 `SetInputFocus`。
+    ///
+    /// GPUI 在 X11 上将 `WindowKind::PopUp` 设为 override-redirect，Openbox 不把
+    /// 它作为活动窗口管理，因此仅调用 `focus()`/`activate_window()` 不会让 X 输入
+    /// 焦点落到启动器。这里在窗口创建（或已存在窗口重新显示）后立即尝试原生取焦；
+    /// 映射尚未完成时按 8ms 间隔最多重试 25 次，Wayland 句柄首次即成功不重试。
+    /// 仅 Linux 分支存在此逻辑，Windows/macOS 保持原有激活路径不变。
+    #[cfg(target_os = "linux")]
+    async fn ensure_linux_focus(handle: WindowHandle<LauncherView>, cx: &mut AsyncApp) {
+        use std::time::Duration;
+
+        for attempt in 0..25u8 {
+            let result = cx.update(|app| {
+                handle.update(app, |view, window, cx| {
+                    if attempt == 0 {
+                        window.activate_window();
+                    }
+                    window.focus(view.focus_handle(), cx);
+                    focus_launcher_window(window)
+                })
+            });
+            match result {
+                Ok(Ok(())) => return,
+                _ if attempt < 24 => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(8))
+                        .await;
+                }
+                _ => return,
             }
         }
     }

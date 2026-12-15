@@ -1,59 +1,102 @@
 // @author kongweiguang
 
-//! P20k 自动粘贴适配器。
+//! P20k 自动粘贴适配器与 P25c 原前台目标校验。
 //!
-//! 自动粘贴只在存在明确、非 Runba 自身的前台交互目标时执行；没有目标、目标切换
-//! 或平台输入发送失败时返回错误，由 P20h 历史服务按既定契约退回复制回执，绝不把
-//! 失败伪装成粘贴成功。构造与 `available` 均不发送任何输入，只有 `paste` 才转交
-//! 平台驱动执行一次按键序列。
+//! 自动粘贴只在宿主于启动器获得焦点前显式捕获过原前台交互目标、且粘贴时目标仍
+//! 有效并确认为当前前台窗口时才执行；没有目标、目标失效、目标切换或平台输入发送
+//! 失败都会返回错误，由 P20h 历史服务按既定契约退回复制并给出反馈，绝不把失败伪装
+//! 成粘贴成功，也绝不向不确定窗口投递按键。构造、`available` 与目标校验均不发送
+//! 任何输入；只有 `paste` 才转交平台驱动执行一次按键序列。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use runba_clipboard_native::{
     InteractiveTarget, NativeError, NativeErrorKind, foreground_interactive_target, send_paste_to,
+    validate_interactive_target,
 };
 use runba_contracts::ErrorCode;
 use runba_nsh_runtime::{HostServiceError, HostServiceResult};
 use runba_plugin_host::{ClipboardAutoPasteBackend, HostAccessContext};
 
+/// 宿主最近一次在启动器显示前捕获的原前台交互目标。
+///
+/// 目标只保留内存中的句柄与进程/线程标识用于粘贴前复核，不写日志、不持久化、
+/// 不暴露给插件；宿主在启动器隐藏、退出或重新捕获时覆盖/清除。
+static CAPTURED_TARGET: Mutex<Option<InteractiveTarget>> = Mutex::new(None);
+
+/// 记录宿主在启动器取得前台前捕获的原前台目标；返回是否捕获到明确目标。
+///
+/// 必须由桌面运行时在启动器显示/激活之前调用；若调用时前台已是 Runba 自身或
+/// 桌面壳，平台查询返回 None 并清除旧目标，避免复用过期窗口误投递。
+pub(crate) fn capture_previous_paste_target() -> bool {
+    let target = foreground_interactive_target();
+    *lock_target() = target;
+    target.is_some()
+}
+
+/// 清除已捕获的原前台目标；启动器隐藏、退出或目标已消费后由宿主调用。
+pub(crate) fn clear_previous_paste_target() {
+    *lock_target() = None;
+}
+
+/// 安全获取目标锁；锁中毒时恢复内部状态，避免一次 panic 永久禁用自动粘贴。
+fn lock_target() -> MutexGuard<'static, Option<InteractiveTarget>> {
+    CAPTURED_TARGET
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 自动粘贴平台驱动端口；测试可注入假目标并记录是否尝试发送输入。
 pub trait AutoPasteDriver: Send + Sync {
-    /// 查询当前明确可用的前景交互目标；不得触发输入、弹窗或修改焦点。
-    fn interactive_target(&self) -> Option<InteractiveTarget>;
+    /// 查询宿主显式捕获的原前台交互目标；不得读取当前前台或发送输入。
+    fn captured_target(&self) -> Option<InteractiveTarget>;
 
-    /// 向已捕获目标发送一次粘贴按键；实现方发送前应再次核对目标未变化。
+    /// 只读校验捕获的目标仍是明确的交互窗口，不要求它此刻已经在前台。
+    fn target_is_valid(&self, target: InteractiveTarget) -> bool;
+
+    /// 复核目标仍是当前明确前台窗口后发送一次粘贴按键；失败返回稳定错误。
     fn send_paste(&self, target: InteractiveTarget) -> Result<(), NativeError>;
 }
 
-/// 生产平台驱动：包装平台隔离层的只读目标查询与受控 Ctrl+V。
+/// 生产平台驱动：只读取显式捕获目标、只读校验窗口状态并转交受控粘贴。
 struct SystemAutoPasteDriver;
 
 impl AutoPasteDriver for SystemAutoPasteDriver {
-    /// 只读查询前台窗口，不发送输入。
-    fn interactive_target(&self) -> Option<InteractiveTarget> {
-        foreground_interactive_target()
+    /// 返回宿主捕获的原前台目标，不查询当前前台，避免把 Runba 自身当目标。
+    fn captured_target(&self) -> Option<InteractiveTarget> {
+        *lock_target()
     }
 
-    /// 发送前由平台隔离层核对目标仍是同一前台窗口，失败返回稳定错误。
+    /// 只读校验窗口仍存在且属于原进程/线程，不发送输入或改变焦点。
+    fn target_is_valid(&self, target: InteractiveTarget) -> bool {
+        validate_interactive_target(target)
+    }
+
+    /// 发送前确认捕获目标未被替换，再交由平台隔离层复核当前前台并发送一次粘贴。
     fn send_paste(&self, target: InteractiveTarget) -> Result<(), NativeError> {
+        if self.captured_target() != Some(target) {
+            return Err(NativeError::unavailable(
+                "原自动粘贴目标已更新，取消自动粘贴并退回复制",
+            ));
+        }
         send_paste_to(target)
     }
 }
 
-/// Windows 自动粘贴后端（非 Windows 平台在 `available` 返回 false 并退回复制）。
+/// Windows/非 Windows 自动粘贴后端；非 Windows 平台因目标端口返回不可用而退回复制。
 pub struct NativeClipboardAutoPasteBackend {
     driver: Arc<dyn AutoPasteDriver>,
 }
 
 impl std::fmt::Debug for NativeClipboardAutoPasteBackend {
-    /// 仅输出适配器类型，不暴露前台窗口或进程标识。
+    /// 仅输出适配器类型，不暴露前台窗口、进程标识或捕获目标。
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("NativeClipboardAutoPasteBackend")
     }
 }
 
 impl NativeClipboardAutoPasteBackend {
-    /// 构造生产自动粘贴适配器；构造阶段不检查真实前台窗口。
+    /// 构造生产自动粘贴适配器；构造阶段不检查真实前台窗口或捕获目标。
     pub fn new() -> Self {
         Self {
             driver: Arc::new(SystemAutoPasteDriver),
@@ -75,20 +118,29 @@ impl Default for NativeClipboardAutoPasteBackend {
 }
 
 impl ClipboardAutoPasteBackend for NativeClipboardAutoPasteBackend {
-    /// 只有存在明确前台交互目标时才报告自动粘贴可用，不触发任何输入。
+    /// 只有捕获到仍有效的原前台交互目标时才报告自动粘贴可用；不读取当前前台。
     fn available(&self) -> bool {
-        self.driver.interactive_target().is_some()
+        let Some(target) = self.driver.captured_target() else {
+            return false;
+        };
+        self.driver.target_is_valid(target)
     }
 
-    /// 复核调用上下文后向明确目标发送粘贴；失败返回错误供 P20h 退回复制。
+    /// 复核上下文与捕获目标有效性后向明确目标发送粘贴；任何不确定状态失败并退回复制。
     fn paste(&self, context: &HostAccessContext) -> HostServiceResult<()> {
         ensure_paste_context(context)?;
-        let target = self.driver.interactive_target().ok_or_else(|| {
+        let target = self.driver.captured_target().ok_or_else(|| {
             HostServiceError::new(
                 ErrorCode::Unavailable,
                 "当前没有明确的自动粘贴目标，已退回复制",
             )
         })?;
+        if !self.driver.target_is_valid(target) {
+            return Err(HostServiceError::new(
+                ErrorCode::Unavailable,
+                "原自动粘贴目标已失效或不再明确，已退回复制",
+            ));
+        }
         self.driver.send_paste(target).map_err(map_native_error)
     }
 }
@@ -120,49 +172,103 @@ fn map_native_error(error: NativeError) -> HostServiceError {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
 
     use super::*;
 
-    /// 内存自动粘贴驱动：测试显式设置目标与发送结果，不读取真实前台窗口。
+    /// 内存自动粘贴驱动：显式设置捕获目标与校验结果，不读取真实前台窗口。
     struct FakePasteDriver {
-        target: std::sync::Mutex<Option<InteractiveTarget>>,
-        sent: std::sync::Mutex<Vec<InteractiveTarget>>,
-        fail: std::sync::atomic::AtomicBool,
-        target_queries: std::sync::atomic::AtomicUsize,
+        state: Mutex<FakeDriverState>,
+    }
+
+    #[derive(Default)]
+    struct FakeDriverState {
+        target: Option<InteractiveTarget>,
+        target_valid: bool,
+        fail_send: bool,
+        sent: Vec<InteractiveTarget>,
+        target_queries: usize,
+        validity_queries: usize,
     }
 
     impl FakePasteDriver {
-        /// 创建默认无可粘贴目标的替身。
+        /// 创建默认无捕获目标、默认无效的替身。
         fn new() -> Self {
             Self {
-                target: std::sync::Mutex::new(None),
-                sent: std::sync::Mutex::new(Vec::new()),
-                fail: std::sync::atomic::AtomicBool::new(false),
-                target_queries: std::sync::atomic::AtomicUsize::new(0),
+                state: Mutex::new(FakeDriverState::default()),
             }
+        }
+
+        /// 设置捕获目标与只读校验结果。
+        fn set_target(&self, target: Option<InteractiveTarget>, valid: bool) {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.target = target;
+            state.target_valid = valid;
+        }
+
+        /// 切换发送失败结果，验证失败映射而不会伪报粘贴成功。
+        fn set_fail_send(&self, fail: bool) {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .fail_send = fail;
+        }
+
+        /// 读取测试记录的目标查询与校验次数。
+        fn counts(&self) -> (usize, usize) {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.target_queries, state.validity_queries)
+        }
+
+        /// 读取实际发送过的目标副本。
+        fn sent(&self) -> Vec<InteractiveTarget> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .sent
+                .clone()
         }
     }
 
     impl AutoPasteDriver for FakePasteDriver {
-        /// 记录目标查询并返回预置目标。
-        fn interactive_target(&self) -> Option<InteractiveTarget> {
-            self.target_queries.fetch_add(1, Ordering::SeqCst);
-            *self
-                .target
+        /// 记录目标查询并返回测试设定的捕获目标。
+        fn captured_target(&self) -> Option<InteractiveTarget> {
+            let mut state = self
+                .state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.target_queries += 1;
+            state.target
         }
 
-        /// 记录发送目标；可按开关模拟按键失败。
-        fn send_paste(&self, target: InteractiveTarget) -> Result<(), NativeError> {
-            self.sent
+        /// 记录只读校验并返回预设有效性。
+        fn target_is_valid(&self, _target: InteractiveTarget) -> bool {
+            let mut state = self
+                .state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(target);
-            if self.fail.load(Ordering::SeqCst) {
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.validity_queries += 1;
+            state.target_valid
+        }
+
+        /// 仅在目标仍与捕获值一致且预置允许时记录发送，绝不触碰真实输入。
+        fn send_paste(&self, target: InteractiveTarget) -> Result<(), NativeError> {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.target != Some(target) {
+                return Err(NativeError::unavailable("测试目标已切换"));
+            }
+            if state.fail_send {
                 return Err(NativeError::unavailable("测试输入失败"));
             }
+            state.sent.push(target);
             Ok(())
         }
     }
@@ -190,60 +296,83 @@ mod tests {
         )
     }
 
-    /// 没有明确目标时可用性为 false，paste 明确失败且不调用发送。
+    /// 没有捕获目标时可用性为 false，paste 明确失败且不调用发送。
     #[test]
-    fn no_interactive_target_falls_back_without_input() {
+    fn no_captured_target_falls_back_without_input() {
         let (backend, driver) = fake_backend();
         assert!(!backend.available());
         let context = test_context();
         let error = backend.paste(&context).expect_err("无目标必须拒绝自动粘贴");
         assert_eq!(error.code, ErrorCode::Unavailable);
-        assert!(driver.sent.lock().unwrap().is_empty());
+        assert!(driver.sent().is_empty());
     }
 
-    /// 目标存在只执行一次发送；发送失败映射为稳定错误便于服务退回复制。
+    /// 目标失效时即使存在捕获值也不可用，paste 在发送前拒绝。
     #[test]
-    fn target_is_checked_and_sent_once_or_fails_cleanly() {
+    fn invalid_captured_target_falls_back_without_input() {
         let (backend, driver) = fake_backend();
         let target = InteractiveTarget {
             window: 11,
             process_id: 22,
             thread_id: 33,
         };
-        *driver.target.lock().unwrap() = Some(target);
-        assert!(backend.available());
+        driver.set_target(Some(target), false);
+        assert!(!backend.available());
         let context = test_context();
-        backend.paste(&context).expect("目标存在时应调用驱动");
-        assert_eq!(*driver.sent.lock().unwrap(), vec![target]);
-        assert!(
-            driver.target_queries.load(Ordering::SeqCst) >= 2,
-            "可用性检查与粘贴前都应查询目标"
-        );
-
-        driver.fail.store(true, Ordering::SeqCst);
-        let error = backend.paste(&context).expect_err("发送失败必须返回错误");
+        let error = backend
+            .paste(&context)
+            .expect_err("失效目标必须拒绝自动粘贴");
         assert_eq!(error.code, ErrorCode::Unavailable);
-        assert_eq!(driver.sent.lock().unwrap().len(), 2);
+        assert!(driver.sent().is_empty());
     }
 
-    /// 空壳上下文必须在查询目标与发送输入前被拒绝。
+    /// 目标有效时只执行一次发送；发送失败映射为稳定错误便于服务退回复制。
+    #[test]
+    fn captured_target_is_validated_and_sent_once_or_fails_cleanly() {
+        let (backend, driver) = fake_backend();
+        let target = InteractiveTarget {
+            window: 11,
+            process_id: 22,
+            thread_id: 33,
+        };
+        driver.set_target(Some(target), true);
+        assert!(backend.available());
+        let context = test_context();
+        backend.paste(&context).expect("目标有效时应调用驱动");
+        assert_eq!(driver.sent(), vec![target]);
+        let (target_queries, validity_queries) = driver.counts();
+        assert!(
+            target_queries >= 2 && validity_queries >= 2,
+            "可用性检查与粘贴前都应复核捕获目标"
+        );
+
+        driver.set_fail_send(true);
+        let error = backend.paste(&context).expect_err("发送失败必须返回错误");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(driver.sent(), vec![target], "失败发送不得记录成功目标");
+    }
+
+    /// 空壳上下文必须在查询捕获目标与发送输入前被拒绝。
     #[test]
     fn invalid_context_is_rejected_before_target_or_input() {
         let (backend, driver) = fake_backend();
-        *driver.target.lock().unwrap() = Some(InteractiveTarget {
-            window: 1,
-            process_id: 2,
-            thread_id: 3,
-        });
+        driver.set_target(
+            Some(InteractiveTarget {
+                window: 1,
+                process_id: 2,
+                thread_id: 3,
+            }),
+            true,
+        );
         let mut context = test_context();
         context.plugin_id.clear();
         let error = backend.paste(&context).expect_err("无效上下文必须拒绝");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
-        assert!(driver.sent.lock().unwrap().is_empty());
+        assert!(driver.sent().is_empty());
         assert_eq!(
-            driver.target_queries.load(Ordering::SeqCst),
-            0,
-            "上下文校验失败时不应查询真实目标"
+            driver.counts(),
+            (0, 0),
+            "上下文校验失败时不应查询目标或校验窗口"
         );
     }
 }

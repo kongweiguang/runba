@@ -21,7 +21,7 @@ use runba_plugin_host::{
     ClipboardHistoryEventSource, ClipboardHistoryHostConfig, ClipboardHistoryImage,
     ClipboardHistoryKeyService, ClipboardHistoryKeyStatus, ClipboardImage, ClipboardSystemEvent,
     CommandRequest, HostAccessContext, HostServiceBindings, PluginHostConfig, PluginHostEngine,
-    RoutedCommand,
+    RoutedCommand, UnsupportedClipboardBackend,
 };
 use serde_json::{Value, json};
 
@@ -1219,6 +1219,12 @@ fn clipboard_history_capture_ops_limits_and_system_events() {
     );
     assert_eq!(paste_failed["mode"], json!("copied"));
     assert_eq!(paste_failed["fallback"], json!(true));
+    assert!(
+        paste_failed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("已复制到剪贴板")),
+        "自动粘贴失败必须给出复制回退反馈"
+    );
     assert_eq!(rig.paste.calls(), 2);
     let status = history_ok(&engine, &session, &mut seq, "status", json!({}));
     assert_eq!(status["autoPasteAvailable"], json!(true));
@@ -1400,6 +1406,31 @@ fn clipboard_history_capture_ops_limits_and_system_events() {
     let cleanup = engine.shutdown();
     assert!(cleanup.is_clean());
     assert!(!rig.source.started());
+}
+
+/// 显式用户粘贴端口默认拒绝，未注入平台实现时不会误触真实系统剪贴板。
+#[test]
+fn clipboard_explicit_paste_port_defaults_to_unsupported() {
+    let backend = UnsupportedClipboardBackend;
+    let context = HostAccessContext {
+        plugin_id: "dev.runba.p25c.port".to_owned(),
+        plugin_version: "1.0.0".to_owned(),
+        command_id: "paste-text".to_owned(),
+        request_id: "request-port".to_owned(),
+        instance_id: "instance-port".to_owned(),
+        generation: 1,
+        data_dir: PathBuf::from("runba-test-placeholder"),
+        dark: false,
+    };
+    let error = backend
+        .read_for_paste(&context)
+        .expect_err("默认端口必须拒绝显式粘贴读取");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert!(
+        error.message.contains("clipboard.paste"),
+        "默认拒绝必须指出 clipboard.paste：{}",
+        error.message
+    );
 }
 
 /// 测试系统密钥可用时密文持久化与重载、无密钥仅会话提示、既有密文不被覆盖及损坏保护。

@@ -18,6 +18,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Globalization",
+    "Win32_Media",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
@@ -41,12 +42,17 @@ futures.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = { version = "=0.26.1", default-features = false }
+# P23n：MainThreadMarker 直接来自 objc2，AppKit 探测需要 NSScreen/NSWorkspace 特性。
+objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "std",
     "NSApplication",
     "NSResponder",
     "NSEvent",
     "NSRunningApplication",
+    "NSScreen",
+    "NSWorkspace",
+    "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "std",

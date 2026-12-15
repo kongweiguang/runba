@@ -21,6 +21,7 @@
 
 pub mod error;
 pub mod i18n;
+pub mod intent;
 pub mod model;
 pub mod ports;
 pub mod service;
@@ -30,6 +31,11 @@ pub mod window;
 
 pub use error::{RollbackStatus, SettingsError, SettingsErrorKind};
 pub use i18n::{Lang, resolve_language, tr};
+pub use intent::{
+    ShortcutSetupRequest, clear_shortcut_setup_requests, has_pending_settings_window_focus_request,
+    has_pending_shortcut_setup_requests, request_settings_window_focus, request_shortcut_setup,
+    take_settings_window_focus_request, take_shortcut_setup_requests,
+};
 pub use model::{
     AliasBinding, AppearanceSettings, CommandTarget, CustomAction, CustomEntry, CustomSettings,
     FontSize, GeneralSettings, IconDensity, ItemShortcut, LAUNCHER_STATE_KEY, LanguageSetting,
@@ -41,12 +47,14 @@ pub use model::{
     search_command_targets, sha256_hex, shortcut_from_key_parts, state_digest, validate_state,
     web_search_url,
 };
-pub use ports::{HostReadback, MemoryHostPort, PortError, SettingsHostPort, ShortcutReadback};
+pub use ports::{
+    HostReadback, HostSessionId, MemoryHostPort, PortError, SettingsHostPort, ShortcutReadback,
+};
 pub use service::{
     ApplyOutcome, ConfigOutcome, ExportedFile, HistoryClearReport, PermissionRowView,
     PluginDataClearReport, PluginPermissionOutcome, PluginPermissionView, SettingsEvent,
-    SettingsInitial, SettingsService, block_on_handle, recover_database_with_backup,
-    reset_database_preserving, restore_database_backup,
+    SettingsHostEffect, SettingsInitial, SettingsService, block_on_handle,
+    recover_database_with_backup, reset_database_preserving, restore_database_backup,
 };
 pub use view::{
     ADD_BUTTON_WIDTH, BANNER_GAP, BANNER_HEIGHT, BUTTON_HEIGHT, CAPTURE_BUTTON_WIDTH,

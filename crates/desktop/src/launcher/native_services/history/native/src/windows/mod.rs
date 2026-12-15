@@ -8,4 +8,4 @@ mod monitor;
 mod paste;
 
 pub use monitor::ClipboardMonitor;
-pub use paste::{foreground_interactive_target, send_paste_to};
+pub use paste::{foreground_interactive_target, send_paste_to, validate_interactive_target};

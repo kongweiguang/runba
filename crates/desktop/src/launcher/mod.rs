@@ -19,6 +19,7 @@ mod state;
 mod system;
 #[cfg(unix)]
 mod unix_platform;
+mod update;
 
 pub use integration::{
     HostAction, InstantCallback, NoPlugins, PluginCallCallback, PluginCallResult, PluginCommand,
@@ -28,7 +29,7 @@ pub use panel::{PanelHost, PanelOpenOptions};
 pub use plugins::LivePlugins;
 pub use runtime::{
     LauncherRunOutcome, LauncherRuntime, LauncherShutdown, LauncherStartOptions, LauncherTick,
-    run_gui_session,
+    run_gui_session, run_gui_session_with_shortcut_priority,
 };
 pub use settings_host::DesktopSettingsHost;
 pub use state::{

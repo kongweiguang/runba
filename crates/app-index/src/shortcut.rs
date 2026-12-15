@@ -548,7 +548,9 @@ pub(crate) fn scan_shortcut_root(root: &SourceRoot, vars: &BTreeMap<String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LnkSpec, TestEnv, build_lnk};
+    #[cfg(windows)]
+    use crate::test_support::TestEnv;
+    use crate::test_support::{LnkSpec, build_lnk};
 
     /// 解析最小快捷方式二进制：LinkInfo Unicode 目标、参数、工作目录和图标
     /// 位置都应正确读出，损坏或截断输入必须拒绝而不是产生半截目标。

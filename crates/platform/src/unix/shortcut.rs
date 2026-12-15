@@ -260,11 +260,52 @@ impl Key {
 }
 
 /// 已解析并规范化的快捷键规格。
+#[derive(Debug, Clone)]
 pub(crate) struct ShortcutSpec {
     pub(crate) modifiers: Modifiers,
     pub(crate) key: Key,
     pub(crate) display: String,
     pub(crate) canonical: String,
+}
+
+impl ShortcutSpec {
+    /// 转换为共享设置模型使用的规范写法（Ctrl/Alt/Shift/Win 顺序）；
+    /// 不直接用平台显示名，避免 macOS 的 Option/Command 或 Linux 的 Super 导致设置回读不一致。
+    pub(crate) fn shared_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.modifiers.ctrl {
+            parts.push("Ctrl".to_owned());
+        }
+        if self.modifiers.alt {
+            parts.push("Alt".to_owned());
+        }
+        if self.modifiers.shift {
+            parts.push("Shift".to_owned());
+        }
+        if self.modifiers.super_key {
+            parts.push("Win".to_owned());
+        }
+        parts.push(self.key.display_name());
+        parts.join("+")
+    }
+}
+
+impl ShortcutStatus {
+    /// 返回共享设置模型可直接比对的请求快捷键标签；无法解析时保留原值以免丢失诊断信息。
+    pub fn shared_requested_label(&self) -> String {
+        parse_spec(&self.requested, self.session)
+            .map(|spec| spec.shared_label())
+            .unwrap_or_else(|_| self.requested.clone())
+    }
+
+    /// 返回当前实际生效快捷键的共享规范标签；未注册时返回 None，避免把请求值冒充生效值。
+    pub fn shared_active_label(&self) -> Option<String> {
+        self.native_shortcut.as_ref().map(|raw| {
+            parse_spec(raw, self.session)
+                .map(|spec| spec.shared_label())
+                .unwrap_or_else(|_| raw.clone())
+        })
+    }
 }
 
 /// 查询当前会话的快捷键状态与降级引导。
@@ -275,23 +316,40 @@ pub fn shortcut_status(shortcut: &str) -> Result<ShortcutStatus, String> {
     shortcut_status_for(shortcut, detect_session())
 }
 
-/// 指定会话类型的快捷键状态入口，供会话启动与离线测试共用。
+/// 指定会话类型的快捷键状态入口；显式查询可执行只读系统探测，主线程会话启动不走这里。
 pub(crate) fn shortcut_status_for(
     shortcut: &str,
     session: DesktopSession,
 ) -> Result<ShortcutStatus, String> {
     let spec = parse_spec(shortcut, session)?;
-    Ok(status_from_spec(&spec, session))
+    Ok(status_from_spec_inner(&spec, session, true))
 }
 
-/// 基于已解析快捷键生成状态；会话在启动原生注册前复用同一预检结果。
+/// 基于已解析快捷键生成不启动外部探测进程的状态。
+///
+/// 会话在启动原生注册前复用该状态；macOS 的 `defaults`、Linux 的 `gsettings` 与
+/// Wayland `gdbus` 探测均在主线程之外不可用，因此这里保持纯计算，真实冲突与
+/// Portal 结果由原生注册/后台线程回写 `ShortcutStatus`，避免阻塞主线程与 IPC。
 pub(crate) fn status_from_spec(spec: &ShortcutSpec, session: DesktopSession) -> ShortcutStatus {
-    let conflict = match session {
-        DesktopSession::MacOs => detect_macos_conflict(spec),
-        DesktopSession::X11 | DesktopSession::Wayland => detect_linux_conflict(spec),
-        DesktopSession::Unknown => None,
+    status_from_spec_inner(spec, session, false)
+}
+
+/// 组装快捷键状态；仅显式 `shortcut_status` 查询允许执行外部只读探测。
+fn status_from_spec_inner(
+    spec: &ShortcutSpec,
+    session: DesktopSession,
+    probe_external: bool,
+) -> ShortcutStatus {
+    let conflict = if probe_external {
+        match session {
+            DesktopSession::MacOs => detect_macos_conflict(spec),
+            DesktopSession::X11 | DesktopSession::Wayland => detect_linux_conflict(spec),
+            DesktopSession::Unknown => None,
+        }
+    } else {
+        None
     };
-    let portal = if session == DesktopSession::Wayland {
+    let portal = if probe_external && session == DesktopSession::Wayland {
         Some(match probe_wayland_portal() {
             Ok(true) => PortalStatus {
                 available: true,
@@ -439,10 +497,6 @@ fn build_instructions(
                 "macOS 原生全局热键未在本模块注册；请在系统设置/快捷指令中为命令 runba toggle 绑定 {}。",
                 spec.display
             ));
-            lines.push(
-                "菜单栏状态项由 P09 或后续原生依赖接入；当前 IPC 支持 runba toggle 与 runba quit。"
-                    .to_owned(),
-            );
         }
         DesktopSession::Wayland => {
             if let Some(portal) = portal {
@@ -992,5 +1046,37 @@ org.gnome.desktop.wm.keybindings close ['<Alt>F4']
                 .any(|line| line.contains("runba toggle"))
         );
         assert!(status.portal.is_none());
+    }
+
+    /// 会话启动状态不得借道外部探测进程；冲突留给原生注册和 Portal 后台线程回写。
+    #[test]
+    fn offline_startup_status_skips_external_probes() {
+        let mac_spec = parse_spec("Command+Space", DesktopSession::MacOs).expect("mac 快捷键");
+        let mac_status = status_from_spec(&mac_spec, DesktopSession::MacOs);
+        assert!(mac_status.conflict.is_none());
+        assert!(mac_status.portal.is_none());
+
+        let wayland_spec =
+            parse_spec("Alt+Space", DesktopSession::Wayland).expect("Wayland 快捷键");
+        let wayland_status = status_from_spec(&wayland_spec, DesktopSession::Wayland);
+        assert!(wayland_status.conflict.is_none());
+        assert!(wayland_status.portal.is_none());
+    }
+
+    /// 平台显示名回读为共享设置规范写法：macOS Option/Command 与 Linux Super 均不得外泄。
+    #[test]
+    fn shared_shortcut_labels_match_settings_model() {
+        let mac_alt = parse_spec("Alt+Space", DesktopSession::MacOs).expect("mac Option");
+        let mac_status = status_from_spec(&mac_alt, DesktopSession::MacOs);
+        assert_eq!(mac_status.requested, "Option+Space");
+        assert_eq!(mac_status.shared_requested_label(), "Alt+Space");
+        let linux_super = parse_spec("Super+Shift+K", DesktopSession::X11).expect("Linux Super");
+        let status = status_from_spec(&linux_super, DesktopSession::X11);
+        assert_eq!(status.requested, "Shift+Super+K");
+        assert_eq!(status.shared_requested_label(), "Shift+Win+K");
+        let mut active = status.clone();
+        active.native_registration = true;
+        active.native_shortcut = Some("Shift+Super+K".to_owned());
+        assert_eq!(active.shared_active_label().as_deref(), Some("Shift+Win+K"));
     }
 }

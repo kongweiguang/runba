@@ -4,6 +4,8 @@
 //!
 //! 只在 P17h 服务栈核验 `clipboard.read`/`clipboard.write` 权限后处理单次调用：
 //! 不注册剪贴板监听、不轮询、不保留历史，相关持续监听与历史服务由 P20 负责。
+//! 显式用户粘贴读取（`read_for_paste`）同样只在主窗口用户主动触发时执行一次，
+//! 按文件列表 → 文本 → 图片优先级返回有界快照，不读取或写入历史与日志。
 //! 敏感标记原样传给平台层：Windows 写入系统剪贴板历史/云同步排除格式，macOS
 //! 写入 `org.nspasteboard.ConcealedType`，Linux/X11 写入
 //! `x-kde-passwordManagerHint=secret`；平台是否遵守属于系统与第三方剪贴板管理器
@@ -11,12 +13,15 @@
 
 use std::borrow::Cow;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use runba_contracts::ErrorCode;
 use runba_nsh_runtime::{HostServiceError, HostServiceResult};
-use runba_plugin_host::{ClipboardBackend, ClipboardFile, ClipboardImage, HostAccessContext};
+use runba_plugin_host::{
+    ClipboardBackend, ClipboardFile, ClipboardHistoryContent, ClipboardHistoryImage,
+    ClipboardImage, HostAccessContext,
+};
 
 use super::ensure_context;
 
@@ -30,6 +35,10 @@ const MAX_CLIPBOARD_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
 const MAX_CLIPBOARD_FILES: usize = 100;
 /// 单个文件路径允许的最大 UTF-8 字节数，防止异常长路径传给平台 API。
 const MAX_CLIPBOARD_PATH_BYTES: usize = 32_768;
+/// 显式粘贴文本上限，与主窗口 `MAX_LAUNCHER_CLIPBOARD_BYTES` 及 v1 文本上限一致。
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+/// 文件展示名最大字符数，与 P20h 列表展示上限保持一致。
+const MAX_CLIPBOARD_FILE_NAME_CHARS: usize = 256;
 
 /// 已解码为 RGBA8 的剪贴板图片载荷。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +55,8 @@ pub(crate) struct DecodedClipboardImage {
 pub(crate) trait ClipboardOps: Send + Sync {
     /// 读取当前系统剪贴板文本；仅在已授权且显式调用时执行一次。
     fn read_text(&self) -> HostServiceResult<Option<String>>;
+    /// 显式用户粘贴读取一次有界快照；构造/普通搜索不会调用，不保留副本。
+    fn read_for_paste(&self) -> HostServiceResult<Option<ClipboardHistoryContent>>;
     /// 写入文本并把敏感标记交给平台实现。
     fn write_text(&self, text: &str, sensitive: bool) -> HostServiceResult<()>;
     /// 写入已校验并解码的图片并传递敏感标记。
@@ -73,6 +84,15 @@ impl ClipboardBackend for NativeClipboard {
     fn read_text(&self, context: &HostAccessContext) -> HostServiceResult<Option<String>> {
         ensure_context(context)?;
         self.ops.read_text()
+    }
+
+    /// 显式用户粘贴读取；只透传一次快照，校验上下文后不缓存正文或路径。
+    fn read_for_paste(
+        &self,
+        context: &HostAccessContext,
+    ) -> HostServiceResult<Option<ClipboardHistoryContent>> {
+        ensure_context(context)?;
+        self.ops.read_for_paste()
     }
 
     /// 写入剪贴板文本；敏感标记原样传给底层平台实现。
@@ -266,6 +286,45 @@ impl ClipboardOps for ArboardClipboardOps {
         }
     }
 
+    /// 显式粘贴快照：按文件列表 → 文本 → 图片顺序读取首个可用类型，
+    /// 所有内容都经上限与安全解码后才返回，空剪贴板返回 `None`。
+    fn read_for_paste(&self) -> HostServiceResult<Option<ClipboardHistoryContent>> {
+        let mut clipboard = open_arboard_clipboard()?;
+        match clipboard.get().file_list() {
+            Ok(paths) if !paths.is_empty() => {
+                let files = clipboard_files_from_paths(paths)?;
+                return Ok(Some(ClipboardHistoryContent::Files(files)));
+            }
+            Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
+            Err(error) => {
+                return Err(map_arboard_error(error, "读取系统剪贴板文件列表失败"));
+            }
+        }
+        match clipboard.get_text() {
+            Ok(text) if !text.is_empty() => {
+                if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                    return Err(HostServiceError::new(
+                        ErrorCode::ResourceLimit,
+                        "剪贴板文本超过 1 MiB 上限",
+                    ));
+                }
+                return Ok(Some(ClipboardHistoryContent::Text(text)));
+            }
+            Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
+            Err(error) => return Err(map_arboard_error(error, "读取系统剪贴板文本失败")),
+        }
+        match clipboard.get_image() {
+            Ok(image) => {
+                let image =
+                    clipboard_image_from_rgba(image.width, image.height, image.bytes.into_owned())?;
+                return Ok(Some(ClipboardHistoryContent::Image(image)));
+            }
+            Err(arboard::Error::ContentNotAvailable) => {}
+            Err(error) => return Err(map_arboard_error(error, "读取系统剪贴板图片失败")),
+        }
+        Ok(None)
+    }
+
     /// 单次写入系统剪贴板文本，并在平台支持时附加敏感内容排除标记。
     fn write_text(&self, text: &str, sensitive: bool) -> HostServiceResult<()> {
         let mut clipboard = open_arboard_clipboard()?;
@@ -297,6 +356,127 @@ impl ClipboardOps for ArboardClipboardOps {
     fn write_files(&self, paths: &[PathBuf], sensitive: bool) -> HostServiceResult<()> {
         write_file_list_platform(paths, sensitive)
     }
+}
+
+/// 把系统文件列表转换为宿主受控文件载荷；只读取展示名与只读元数据，
+/// 拒绝相对路径、失效文件、非 UTF-8 路径、超量条目和过长路径。
+fn clipboard_files_from_paths(paths: Vec<PathBuf>) -> HostServiceResult<Vec<ClipboardFile>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if paths.len() > MAX_CLIPBOARD_FILES {
+        return Err(HostServiceError::new(
+            ErrorCode::ResourceLimit,
+            "剪贴板文件数量超过 100 项上限",
+        ));
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !path.is_absolute() {
+            return Err(HostServiceError::new(
+                ErrorCode::InvalidRequest,
+                "剪贴板文件路径必须是绝对路径",
+            ));
+        }
+        let name = clipboard_display_file_name(&path);
+        let size_bytes = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        files.push(ClipboardFile {
+            name,
+            path: Some(path),
+            size_bytes,
+        });
+    }
+    // 复用写入侧的路径存在性、编码和数量复核，避免读端口接受失效路径。
+    let _ = validate_clipboard_files(&files)?;
+    Ok(files)
+}
+
+/// 从路径提取安全展示文件名；真实路径只留在宿主内部字段，不进入展示或错误。
+fn clipboard_display_file_name(path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let cleaned: String = raw
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_CLIPBOARD_FILE_NAME_CHARS)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "file".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// 把平台返回的 RGBA 像素编码为受控 PNG；拒绝空尺寸、超限尺寸、
+/// 像素长度不一致和超过 16 MiB 的编码结果，避免压缩炸弹或残缺图片进入上下文。
+fn clipboard_image_from_rgba(
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+) -> HostServiceResult<ClipboardHistoryImage> {
+    if width == 0 || height == 0 {
+        return Err(HostServiceError::new(
+            ErrorCode::InvalidRequest,
+            "剪贴板图片尺寸无效",
+        ));
+    }
+    let width_u32 = u32::try_from(width)
+        .map_err(|_| HostServiceError::new(ErrorCode::ResourceLimit, "剪贴板图片尺寸超过限制"))?;
+    let height_u32 = u32::try_from(height)
+        .map_err(|_| HostServiceError::new(ErrorCode::ResourceLimit, "剪贴板图片尺寸超过限制"))?;
+    if width_u32 > MAX_CLIPBOARD_IMAGE_DIMENSION || height_u32 > MAX_CLIPBOARD_IMAGE_DIMENSION {
+        return Err(HostServiceError::new(
+            ErrorCode::ResourceLimit,
+            "剪贴板图片尺寸超过限制",
+        ));
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| HostServiceError::new(ErrorCode::ResourceLimit, "剪贴板图片尺寸超过限制"))?;
+    if rgba.len() != expected {
+        return Err(HostServiceError::new(
+            ErrorCode::InvalidRequest,
+            "剪贴板图片像素数据长度无效",
+        ));
+    }
+    if expected as u64 > MAX_CLIPBOARD_IMAGE_ALLOC {
+        return Err(HostServiceError::new(
+            ErrorCode::ResourceLimit,
+            "剪贴板图片解码结果超过内存限制",
+        ));
+    }
+    let image = image::RgbaImage::from_raw(width_u32, height_u32, rgba)
+        .ok_or_else(|| HostServiceError::new(ErrorCode::InvalidRequest, "剪贴板图片尺寸无效"))?;
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .map_err(|_| HostServiceError::new(ErrorCode::InvalidRequest, "剪贴板图片编码失败"))?;
+    if bytes.is_empty() {
+        return Err(HostServiceError::new(
+            ErrorCode::InvalidRequest,
+            "剪贴板图片编码失败",
+        ));
+    }
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(HostServiceError::new(
+            ErrorCode::ResourceLimit,
+            "剪贴板图片超过 16 MiB 上限",
+        ));
+    }
+    Ok(ClipboardHistoryImage {
+        name: "clipboard.png".to_owned(),
+        mime: "image/png".to_owned(),
+        bytes,
+        width: Some(width_u32),
+        height: Some(height_u32),
+    })
 }
 
 /// 按平台写入文件列表；Windows 清空剪贴板后写入宽字符文件列表，敏感时补排除格式。
@@ -334,11 +514,31 @@ fn write_file_list_platform(paths: &[PathBuf], sensitive: bool) -> HostServiceRe
     }
     #[cfg(not(windows))]
     {
-        let _ = (paths, sensitive);
-        Err(HostServiceError::new(
-            ErrorCode::Unsupported,
-            "当前平台暂不支持写入文件剪贴板",
-        ))
+        let mut clipboard = open_arboard_clipboard()?;
+        #[cfg(target_os = "macos")]
+        let result = {
+            use arboard::SetExtApple;
+            if sensitive {
+                clipboard.set().exclude_from_history().file_list(paths)
+            } else {
+                clipboard.set().file_list(paths)
+            }
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let result = {
+            use arboard::SetExtLinux;
+            if sensitive {
+                clipboard.set().exclude_from_history().file_list(paths)
+            } else {
+                clipboard.set().file_list(paths)
+            }
+        };
+        #[cfg(not(any(target_os = "macos", unix)))]
+        let result = {
+            let _ = sensitive;
+            clipboard.set().file_list(paths)
+        };
+        result.map_err(|error| map_arboard_error(error, "写入系统剪贴板文件列表失败"))
     }
 }
 
@@ -348,8 +548,26 @@ fn write_file_list_error() -> HostServiceError {
     HostServiceError::new(ErrorCode::Unavailable, "写入系统剪贴板文件列表失败")
 }
 
+/// Linux 下保留一个 arboard 句柄，避免最后一个本地 `Clipboard` 释放时销毁 X11
+/// 选择所有者窗口，导致刚写入的文本/图片/文件列表在用户粘贴前消失；这只是进程级
+/// 服务句柄，不读取或缓存用户内容。其他平台仍按单次操作创建和释放。
+#[cfg(target_os = "linux")]
+static LINUX_CLIPBOARD_KEEPER: std::sync::Mutex<Option<arboard::Clipboard>> =
+    std::sync::Mutex::new(None);
+
 /// 打开 arboard 句柄并把平台错误转换为稳定的 v1 错误码。
 fn open_arboard_clipboard() -> HostServiceResult<arboard::Clipboard> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut keeper = LINUX_CLIPBOARD_KEEPER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if keeper.is_none() {
+            let clipboard = arboard::Clipboard::new()
+                .map_err(|error| map_arboard_error(error, "系统剪贴板当前不可用"))?;
+            *keeper = Some(clipboard);
+        }
+    }
     arboard::Clipboard::new().map_err(|error| map_arboard_error(error, "系统剪贴板当前不可用"))
 }
 
@@ -533,6 +751,8 @@ mod tests {
     #[derive(Default)]
     struct FakeClipboardState {
         read_result: Option<HostServiceResult<Option<String>>>,
+        paste_result: Option<HostServiceResult<Option<ClipboardHistoryContent>>>,
+        paste_reads: usize,
         fail_write: Option<HostServiceError>,
         text_writes: Vec<(String, bool)>,
         image_writes: Vec<(DecodedClipboardImage, bool)>,
@@ -553,6 +773,16 @@ mod tests {
                 .read_result
                 .clone()
                 .unwrap_or(Ok(None))
+        }
+
+        /// 返回预置的显式粘贴快照并记录读取次数，绝不访问真实剪贴板。
+        fn read_for_paste(&self) -> HostServiceResult<Option<ClipboardHistoryContent>> {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.paste_reads += 1;
+            state.paste_result.clone().unwrap_or(Ok(None))
         }
 
         /// 记录文本与敏感标记；预置失败时原样返回错误且不记录写入。
@@ -888,5 +1118,155 @@ mod tests {
             Some(image::ImageFormat::Jpeg)
         );
         assert_eq!(clipboard_image_format("image/svg+xml"), None);
+    }
+
+    /// 显式粘贴端口只透传一次文本/图片/文件快照，并在上下文无效时不调用底层。
+    #[test]
+    fn clipboard_explicit_paste_reads_text_image_and_files_through_port() {
+        let (clipboard, ops) = fake_clipboard();
+        let context = test_context();
+        {
+            let mut state = ops
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.paste_result = Some(Ok(Some(ClipboardHistoryContent::Text("pasted".to_owned()))));
+        }
+        assert_eq!(
+            clipboard.read_for_paste(&context).expect("读取文本快照"),
+            Some(ClipboardHistoryContent::Text("pasted".to_owned()))
+        );
+
+        let image = clipboard_image_from_rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128])
+            .expect("编码测试图片");
+        {
+            let mut state = ops
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.paste_result = Some(Ok(Some(ClipboardHistoryContent::Image(image.clone()))));
+        }
+        assert_eq!(
+            clipboard.read_for_paste(&context).expect("读取图片快照"),
+            Some(ClipboardHistoryContent::Image(image))
+        );
+
+        let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let files = clipboard_files_from_paths(vec![existing.clone()]).expect("构造文件快照");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "Cargo.toml");
+        assert!(files[0].size_bytes > 0);
+        {
+            let mut state = ops
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.paste_result = Some(Ok(Some(ClipboardHistoryContent::Files(files.clone()))));
+        }
+        assert_eq!(
+            clipboard.read_for_paste(&context).expect("读取文件快照"),
+            Some(ClipboardHistoryContent::Files(files))
+        );
+
+        {
+            let mut state = ops
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.paste_result = Some(Err(HostServiceError::new(
+                ErrorCode::Unavailable,
+                "测试剪贴板错误",
+            )));
+        }
+        assert_eq!(
+            clipboard
+                .read_for_paste(&context)
+                .expect_err("底层错误必须映射")
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(
+            ops.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .paste_reads,
+            4
+        );
+
+        let mut invalid = test_context();
+        invalid.command_id.clear();
+        assert_eq!(
+            clipboard
+                .read_for_paste(&invalid)
+                .expect_err("无效上下文必须拒绝")
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            ops.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .paste_reads,
+            4,
+            "上下文拒绝不得进入底层读取"
+        );
+    }
+
+    /// 图片与文件转换在进入上下文前应用尺寸、像素长度、条目数与存在性限制。
+    #[test]
+    fn clipboard_paste_helpers_enforce_bounds_without_real_clipboard() {
+        assert_eq!(
+            clipboard_image_from_rgba(0, 1, Vec::new())
+                .expect_err("零宽度必须拒绝")
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            clipboard_image_from_rgba(MAX_CLIPBOARD_IMAGE_DIMENSION as usize + 1, 1, vec![0; 4])
+                .expect_err("超限尺寸必须拒绝")
+                .code,
+            ErrorCode::ResourceLimit
+        );
+        assert_eq!(
+            clipboard_image_from_rgba(2, 1, vec![0; 7])
+                .expect_err("像素长度不符必须拒绝")
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        let encoded = clipboard_image_from_rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128])
+            .expect("合法图片应编码");
+        assert_eq!(encoded.mime, "image/png");
+        assert_eq!((encoded.width, encoded.height), (Some(2), Some(1)));
+        let decoded = decode_clipboard_image(&ClipboardImage {
+            name: "paste.png".to_owned(),
+            mime: "image/png".to_owned(),
+            bytes: encoded.bytes.clone(),
+        })
+        .expect("编码结果必须是合法 PNG");
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+
+        let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert_eq!(
+            clipboard_files_from_paths(vec![PathBuf::from("relative.txt")])
+                .expect_err("相对路径必须拒绝")
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        let missing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runba-p25c-missing.txt");
+        assert_eq!(
+            clipboard_files_from_paths(vec![missing])
+                .expect_err("缺失文件必须拒绝")
+                .code,
+            ErrorCode::NotFound
+        );
+        let too_many = (0..=MAX_CLIPBOARD_FILES)
+            .map(|_| existing.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            clipboard_files_from_paths(too_many)
+                .expect_err("超量文件必须拒绝")
+                .code,
+            ErrorCode::ResourceLimit
+        );
     }
 }

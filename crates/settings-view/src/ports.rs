@@ -54,6 +54,12 @@ impl std::fmt::Display for PortError {
 
 impl std::error::Error for PortError {}
 
+/// 宿主端口会话令牌；设置视图/服务生命周期结束后，旧令牌的排队请求与后续请求必须被拒绝。
+///
+/// 默认实现返回 0 供简单内存替身兼容；桌面适配器使用递增非零令牌隔离每次设置会话。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostSessionId(pub u64);
+
 /// 快捷键分组回读；`conflict` 仅在某次应用被占用时出现在 apply 返回值中。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +104,14 @@ impl HostReadback {
 /// 不要返回 Err 或静默换成其它组合。开机启动只保存用户意图，真实系统登录项
 /// 操作由桌面适配器在用户显式操作后完成并回读，本 crate 不直接修改系统设置。
 pub trait SettingsHostPort: Send + Sync {
+    /// 建立一次新的宿主通信会话；关闭窗口/恢复后旧会话令牌失效。
+    fn open_session(&self) -> HostSessionId {
+        HostSessionId(0)
+    }
+
+    /// 关闭并拒绝指定会话的队列请求与后续调用；实现必须快速唤醒等待方。
+    fn close_session(&self, _session: HostSessionId) {}
+
     /// 应用指定分组并返回宿主实际生效状态。
     fn apply_section(
         &self,
@@ -107,6 +121,25 @@ pub trait SettingsHostPort: Send + Sync {
 
     /// 读取宿主当前实际生效的分组状态，用于应用后回读与导入失败回滚。
     fn read_section(&self, section: SettingsSection) -> Result<HostReadback, PortError>;
+
+    /// 带会话令牌的应用入口；旧会话请求在到达主线程前被拒绝。
+    fn apply_section_for(
+        &self,
+        _session: HostSessionId,
+        section: SettingsSection,
+        state: &SettingsState,
+    ) -> Result<HostReadback, PortError> {
+        self.apply_section(section, state)
+    }
+
+    /// 带会话令牌的回读入口；旧会话请求在到达主线程前被拒绝。
+    fn read_section_for(
+        &self,
+        _session: HostSessionId,
+        section: SettingsSection,
+    ) -> Result<HostReadback, PortError> {
+        self.read_section(section)
+    }
 }
 
 /// 仅用于测试与隔离示例的内存端口；记录调用历史并支持故障/冲突注入。
@@ -117,6 +150,7 @@ pub struct MemoryHostPort {
     mismatch_next: Mutex<Option<SettingsSection>>,
     apply_log: Mutex<Vec<SettingsSection>>,
     startup_history: Mutex<Vec<bool>>,
+    sessions: Mutex<(u64, BTreeSet<u64>)>,
 }
 
 impl MemoryHostPort {
@@ -129,6 +163,20 @@ impl MemoryHostPort {
             mismatch_next: Mutex::new(None),
             apply_log: Mutex::new(Vec::new()),
             startup_history: Mutex::new(Vec::new()),
+            sessions: Mutex::new((0, BTreeSet::new())),
+        }
+    }
+
+    /// 校验会话令牌仍有效；测试内存端口与桌面端口保持同一旧会话拒绝语义。
+    fn ensure_session(&self, session: HostSessionId) -> Result<(), PortError> {
+        let guard = lock(&self.sessions);
+        if session.0 != 0 && guard.1.contains(&session.0) {
+            Ok(())
+        } else {
+            Err(PortError::new(
+                "host-session-closed",
+                "设置会话已关闭，旧请求已拒绝",
+            ))
         }
     }
 
@@ -260,6 +308,20 @@ impl MemoryHostPort {
 }
 
 impl SettingsHostPort for MemoryHostPort {
+    /// 分配递增会话号，供生命周期测试核对旧会话请求被拒绝。
+    fn open_session(&self) -> HostSessionId {
+        let mut guard = lock(&self.sessions);
+        guard.0 = guard.0.saturating_add(1).max(1);
+        let id = guard.0;
+        guard.1.insert(id);
+        HostSessionId(id)
+    }
+
+    /// 关闭会话令牌并移除登记；后续读写按旧会话拒绝。
+    fn close_session(&self, session: HostSessionId) {
+        lock(&self.sessions).1.remove(&session.0);
+    }
+
     /// 在隔离内存里应用分组，供测试验证服务回读、冲突与回滚而不触碰真实系统。
     fn apply_section(
         &self,
@@ -271,6 +333,27 @@ impl SettingsHostPort for MemoryHostPort {
 
     /// 读取隔离内存当前分组，作为回读校验的另一条路径。
     fn read_section(&self, section: SettingsSection) -> Result<HostReadback, PortError> {
+        self.read_inner(section)
+    }
+
+    /// 带会话校验的应用入口，模拟桌面端口拒绝旧窗口/恢复前请求。
+    fn apply_section_for(
+        &self,
+        session: HostSessionId,
+        section: SettingsSection,
+        state: &SettingsState,
+    ) -> Result<HostReadback, PortError> {
+        self.ensure_session(session)?;
+        self.apply_inner(section, state)
+    }
+
+    /// 带会话校验的回读入口，避免已关闭窗口继续读宿主状态。
+    fn read_section_for(
+        &self,
+        session: HostSessionId,
+        section: SettingsSection,
+    ) -> Result<HostReadback, PortError> {
+        self.ensure_session(session)?;
         self.read_inner(section)
     }
 }

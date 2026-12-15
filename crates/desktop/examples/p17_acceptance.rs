@@ -504,8 +504,9 @@ mod acceptance {
     use super::*;
 
     use gpui_kit::{
-        App, AppContext as _, AsyncApp, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-        MouseUpEvent, PlatformInput, Render, Window, WindowHandle, point, px,
+        App, AppContext as _, AsyncApp, Bounds, EntityInputHandler as _, Focusable as _, Keystroke,
+        Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Render, Window,
+        WindowBounds, WindowHandle, WindowOptions, point, px, size,
     };
     use runba_app_index::IndexConfig;
     use runba_desktop::launcher::{LauncherRuntime, LauncherStartOptions, LivePlugins};
@@ -696,6 +697,27 @@ mod acceptance {
         .ok()
     }
 
+    /// 有界等待真实窗口视口高度收敛到当前布局高度；避免固定帧数在忙时
+    /// 尚未等到下一帧 resize 就误报高度恢复失败，保证面板返回回归稳定。
+    async fn wait_launcher_viewport_matches_layout(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+    ) -> Result<(), String> {
+        wait_for(cx, session, Duration::from_secs(5), |cx, session| {
+            let (layout_height, _, _, _) = launcher_state(cx, session);
+            let Some((_, viewport_height)) = launcher_viewport(cx, session) else {
+                return Ok(None);
+            };
+            if (viewport_height - layout_height).abs() < 2.0 {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
     type CenterSummary = (
         bool,
         Option<String>,
@@ -732,6 +754,113 @@ mod acceptance {
                 view.controller().query().to_owned(),
                 view.controller().selected_key().map(str::to_owned),
             )
+        })
+    }
+
+    /// 空渲染激活探针窗口：只在本私有桌面内真实占用一次激活状态，
+    /// 用来复现其它应用抢焦点后返回 Runba 的窗口激活观察器路径。
+    struct ActivationProbeView;
+
+    impl Render for ActivationProbeView {
+        /// 空视图只负责让窗口可激活并完成一帧绘制，不读取/修改任何用户数据。
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    /// 在本进程私有桌面打开并聚焦独立探针窗口，用真实 Windows 激活切换
+    /// 驱动启动器失焦；不向用户当前桌面或外部应用投递输入。
+    async fn open_activation_probe_window(
+        cx: &mut AsyncApp,
+    ) -> Result<WindowHandle<ActivationProbeView>, String> {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(24.0), px(24.0)),
+                size(px(220.0), px(140.0)),
+            ))),
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        let opening = cx.update(|app| {
+            app.open_window(options, |_window, cx| cx.new(|_cx| ActivationProbeView))
+        });
+        opening
+            .await
+            .map_err(|error| format!("打开焦点探针窗口失败：{error}"))
+    }
+
+    /// 驱动真实会话并等待启动器窗口 active 状态达到预期；用于确认 OS
+    /// 激活切换已经进入 GPUI 窗口状态，而不是只检查发送了消息。
+    async fn wait_launcher_active(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        expected: bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            tick_once(cx, session).await?;
+            let active = if let Some(window) = session.window() {
+                with_window(cx, window, |window, _| window.is_window_active())?
+            } else {
+                false
+            };
+            if active == expected {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("等待启动器窗口 active={expected} 超时"));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+        }
+    }
+
+    /// 读取 GPUI 当前焦点是否落在启动器查询句柄或真实面板 AppView 句柄。
+    ///
+    /// 这是失焦再激活/重显示回归的直接判据：即使输入法窗口在底层仍能收到事件，
+    /// 只要焦点句柄仍是启动器保留查询框，平台文本输入就会走错输入上下文。
+    fn launcher_focus_state(
+        cx: &mut AsyncApp,
+        session: &LauncherRuntime,
+    ) -> Result<(bool, bool), String> {
+        let view = session.view().clone();
+        let panel_app = session
+            .active_panel_entity()
+            .and_then(|panel| cx.update(|app| panel.read(app).app_entity()));
+        let window = session.window().ok_or("启动器窗口未打开")?;
+        with_window(cx, window, |window, app| {
+            let launcher_focused = view.read(app).focus_handle().is_focused(window);
+            let panel_focused = panel_app
+                .is_some_and(|entity| entity.read(app).focus_handle(app).is_focused(window));
+            (launcher_focused, panel_focused)
+        })
+    }
+
+    /// 读取真实面板 AppView 输入框文本与 IME 组合标志；无焦点输入框时文本为 None。
+    fn panel_input_snapshot(
+        cx: &mut AsyncApp,
+        session: &LauncherRuntime,
+    ) -> Result<(Option<String>, bool), String> {
+        let panel = session
+            .active_panel_entity()
+            .ok_or("读取面板输入前面板不存在")?;
+        let app_entity = cx
+            .update(|app| panel.read(app).app_entity())
+            .ok_or("读取面板输入前 AppView 缺失")?;
+        let window = session.window().ok_or("启动器窗口未打开")?;
+        with_window(cx, window, |window, app| {
+            app_entity.update(app, |view, cx| {
+                let mut adjusted = None;
+                let text = view.text_for_range(0..512, &mut adjusted, window, cx);
+                let composing = view.marked_text_range(window, cx).is_some();
+                (text, composing)
+            })
         })
     }
 
@@ -1865,7 +1994,8 @@ mod acceptance {
             session.active_panel_entity().is_none()
         })
         .await?;
-        pump(cx, &mut session, 8).await?;
+        wait_launcher_viewport_matches_layout(cx, &mut session).await?;
+        pump(cx, &mut session, 2).await?;
         let after_back = launcher_state(cx, &session);
         let after_back_viewport = launcher_viewport(cx, &session).unwrap_or((0.0, 0.0));
         record(
@@ -1917,6 +2047,197 @@ mod acceptance {
         .await?;
         pump(cx, &mut session, 6).await?;
         let (after_query, after_selected) = launcher_query_selected(cx, &session);
+        // P23d 真实回归：在真实 NSH 面板覆盖失焦再激活/隐藏重显示时的焦点恢复；
+        // 重显示后再验证输入、非组合 Esc 与返回后的查询/选中恢复，IME 组合 Esc
+        // 在激活恢复后验证。折叠进同一检查项以保持 P17 报告的既有检查数量契约。
+        let focus_logs_before = engine
+            .nsh_runtime()
+            .logs()
+            .iter()
+            .filter(|entry| entry.message.contains("input.focus"))
+            .count();
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+            session.active_panel_entity().is_some()
+        })
+        .await?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| {
+                let focused = engine
+                    .nsh_runtime()
+                    .logs()
+                    .iter()
+                    .filter(|entry| entry.message.contains("input.focus"))
+                    .count()
+                    > focus_logs_before;
+                if focused { Ok(Some(())) } else { Ok(None) }
+            },
+        )
+        .await?;
+        pump(cx, &mut session, 4).await?;
+        let panel = session
+            .active_panel_entity()
+            .ok_or("面板焦点回归前 NSH 面板未打开")?;
+        let app_entity = cx
+            .update(|app| panel.read(app).app_entity())
+            .ok_or("面板焦点回归前 NSH AppView 缺失")?;
+
+        // 1) 失焦再激活：打开并关闭独立探针窗口真实抢占/归还 OS 激活状态，
+        // 激活观察器必须把焦点恢复到真实面板而不是启动器保留查询框。
+        let probe = open_activation_probe_window(cx).await?;
+        wait_launcher_active(cx, &mut session, false).await?;
+        cx.update(|app| {
+            let _ = probe.update(app, |_, window, _| window.remove_window());
+        });
+        pump(cx, &mut session, 2).await?;
+        let launcher = session.window().ok_or("激活探针关闭后启动器窗口未打开")?;
+        with_window(cx, launcher, |window, _| window.activate_window())?;
+        wait_launcher_active(cx, &mut session, true).await?;
+        pump(cx, &mut session, 4).await?;
+        let (active_launcher_focused, active_panel_focused) = launcher_focus_state(cx, &session)?;
+        let launcher = session.window().ok_or("重新激活后启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "u", Some("u"), false, false, false)?;
+        pump(cx, &mut session, 2).await?;
+        let (activation_input, activation_composing) = panel_input_snapshot(cx, &session)?;
+        let (activation_query, _) = launcher_query_selected(cx, &session);
+        let activation_ok = !active_launcher_focused
+            && active_panel_focused
+            && !activation_composing
+            && activation_input
+                .as_deref()
+                .is_some_and(|text| text.contains('u'))
+            && activation_query == before_query;
+
+        // 2) 激活恢复后建立真实 AppView IME 组合态；Esc 必须保留面板并清理组合。
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        let composition_marked = with_window(cx, launcher, |window, app| {
+            app_entity.update(app, |view, cx| {
+                view.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                view.marked_text_range(window, cx).is_some()
+            })
+        })?;
+        if !composition_marked {
+            return Err("无法在真实 NSH 输入框建立 IME 组合态".to_owned());
+        }
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "escape", None, false, false, false)?;
+        pump(cx, &mut session, 6).await?;
+        let composing_panel_open = session.active_panel_entity().is_some();
+        let composing_escape_cleared = if composing_panel_open {
+            let launcher = session.window().ok_or("启动器窗口未打开")?;
+            with_window(cx, launcher, |window, app| {
+                app_entity.update(app, |view, cx| view.marked_text_range(window, cx).is_none())
+            })?
+        } else {
+            false
+        };
+
+        // 3) 隐藏窗口再通过真实 IPC toggle 显示：面板实例与视图保持，焦点必须回到
+        // 真实 AppView，随后输入不改变启动器保留查询，非组合 Esc 仍能关闭面板。
+        let hide_toggle = client_while_pumping(
+            cx,
+            &mut session,
+            runba_exe,
+            &["toggle", "--profile", &profile],
+        )
+        .await?;
+        if !hide_toggle.status.success() {
+            return Err(format!(
+                "面板模式隐藏窗口 toggle 失败：{}",
+                String::from_utf8_lossy(&hide_toggle.stderr)
+            ));
+        }
+        wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+            session.window().is_none() && !session.status().visible
+        })
+        .await?;
+        pump(cx, &mut session, 4).await?;
+        let panel_survived_hide = session.active_panel_entity().is_some();
+        let show_toggle = client_while_pumping(
+            cx,
+            &mut session,
+            runba_exe,
+            &["toggle", "--profile", &profile],
+        )
+        .await?;
+        if !show_toggle.status.success() {
+            return Err(format!(
+                "面板模式重显示窗口 toggle 失败：{}",
+                String::from_utf8_lossy(&show_toggle.stderr)
+            ));
+        }
+        wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+            session.window().is_some() && session.status().visible
+        })
+        .await?;
+        pump(cx, &mut session, 6).await?;
+        let launcher = session.window().ok_or("重显示后启动器窗口未打开")?;
+        with_window(cx, launcher, |window, _| window.activate_window())?;
+        wait_launcher_active(cx, &mut session, true).await?;
+        pump(cx, &mut session, 4).await?;
+        let (reshow_launcher_focused, reshow_panel_focused) = launcher_focus_state(cx, &session)?;
+        let channel = cx
+            .update(|app| panel.read(app).host_channel())
+            .ok_or("重显示后缺少面板 HostChannel")?;
+        let reshow_focus_before = engine
+            .nsh_runtime()
+            .logs()
+            .iter()
+            .filter(|entry| entry.message.contains("input.focus"))
+            .count();
+        channel
+            .send("p13.focus-input", serde_json::json!({}))
+            .map_err(|error| format!("发送面板输入聚焦事件失败：{error}"))?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| {
+                let focused = engine
+                    .nsh_runtime()
+                    .logs()
+                    .iter()
+                    .filter(|entry| entry.message.contains("input.focus"))
+                    .count()
+                    > reshow_focus_before;
+                if focused { Ok(Some(())) } else { Ok(None) }
+            },
+        )
+        .await?;
+        pump(cx, &mut session, 2).await?;
+        let launcher = session.window().ok_or("重显示后启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "r", Some("r"), false, false, false)?;
+        pump(cx, &mut session, 2).await?;
+        let (reshow_input, reshow_composing) = panel_input_snapshot(cx, &session)?;
+        let (reshow_query, _) = launcher_query_selected(cx, &session);
+        let reshow_ok = panel_survived_hide
+            && session.active_panel_entity().is_some()
+            && !reshow_launcher_focused
+            && reshow_panel_focused
+            && !reshow_composing
+            && reshow_input
+                .as_deref()
+                .is_some_and(|text| text.contains('r'))
+            && reshow_query == before_query;
+
+        // 4) 重显示后的普通 Esc 由宿主捕获关闭面板，恢复高度、查询、选中与输入焦点。
+        if session.active_panel_entity().is_some() {
+            let launcher = session.window().ok_or("重显示后启动器窗口未打开")?;
+            dispatch_key(cx, launcher, "escape", None, false, false, false)?;
+            wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+                session.active_panel_entity().is_none()
+            })
+            .await?;
+            pump(cx, &mut session, 2).await?;
+            wait_launcher_viewport_matches_layout(cx, &mut session).await?;
+        }
+        let (escape_query, escape_selected) = launcher_query_selected(cx, &session);
+        let (escape_layout_height, _, _, _) = launcher_state(cx, &session);
+        let escape_viewport = launcher_viewport(cx, &session).unwrap_or((0.0, 0.0));
         let launcher = session.window().ok_or("启动器窗口未打开")?;
         dispatch_key(cx, launcher, "x", Some("x"), false, false, false)?;
         pump(cx, &mut session, 2).await?;
@@ -1927,9 +2248,16 @@ mod acceptance {
             before_query == "p17panel"
                 && after_query == before_query
                 && before_selected == after_selected
+                && activation_ok
+                && composing_panel_open
+                && composing_escape_cleared
+                && reshow_ok
+                && escape_query == before_query
+                && escape_selected == before_selected
+                && (escape_viewport.1 - escape_layout_height).abs() < 2.0
                 && typed_query == "p17panelx",
             format!(
-                "before_query={before_query:?} after_query={after_query:?} selected={after_selected:?} typed={typed_query:?}"
+                "before_query={before_query:?} after_query={after_query:?} activation_ok={activation_ok} launcher_focused={active_launcher_focused} panel_focused={active_panel_focused} activation_query={activation_query:?} activation_input={activation_input:?} composing_panel_open={composing_panel_open} composing_escape_cleared={composing_escape_cleared} reshow_ok={reshow_ok} panel_survived_hide={panel_survived_hide} reshow_launcher_focused={reshow_launcher_focused} reshow_panel_focused={reshow_panel_focused} reshow_query={reshow_query:?} reshow_input={reshow_input:?} escape_query={escape_query:?} selected={after_selected:?} escape_selected={escape_selected:?} escape_viewport={escape_viewport:?} escape_layout={escape_layout_height} typed={typed_query:?}"
             ),
         );
         set_query(cx, &mut session, "").await?;

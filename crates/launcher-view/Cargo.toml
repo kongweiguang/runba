@@ -35,6 +35,12 @@ gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fa
 # 验收示例把真实窗口渲染帧保存为 PNG；与 gpui-fast 依赖树使用同一 image 0.25 版本。
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# P23l3 Linux X11 原生取焦需要从 GPUI 窗口取得 XID 并调用 x11rb SetInputFocus；
+# 仅在 Linux 目标添加，Windows 与 macOS 依赖和代码路径不变。
+raw-window-handle = "0.6"
+x11rb = "=0.13.2"
+
 [target.'cfg(windows)'.dev-dependencies]
 # 验收示例用私有桌面隔离真实窗口，不切换、不接触用户当前桌面。
 windows-sys = { version = "0.61", features = [

@@ -668,8 +668,10 @@ fn append_file_fingerprint(material: &mut String, root: &Path, path: &Path) {
 /// 非文件系统来源（Windows App Paths 注册表、Store AppsFolder、macOS Launch
 /// Services）每次刷新重新枚举并和文件根候选合并去重；不可用平台不触碰系统 API。
 pub(crate) fn virtual_candidates(plan: &DiscoveryPlan) -> (Vec<Candidate>, usize) {
-    let mut candidates = Vec::new();
-    let mut skipped = 0usize;
+    #[cfg(any(windows, target_os = "macos"))]
+    let (mut candidates, mut skipped) = (Vec::new(), 0usize);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (candidates, skipped) = (Vec::new(), 0usize);
     #[cfg(windows)]
     {
         if plan.windows_app_paths {
@@ -1032,7 +1034,9 @@ mod tests {
                 &[],
             ),
         ];
-        let (merged, skipped) = merge_candidates(IndexPlatform::Windows, candidates);
+        // 真实临时文件路径只在宿主平台满足绝对路径校验；去重与来源优先级语义与平台
+        // 无关，使用当前平台使同一测试在 Windows、macOS、Linux 都验证真实入口。
+        let (merged, skipped) = merge_candidates(IndexPlatform::current(), candidates);
         assert_eq!(skipped, 1);
         assert_eq!(merged.len(), 2);
         let plain = merged

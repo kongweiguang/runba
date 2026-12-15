@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use super::desktop::DesktopSession;
 use super::menu::MenuEntry;
 use super::shortcut::{PortalStatus, ShortcutSpec};
+use super::wake::WakeHandle;
 
 /// 原生入口向会话循环投递的动作；托盘点击、菜单项和系统热键都复用这一集合。
 #[derive(Debug)]
@@ -19,6 +20,8 @@ pub(crate) enum NativeEvent {
     Toggle,
     /// 请求退出会话，等同收到 IPC `quit`。
     Quit,
+    /// 独立条目快捷键触发，携带设置中的稳定条目 ID，由桌面主线程执行对应条目。
+    ItemTrigger(String),
     /// Wayland Portal 异步注册成功，携带用户可见触发描述。
     ShortcutRegistered {
         active: String,
@@ -79,10 +82,38 @@ impl NativeReport {
     }
 }
 
+/// 原生事件发送器：投递事件到会话 channel 并立即唤醒主循环。
+///
+/// 原生热键/托盘/Portal 回调可能来自 AppKit 主循环或后台 D-Bus 线程；统一封装
+/// send+wake 可避免每个平台实现遗漏唤醒，同时保持 channel 事件顺序不变。
+#[derive(Clone)]
+pub(crate) struct NativeSender {
+    sender: Sender<NativeEvent>,
+    wake: WakeHandle,
+}
+
+impl NativeSender {
+    /// 绑定原生事件 channel 与会话唤醒句柄；构造阶段不触发唤醒。
+    pub(crate) fn new(sender: Sender<NativeEvent>, wake: WakeHandle) -> Self {
+        Self { sender, wake }
+    }
+
+    /// 返回唤醒句柄副本，供 X11 fd 监视线程等独立资源在就绪时通知主循环。
+    pub(crate) fn wake_handle(&self) -> WakeHandle {
+        self.wake.clone()
+    }
+
+    /// 先投递事件再唤醒主循环；即使接收端已关闭也保持无 panic 的幂等行为。
+    pub(crate) fn send(&self, event: NativeEvent) {
+        let _ = self.sender.send(event);
+        self.wake.notify();
+    }
+}
+
 /// 原生能力运行时；不暴露平台句柄，只暴露事件、菜单更新和关闭。
 pub(crate) struct NativeRuntime {
     receiver: Receiver<NativeEvent>,
-    sender: Sender<NativeEvent>,
+    sender: NativeSender,
     #[cfg(target_os = "linux")]
     inner: super::native_linux::LinuxNative,
     #[cfg(target_os = "macos")]
@@ -99,8 +130,10 @@ impl NativeRuntime {
         profile: &str,
         initial_menu: &[MenuEntry],
         embed_in_gpui: bool,
+        wake: WakeHandle,
     ) -> (Self, NativeReport) {
         let (sender, receiver) = mpsc::channel();
+        let sender = NativeSender::new(sender, wake);
 
         #[cfg(target_os = "linux")]
         let (inner, report) = {
@@ -157,9 +190,75 @@ impl NativeRuntime {
         events
     }
 
+    /// 主线程排空原生事件后重新布防 X11 等 fd 监视线程，避免可读 fd 导致忙等。
+    pub(crate) fn rearm_wake_watchers(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.inner.rearm_wake_watchers();
+        #[cfg(target_os = "macos")]
+        self.inner.rearm_wake_watchers();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        self.inner.rearm_wake_watchers();
+    }
+
     /// 把最新可见状态和快捷键状态同步给原生托盘菜单。
     pub(crate) fn update_menu(&mut self, entries: &[MenuEntry]) {
         self.inner.update_menu(entries);
+    }
+
+    /// 事务式替换全局快捷键；平台失败时必须保留旧绑定与旧状态。
+    pub(crate) fn rebind(&mut self, spec: &ShortcutSpec) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.rebind_shortcut(spec)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.rebind_shortcut(spec)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = spec;
+            Err("当前 Unix 桌面会话不支持动态改绑全局快捷键；可继续使用托盘菜单或 runba toggle，或重启时通过 --shortcut 指定".to_owned())
+        }
+    }
+
+    /// 事务式替换全部独立条目快捷键；空集合表示清空，任何失败保持旧集合。
+    pub(crate) fn set_item_shortcuts(
+        &mut self,
+        bindings: &[(String, ShortcutSpec)],
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.set_item_shortcuts(bindings)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.set_item_shortcuts(bindings)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            if bindings.is_empty() {
+                Ok(())
+            } else {
+                Err("当前 Unix 桌面会话尚未接入独立条目快捷键；可继续使用系统快捷键调用 runba toggle 或托盘菜单".to_owned())
+            }
+        }
+    }
+
+    /// 返回当前已注册独立快捷键的共享规范标签快照，供状态核对与测试回读。
+    pub(crate) fn item_shortcuts(&self) -> Vec<(String, String)> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.item_shortcuts()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.item_shortcuts()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Vec::new()
+        }
     }
 
     /// 显式释放托盘、热键和 Portal 会话；Drop 仍会兜底调用。
@@ -181,10 +280,35 @@ struct UnsupportedNative;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl UnsupportedNative {
     /// 其他 Unix 目标暂不实现原生托盘/热键，保持 API 形状一致。
-    fn poll(&mut self, _sender: &Sender<NativeEvent>, _events: &mut Vec<NativeEvent>) {}
+    fn poll(&mut self, _sender: &NativeSender, _events: &mut Vec<NativeEvent>) {}
+
+    /// 没有 fd 监视线程需要重新布防。
+    fn rearm_wake_watchers(&mut self) {}
 
     /// 没有托盘时不推送菜单。
     fn update_menu(&mut self, _entries: &[MenuEntry]) {}
+
+    /// 不支持的 Unix 目标没有可动态改绑的原生快捷键实现。
+    fn rebind_shortcut(&mut self, _spec: &ShortcutSpec) -> Result<(), String> {
+        Err("当前 Unix 目标不支持动态改绑全局快捷键；可继续使用托盘菜单或 runba toggle".to_owned())
+    }
+
+    /// 不支持的 Unix 目标没有独立快捷键注册表。
+    fn set_item_shortcuts(&mut self, bindings: &[(String, ShortcutSpec)]) -> Result<(), String> {
+        if bindings.is_empty() {
+            Ok(())
+        } else {
+            Err(
+                "当前 Unix 目标尚未接入独立条目快捷键；可继续使用托盘菜单或 runba toggle"
+                    .to_owned(),
+            )
+        }
+    }
+
+    /// 不支持的 Unix 目标没有已注册的独立快捷键。
+    fn item_shortcuts(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 
     /// 没有系统资源需要释放。
     fn shutdown(&mut self) {}
@@ -231,5 +355,23 @@ mod tests {
         let argb = rgba_to_argb(&rgba);
         assert_eq!(argb.len(), rgba.len());
         assert_eq!(argb[0], rgba[3]);
+    }
+
+    /// 原生事件必须同时进入 channel 并触发一次唤醒回调，防止平台回调只入队不唤醒。
+    #[test]
+    fn native_sender_delivers_event_and_wakes() {
+        let (sender, receiver) = mpsc::channel();
+        let wake = WakeHandle::new();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&fired);
+        wake.install(std::sync::Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let native_sender = NativeSender::new(sender, wake);
+        // install 自身会立即唤醒一次，先清零只统计事件发送导致的唤醒。
+        fired.store(0, std::sync::atomic::Ordering::SeqCst);
+        native_sender.send(NativeEvent::Toggle);
+        assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(matches!(receiver.try_recv(), Ok(NativeEvent::Toggle)));
     }
 }

@@ -31,9 +31,10 @@ mod native_linux;
 #[cfg(target_os = "macos")]
 mod native_macos;
 mod paths;
-mod process;
+pub(crate) mod process;
 mod session;
 mod shortcut;
+mod wake;
 
 pub use desktop::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DesktopSession, FocusTarget, MonitorInfo,

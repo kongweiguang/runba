@@ -6,8 +6,11 @@
 //! 16px 圆角、不显示任务栏入口；窗口显示与聚焦分别由参数控制，验收可在不激活、
 //! 不打扰用户桌面的隐藏窗口里渲染和读回截图。所有选项只影响本进程创建的窗口。
 
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::{Duration, Instant};
+
 use gpui_kit::{
-    App, AsyncApp, Bounds, Entity, Pixels, Size, WindowBackgroundAppearance, WindowBounds,
+    App, AsyncApp, Bounds, Entity, Pixels, Render, Size, WindowBackgroundAppearance, WindowBounds,
     WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
 
@@ -69,6 +72,49 @@ pub async fn open_view_window(
         .map_err(|error| format!("打开启动器窗口失败：{error}"))
 }
 
+/// 等待指定 GPUI 窗口完成最新一次状态渲染后再继续交互。
+///
+/// 自动化在视图调用 `cx.notify()` 后立即用 `dispatch_event` 派发鼠标点击时，如果窗口
+/// 尚未绘制下一帧，GPUI 仍会按上一帧 hitbox 命中（例如确认弹层已从状态清除但其 occlude
+/// 仍遮住顶栏返回按钮）。这里先强制标脏并安排连续两帧回调，第二帧回调在上一帧 draw
+/// 完成后才触发，确保命中测试基于最新状态；不提高业务超时也不降低断言强度。
+pub async fn wait_for_window_frame<T: 'static + Render>(
+    cx: &mut AsyncApp,
+    window: WindowHandle<T>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel::<()>();
+    cx.update(|app| {
+        window
+            .update(app, |_view, window, _cx| {
+                window.refresh();
+                window.on_next_frame(move |window, _cx| {
+                    let done = tx.clone();
+                    window.on_next_frame(move |_, _| {
+                        let _ = done.send(());
+                    });
+                });
+            })
+            .map_err(|error| format!("等待窗口帧时更新窗口失败：{error}"))
+    })?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match rx.try_recv() {
+            Ok(()) => return Ok(()),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                return Err("等待窗口帧失败：帧回调通道提前关闭".to_owned());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待窗口渲染帧超时（{} ms）", timeout.as_millis()));
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(4))
+            .await;
+    }
+}
+
 /// 计算逻辑窗口尺寸：宽度沿用调用方，高度取自视图当前内容布局。
 pub fn desired_logical_size(view: &LauncherView) -> Size<Pixels> {
     size(
@@ -93,4 +139,80 @@ pub fn logical_bounds_from_physical(
         point(px(x as f32 / scale), px(y as f32 / scale)),
         size(px(width as f32 / scale), px(logical_height)),
     )
+}
+
+/// 将 Linux X11 启动器窗口显式设为 X 输入焦点。
+///
+/// P23l2 在 Openbox 上实测：`WindowKind::PopUp` 被 gpui-fast-linux 映射为
+/// override-redirect 窗口，Window Manager 不管理它，`activate_window()` 发出的
+/// `_NET_ACTIVE_WINDOW` 消息对这类窗口无效，导致唤起后键盘输入仍落在前置窗口。
+/// 这里保留无边框悬浮窗口选项，通过 raw-window-handle 取得原生 XID 后用 x11rb
+/// 直接抬升并 `SetInputFocus`；Wayland 句柄不做任何事，仍由合成器与 activation
+/// token 决定焦点，避免改变 Windows/macOS 行为。
+pub fn focus_launcher_window(window: &gpui_kit::Window) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = HasWindowHandle::window_handle(window)
+            .map_err(|error| format!("读取窗口原生句柄失败：{error}"))?;
+        match handle.as_raw() {
+            RawWindowHandle::Xlib(handle) => {
+                let window_id = u32::try_from(handle.window)
+                    .map_err(|_| "X11 窗口句柄超出 32 位范围".to_owned())?;
+                focus_x11_window(window_id)
+            }
+            RawWindowHandle::Xcb(handle) => focus_x11_window(handle.window.get()),
+            RawWindowHandle::Wayland(_) => Ok(()),
+            _ => Ok(()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
+/// 在已连接的 X11 上等待目标窗口可见后抬升并设置输入焦点。
+///
+/// 窗口创建返回时刚映射的窗口可能尚未变为 IsViewable；此处只读属性并拒绝未映射
+/// 窗口，由适配器短暂重试，避免把焦点设置到错误窗口。使用服务端当前时间并先置顶，
+/// 使 override-redirect 悬浮窗在 Openbox 等 WM 下也能接收原始键入。
+#[cfg(target_os = "linux")]
+fn focus_x11_window(window: u32) -> Result<(), String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{self, ConfigureWindowAux, InputFocus, MapState, StackMode};
+
+    let (connection, _screen) =
+        x11rb::connect(None).map_err(|error| format!("连接 X11 失败：{error}"))?;
+    let attributes = xproto::get_window_attributes(&connection, window)
+        .map_err(|error| format!("读取 X11 窗口属性失败：{error}"))?
+        .reply()
+        .map_err(|error| format!("读取 X11 窗口属性回执失败：{error}"))?;
+    if attributes.map_state != MapState::VIEWABLE {
+        return Err("X11 窗口尚未映射可见".to_owned());
+    }
+    xproto::configure_window(
+        &connection,
+        window,
+        &ConfigureWindowAux {
+            stack_mode: Some(StackMode::ABOVE),
+            ..Default::default()
+        },
+    )
+    .map_err(|error| format!("抬升 X11 窗口失败：{error}"))?
+    .check()
+    .map_err(|error| format!("抬升 X11 窗口回执失败：{error}"))?;
+    xproto::set_input_focus(
+        &connection,
+        InputFocus::POINTER_ROOT,
+        window,
+        x11rb::CURRENT_TIME,
+    )
+    .map_err(|error| format!("设置 X11 输入焦点失败：{error}"))?
+    .check()
+    .map_err(|error| format!("设置 X11 输入焦点回执失败：{error}"))?;
+    connection
+        .flush()
+        .map_err(|error| format!("刷新 X11 连接失败：{error}"))
 }

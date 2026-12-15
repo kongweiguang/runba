@@ -10,8 +10,9 @@
 use std::collections::HashSet;
 
 use crate::model::{
-    BrandMenuAction, ItemKind, ItemMenuAction, ItemSource, LaunchError, LauncherContext,
-    LauncherData, LauncherEvent, LauncherItem, SearchOutcome, TextHighlight,
+    ActionFeedback, BrandMenuAction, FeedbackAction, ItemKind, ItemMenuAction, ItemSource,
+    LaunchError, LauncherContext, LauncherData, LauncherEvent, LauncherItem, SearchOutcome,
+    TextHighlight,
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, EMPTY_STATE_HEIGHT,
@@ -339,6 +340,16 @@ enum ReconcileMode {
     RestoreHome,
 }
 
+/// 撤销历史最多保留的输入快照数；剪贴板上下文只保留当前值，不进入历史栈。
+const MAX_UNDO_STEPS: usize = 32;
+
+/// 一次可撤销的输入状态；只保存查询文本缓冲与上下文引用，不写日志或持久化。
+#[derive(Clone, Debug)]
+struct LauncherSnapshot {
+    text: TextField,
+    context: Option<LauncherContext>,
+}
+
 /// 启动器纯状态机；视图通过公开方法驱动并读取事件与几何。
 pub struct LauncherController {
     data: LauncherData,
@@ -367,6 +378,16 @@ pub struct LauncherController {
     action_menu: Option<ActionMenuState>,
     scroll_top: f32,
     drag_hover: bool,
+    feedback: Option<ActionFeedback>,
+    undo_stack: Vec<LauncherSnapshot>,
+    redo_stack: Vec<LauncherSnapshot>,
+    composition_snapshot: Option<LauncherSnapshot>,
+    last_copy_request: Option<(String, String)>,
+    last_shortcut_request: Option<String>,
+    /// 当前用户显式 Ctrl+V/重试粘贴请求的令牌；只有完全匹配的宿主结果才被接受。
+    pending_paste_token: Option<u64>,
+    /// 下一个待分配粘贴请求令牌；单调递增，保证新请求与旧结果可区分。
+    next_paste_token: u64,
     outbox: Vec<LauncherEvent>,
 }
 
@@ -431,6 +452,14 @@ impl LauncherController {
             action_menu: None,
             scroll_top: 0.0,
             drag_hover: false,
+            feedback: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            composition_snapshot: None,
+            last_copy_request: None,
+            last_shortcut_request: None,
+            pending_paste_token: None,
+            next_paste_token: 1,
             outbox: Vec::new(),
         };
         let groups = controller.build_groups();
@@ -677,6 +706,240 @@ impl LauncherController {
     /// 当前启动失败提示。
     pub fn launch_error(&self) -> Option<&LaunchError> {
         self.launch_error.as_ref()
+    }
+
+    /// 当前动作反馈（复制/粘贴/独立快捷键入口）；宿主回填纯数据，视图只负责绘制。
+    pub fn feedback(&self) -> Option<&ActionFeedback> {
+        self.feedback.as_ref()
+    }
+
+    /// 显示一条动作反馈并关闭悬浮菜单，避免反馈条被菜单遮挡或抢占输入焦点。
+    pub fn show_feedback(&mut self, feedback: ActionFeedback) {
+        self.feedback = Some(feedback);
+        self.brand_menu = None;
+        self.action_menu = None;
+    }
+
+    /// 关闭当前动作反馈；不改变查询、选区或上下文。
+    pub fn dismiss_feedback(&mut self) {
+        self.feedback = None;
+    }
+
+    /// 是否存在等待宿主返回的粘贴请求；视图只用它校验迟到/乱序剪贴板响应。
+    pub fn paste_pending(&self) -> bool {
+        self.pending_paste_token.is_some()
+    }
+
+    /// 当前待粘贴请求令牌，供验收核对请求与回填身份一致。
+    pub fn pending_paste_token(&self) -> Option<u64> {
+        self.pending_paste_token
+    }
+
+    /// 登记用户刚发出的粘贴请求并返回唯一令牌；该令牌随请求进入宿主结果，旧结果不匹配。
+    fn mark_paste_requested(&mut self) -> u64 {
+        let token = self.next_paste_token;
+        self.next_paste_token = self.next_paste_token.wrapping_add(1).max(1);
+        self.pending_paste_token = Some(token);
+        token
+    }
+
+    /// 取消待处理粘贴，防止隐藏、退出/恢复、重新键入或上下文切换后迟到正文覆盖新状态。
+    pub fn invalidate_pending_paste(&mut self) {
+        self.pending_paste_token = None;
+    }
+
+    /// 接受宿主粘贴成功结果：令牌完全匹配才原子应用上下文与撤销反馈，过期结果整组丢弃。
+    pub fn accept_paste_success(
+        &mut self,
+        token: u64,
+        context: LauncherContext,
+        feedback: ActionFeedback,
+    ) -> bool {
+        if self.pending_paste_token != Some(token) {
+            return false;
+        }
+        self.pending_paste_token = None;
+        self.set_context(context);
+        self.show_feedback(feedback);
+        true
+    }
+
+    /// 接受宿主粘贴失败/空剪贴板反馈；仅当前令牌匹配时展示，旧请求错误不得覆盖新状态。
+    pub fn accept_paste_failure(&mut self, token: u64, feedback: ActionFeedback) -> bool {
+        if self.pending_paste_token != Some(token) {
+            return false;
+        }
+        self.pending_paste_token = None;
+        self.show_feedback(feedback);
+        true
+    }
+
+    /// 触发反馈条上的恢复动作；视图只发语义事件或调用本地撤销，不直接碰系统能力。
+    pub fn activate_feedback_action(&mut self) -> bool {
+        let Some(action) = self.feedback.take().and_then(|feedback| feedback.action) else {
+            return false;
+        };
+        match action {
+            FeedbackAction::RetryCopy => {
+                let Some((text, label)) = self.last_copy_request.clone() else {
+                    return false;
+                };
+                self.outbox.push(LauncherEvent::CopyText { text, label });
+                true
+            }
+            FeedbackAction::RetryPaste => {
+                let token = self.mark_paste_requested();
+                self.outbox.push(LauncherEvent::PasteRequested { token });
+                true
+            }
+            FeedbackAction::UndoPaste => {
+                self.invalidate_pending_paste();
+                let _ = self.undo();
+                true
+            }
+            FeedbackAction::RetryShortcut => {
+                let Some(item_id) = self.last_shortcut_request.clone() else {
+                    return false;
+                };
+                self.outbox
+                    .push(LauncherEvent::ShortcutRequested { item_id });
+                true
+            }
+        }
+    }
+
+    /// 撤销最近一次输入/粘贴上下文变更；组合期间拒绝以免破坏输入法预编辑。
+    pub fn undo(&mut self) -> bool {
+        self.restore_history(true)
+    }
+
+    /// 重做最近一次撤销；只重放普通输入状态，不恢复含剪贴板正文的上下文快照。
+    pub fn redo(&mut self) -> bool {
+        self.restore_history(false)
+    }
+
+    /// 是否还有可撤销步骤，供验收与界面状态读取。
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// 当前输入与上下文的轻量快照；不包含选中键或菜单等瞬态 UI 状态。
+    fn snapshot(&self) -> LauncherSnapshot {
+        LauncherSnapshot {
+            text: self.text.clone(),
+            context: self.context.clone(),
+        }
+    }
+
+    /// 比较快照的文本与上下文内容；选区/组合区差异不视为独立撤销步骤。
+    fn same_snapshot_content(left: &LauncherSnapshot, right: &LauncherSnapshot) -> bool {
+        left.text.text() == right.text.text() && left.context == right.context
+    }
+
+    /// 记录一次编辑前的快照并清空重做栈；重复状态不重复占用历史配额。
+    fn push_undo_entry(&mut self, before: LauncherSnapshot) {
+        if Self::same_snapshot_content(&before, &self.snapshot()) {
+            return;
+        }
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|last| Self::same_snapshot_content(last, &before))
+        {
+            self.redo_stack.clear();
+            return;
+        }
+        self.undo_stack.push(before);
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            let overflow = self.undo_stack.len() - MAX_UNDO_STEPS;
+            self.undo_stack.drain(0..overflow);
+        }
+        self.redo_stack.clear();
+    }
+
+    /// 记录编辑前的撤销快照；从剪贴板上下文切换回输入时清空历史，避免敏感正文滞留。
+    fn record_edit_undo(&mut self, before: LauncherSnapshot) {
+        if before.context.is_some() {
+            self.clear_undo_history();
+        } else {
+            self.push_undo_entry(before);
+        }
+    }
+
+    /// 丢弃全部撤销/重做与组合快照；上下文移除、执行或隐私切换后调用。
+    fn clear_undo_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.composition_snapshot = None;
+    }
+
+    /// 在撤销/重做栈之间移动并恢复状态；隐私上下文不会写入重做栈。
+    fn restore_history(&mut self, take_undo: bool) -> bool {
+        if self.text.is_composing() {
+            return false;
+        }
+        self.invalidate_pending_paste();
+        let snapshot = if take_undo {
+            self.undo_stack.pop()
+        } else {
+            self.redo_stack.pop()
+        };
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        let current = self.snapshot();
+        if current.context.is_none() {
+            let target = if take_undo {
+                &mut self.redo_stack
+            } else {
+                &mut self.undo_stack
+            };
+            target.push(current);
+            if target.len() > MAX_UNDO_STEPS {
+                let overflow = target.len() - MAX_UNDO_STEPS;
+                target.drain(0..overflow);
+            }
+        } else {
+            self.redo_stack.clear();
+        }
+        self.restore_snapshot(snapshot);
+        true
+    }
+
+    /// 把历史快照写回查询/上下文并按实际差异补发宿主事件，保持输入法与选中稳定。
+    fn restore_snapshot(&mut self, mut snapshot: LauncherSnapshot) {
+        let old_text = self.text.text().to_owned();
+        let old_context = self.context.clone();
+        snapshot.text.clear_mark();
+        let new_text = snapshot.text.text().to_owned();
+        self.text = snapshot.text;
+        self.context = snapshot.context;
+        self.data.search = None;
+        self.launch_error = None;
+        self.feedback = None;
+        self.expanded_search = false;
+        self.user_navigated = false;
+        self.hover_key = None;
+        self.brand_menu = None;
+        self.action_menu = None;
+        self.reset_scroll();
+        if old_context != self.context {
+            self.outbox.push(LauncherEvent::ContextChanged {
+                context: self.context.clone(),
+            });
+        }
+        if old_text != new_text {
+            self.outbox
+                .push(LauncherEvent::QueryChanged { query: new_text });
+        }
+        if self.context.is_none() && self.text.text().trim().is_empty() {
+            self.reconcile(None, None, ReconcileMode::RestoreHome);
+        } else if self.context.is_some() {
+            self.selected = None;
+        } else {
+            // 恢复查询后等待宿主回填结果，期间清空选中防止回车误执行旧条目。
+            self.selected = None;
+        }
     }
 
     /// 当前是否处于首页模式（无查询内容、无上下文）。
@@ -1269,11 +1532,14 @@ impl LauncherController {
 
     /// 直接替换输入文本（宿主预填、演示场景与测试）；等价于一次完整提交。
     pub fn set_query_text(&mut self, query: &str) -> bool {
+        self.invalidate_pending_paste();
         if self.text.text() == query {
             return false;
         }
+        let before = self.snapshot();
         let changed = self.text.set_text(query);
         if changed {
+            self.record_edit_undo(before);
             self.after_text_changed();
         }
         changed
@@ -1286,10 +1552,13 @@ impl LauncherController {
         if !had_text && !had_context {
             return;
         }
+        let before = self.snapshot();
+        self.invalidate_pending_paste();
         self.text.clear();
         self.context = None;
         self.data.search = None;
         self.launch_error = None;
+        self.feedback = None;
         self.expanded_search = false;
         self.user_navigated = false;
         self.hover_key = None;
@@ -1297,8 +1566,12 @@ impl LauncherController {
         self.brand_menu = None;
         self.reset_scroll();
         if had_context {
+            // 粘贴上下文被移除后丢弃历史，避免剪贴板正文继续留在撤销栈内存。
+            self.clear_undo_history();
             self.outbox
                 .push(LauncherEvent::ContextChanged { context: None });
+        } else {
+            self.push_undo_entry(before);
         }
         if had_text {
             self.outbox.push(LauncherEvent::QueryChanged {
@@ -1310,12 +1583,14 @@ impl LauncherController {
 
     /// 文本变化后的统一状态迁移：清空旧搜索、上下文与错误，重置展开与滚动。
     fn after_text_changed(&mut self) {
+        self.invalidate_pending_paste();
         if self.context.take().is_some() {
             self.outbox
                 .push(LauncherEvent::ContextChanged { context: None });
         }
         self.data.search = None;
         self.launch_error = None;
+        self.feedback = None;
         self.expanded_search = false;
         self.user_navigated = false;
         self.hover_key = None;
@@ -1347,11 +1622,26 @@ impl LauncherController {
         if self.brand_menu.is_some() || self.action_menu.is_some() {
             return false;
         }
+        self.invalidate_pending_paste();
+        let was_composing = self.text.is_composing();
+        let base = if was_composing {
+            self.composition_snapshot.take()
+        } else {
+            Some(self.snapshot())
+        };
         let outcome = self.text.replace_text_in_range(range_utf16, new_text);
         if outcome.text_changed || outcome.composition_ended {
+            if let Some(base) = base
+                && !Self::same_snapshot_content(&base, &self.snapshot())
+            {
+                self.record_edit_undo(base);
+            }
             self.after_text_changed();
             true
         } else {
+            if let Some(base) = base {
+                self.composition_snapshot = Some(base);
+            }
             outcome.caret_moved
         }
     }
@@ -1366,12 +1656,23 @@ impl LauncherController {
         if self.brand_menu.is_some() || self.action_menu.is_some() {
             return false;
         }
+        self.invalidate_pending_paste();
         let was_composing = self.text.is_composing();
+        if !was_composing {
+            // 组合只记录起点快照，预编辑更新不重复入栈；撤销时整段回到组合前。
+            self.composition_snapshot = Some(self.snapshot());
+        }
         let outcome =
             self.text
                 .replace_and_mark_text_in_range(range_utf16, new_text, selected_range_utf16);
         if new_text.is_empty() && was_composing {
             // IME 取消组合：移除预编辑文本；若文本因此变化则按普通变更处理。
+            if let Some(base) = self.composition_snapshot.take()
+                && outcome.text_changed
+                && !Self::same_snapshot_content(&base, &self.snapshot())
+            {
+                self.record_edit_undo(base);
+            }
             if outcome.text_changed {
                 self.after_text_changed();
             }
@@ -1386,6 +1687,12 @@ impl LauncherController {
             return false;
         }
         if self.text.unmark_text() {
+            self.invalidate_pending_paste();
+            if let Some(base) = self.composition_snapshot.take()
+                && !Self::same_snapshot_content(&base, &self.snapshot())
+            {
+                self.record_edit_undo(base);
+            }
             self.after_text_changed();
             true
         } else {
@@ -1436,12 +1743,18 @@ impl LauncherController {
     }
 
     /// 设置上下文标签：清空查询、搜索与错误，选中项待宿主回填可处理命令后落到首项。
+    ///
+    /// 从普通输入/首页进入上下文时记录一次可撤销快照，供 Ctrl+Z 或反馈条“撤销”
+    /// 恢复粘贴前的查询；已有上下文被替换时清空历史，避免剪贴板正文进入撤销栈。
     pub fn set_context(&mut self, context: LauncherContext) {
+        self.invalidate_pending_paste();
+        let before = self.snapshot();
         let had_text = !self.text.text().is_empty();
         self.text.clear();
         self.context = Some(context);
         self.data.search = None;
         self.launch_error = None;
+        self.feedback = None;
         self.expanded_search = false;
         self.user_navigated = false;
         self.hover_key = None;
@@ -1449,6 +1762,11 @@ impl LauncherController {
         self.action_menu = None;
         self.selected = None;
         self.reset_scroll();
+        if before.context.is_none() {
+            self.push_undo_entry(before);
+        } else {
+            self.clear_undo_history();
+        }
         if had_text {
             self.outbox.push(LauncherEvent::QueryChanged {
                 query: String::new(),
@@ -1461,9 +1779,12 @@ impl LauncherController {
 
     /// 移除上下文标签并回到首页；选中项恢复为记住的首页选择。
     pub fn clear_context(&mut self) {
+        self.invalidate_pending_paste();
         if self.context.take().is_some() {
             self.action_menu = None;
             self.brand_menu = None;
+            self.feedback = None;
+            self.clear_undo_history();
             self.reset_scroll();
             self.outbox
                 .push(LauncherEvent::ContextChanged { context: None });
@@ -1976,20 +2297,36 @@ impl LauncherController {
         let Some(item) = self.find_item_by_key(&menu.target_key) else {
             return false;
         };
+        self.invalidate_pending_paste();
+        self.feedback = None;
         match action {
             ItemMenuAction::Open => {
                 self.outbox.push(LauncherEvent::Execute { item });
             }
             ItemMenuAction::CopyTarget => {
-                let Some(target) = item.target.clone() else {
+                let plugin_like =
+                    item.source == ItemSource::Plugin || item.kind == ItemKind::Command;
+                // 插件命令的 `target` 可能携带 `pluginId:commandId` 用作动作定位，但菜单承诺
+                // 复制的是插件 ID；优先从稳定条目 ID `plugin:<id>:<command>` 提取插件 ID，
+                // 解析失败才退回宿主目标文本，避免把命令键误当插件 ID 交给剪贴板。
+                let text = if plugin_like {
+                    item.id
+                        .strip_prefix("plugin:")
+                        .and_then(|rest| rest.split_once(':'))
+                        .map(|(plugin_id, _)| plugin_id.to_owned())
+                        .or_else(|| item.target.clone())
+                } else {
+                    item.target.clone()
+                };
+                let Some(text) = text else {
                     return false;
                 };
-                let (text, label) =
-                    if item.source == ItemSource::Plugin || item.kind == ItemKind::Command {
-                        (target, "插件 ID 已复制")
-                    } else {
-                        (target, "路径已复制")
-                    };
+                let label = if plugin_like {
+                    "插件 ID 已复制"
+                } else {
+                    "路径已复制"
+                };
+                self.last_copy_request = Some((text.clone(), label.to_owned()));
                 self.outbox.push(LauncherEvent::CopyText {
                     text,
                     label: label.to_owned(),
@@ -1999,7 +2336,7 @@ impl LauncherController {
                 self.toggle_pinned(&item);
             }
             ItemMenuAction::SetShortcut => {
-                let _ = &item;
+                self.last_shortcut_request = Some(item.id.clone());
                 self.outbox.push(LauncherEvent::ShortcutRequested {
                     item_id: item.id.clone(),
                 });
@@ -2102,6 +2439,8 @@ impl LauncherController {
     /// 执行当前选中项（回车/点击共用）：即时结果发 `ExecuteInstant`，其余发 `Execute`。
     pub fn execute_selected(&mut self) -> bool {
         self.close_menus();
+        self.invalidate_pending_paste();
+        self.feedback = None;
         let Some(key) = self.selected.clone() else {
             return false;
         };
@@ -2138,6 +2477,16 @@ impl LauncherController {
     /// 合成测试由 `TextField` 的 `ime_replace_text` 路径进入。
     pub fn handle_key(&mut self, chord: &KeyChord) -> bool {
         let key = chord.normalized_key();
+        // 只有真正会发出 PasteRequested 的 Ctrl/⌘+V 保留待粘贴；任何其他按键先取消
+        // 未完成的粘贴请求，防止用户继续导航/输入后迟到剪贴板正文落到新状态。
+        let starts_paste = self.brand_menu.is_none()
+            && self.action_menu.is_none()
+            && !self.text.is_composing()
+            && chord.primary_modifier()
+            && key == "v";
+        if !starts_paste {
+            self.invalidate_pending_paste();
+        }
         if chord.alt && !chord.ctrl && !chord.platform && key == "space" {
             self.outbox.push(LauncherEvent::HideRequested);
             return true;
@@ -2168,7 +2517,20 @@ impl LauncherController {
                     return true;
                 }
                 "v" => {
-                    self.outbox.push(LauncherEvent::PasteRequested);
+                    let token = self.mark_paste_requested();
+                    self.outbox.push(LauncherEvent::PasteRequested { token });
+                    return true;
+                }
+                "z" if chord.shift => {
+                    let _ = self.redo();
+                    return true;
+                }
+                "y" => {
+                    let _ = self.redo();
+                    return true;
+                }
+                "z" => {
+                    let _ = self.undo();
                     return true;
                 }
                 "a" => {
@@ -2197,13 +2559,17 @@ impl LauncherController {
                 true
             }
             "backspace" if !chord.alt && !chord.ctrl && !chord.platform => {
+                let before = self.snapshot();
                 if self.text.backspace() {
+                    self.record_edit_undo(before);
                     self.after_text_changed();
                 }
                 true
             }
             "delete" if !chord.alt && !chord.ctrl && !chord.platform => {
+                let before = self.snapshot();
                 if self.text.delete_forward() {
+                    self.record_edit_undo(before);
                     self.after_text_changed();
                 }
                 true
@@ -2212,12 +2578,15 @@ impl LauncherController {
         }
     }
 
-    /// Esc 逐层返回：关闭菜单 → 移除上下文 → 清空查询 → 请求隐藏窗口。
+    /// Esc 逐层返回：关闭菜单 → 关闭反馈 → 移除上下文 → 清空查询 → 请求隐藏窗口。
     fn handle_escape(&mut self) {
         if self.action_menu.take().is_some() {
             return;
         }
         if self.brand_menu.take().is_some() {
+            return;
+        }
+        if self.feedback.take().is_some() {
             return;
         }
         if self.context.is_some() {
@@ -2547,6 +2916,11 @@ impl TextField {
         }
         self.selection = 0..self.text.len();
         self.reversed = false;
+    }
+
+    /// 清除组合区标记但保留文本与选区；撤销恢复快照时避免带入旧输入法组合态。
+    pub(crate) fn clear_mark(&mut self) {
+        self.marked = None;
     }
 
     /// 把插入点/选区活动端放到指定字节；`extend` 时保留原锚点扩展选区。

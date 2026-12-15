@@ -1,3 +1,5 @@
 // @author kongweiguang
 #define RT_MANIFEST 24
 1 RT_MANIFEST "runba.manifest.xml"
+1 ICON "runba.ico"
+#include "runba_version.gen.rc"

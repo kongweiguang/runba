@@ -21,15 +21,16 @@ use runba_launcher_view::{
 };
 use runba_nsh_runtime::NshLaunch;
 #[cfg(windows)]
-use runba_platform::windows::PlatformRuntime;
-use runba_platform::{CleanupReport, SessionConfig, SessionStatus};
+use runba_platform::windows::{PlatformRuntime, TimerResolutionGuard};
+use runba_platform::{CleanupReport, SessionConfig, SessionStatus, Shortcut};
 use runba_plugin_center::{
     CenterTheme, InitialData, PluginCenterEvent, PluginCenterView, PluginCenterViewOptions,
     open_plugin_center_window,
 };
 use runba_settings_view::{
-    HostReadback, PortError, SettingsInitial, SettingsSection, SettingsState, SettingsView,
-    SettingsViewEvent, SettingsViewOptions, ShortcutReadback, open_settings_window,
+    HostReadback, PluginPermissionOutcome, PortError, SettingsHostEffect, SettingsInitial,
+    SettingsSection, SettingsState, SettingsView, SettingsViewEvent, SettingsViewOptions,
+    ShortcutReadback, open_settings_window,
 };
 
 use crate::{BootOptions, DesktopHost};
@@ -91,6 +92,10 @@ pub(super) trait RuntimeHost: HostShell {
     /// 暴露为后端 `HostShell` 使用，避免重复维护状态。
     fn as_shell(&mut self) -> &mut dyn HostShell;
 
+    /// 安装平台事件唤醒回调；Windows/Unix 已分别接入热键、IPC 与托盘事件，
+    /// 未覆盖的平台实现保持空操作，主循环仍保留兜底超时推进定时工作。
+    fn set_wake_notifier(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+
     /// 平台隐藏宿主窗口原始句柄；Windows 集成验收可向它投递 WM_HOTKEY/WM_COMMAND。
     fn host_window_raw(&self) -> Option<isize> {
         None
@@ -112,6 +117,11 @@ impl RuntimeHost for PlatformRuntime {
     /// 后端通过同一对象调用 HostShell 方法。
     fn as_shell(&mut self) -> &mut dyn HostShell {
         self
+    }
+
+    /// 把平台热键/IPC/托盘事件接到桌面主循环的唤醒通道。
+    fn set_wake_notifier(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        PlatformRuntime::set_wake_notifier(self, wake);
     }
 
     /// 暴露真实隐藏宿主窗口句柄供私有桌面验收投递 WM_HOTKEY，验证独立快捷键链路。
@@ -181,6 +191,7 @@ pub struct LauncherRuntime {
     applied_settings: SettingsState,
     startup_settings_applied: bool,
     initial_shortcut: String,
+    initial_shortcut_explicit: bool,
     theme: ThemeKind,
     system: Arc<dyn DesktopSystemPort>,
     system_dark: bool,
@@ -191,18 +202,40 @@ pub struct LauncherRuntime {
     restore_in_progress: bool,
     restore_reopen_settings: bool,
     restore_error: Option<String>,
+    wake: Arc<tokio::sync::Notify>,
+    wake_hook: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(windows)]
+    timer_resolution: Option<TimerResolutionGuard>,
     _subscription: Subscription,
+    _window_closed_subscription: Subscription,
     quit_requested: bool,
     last_shutdown: Option<LauncherShutdown>,
 }
 
 impl LauncherRuntime {
+    /// 主循环无外部事件时的兜底等待超时。
+    ///
+    /// 热键、IPC、托盘、视图、后台搜索/索引/插件与设置端口都已通过 Notify 唤醒，
+    /// 隐藏空闲不需要空转；5 分钟仅作为漏唤醒保险，避免 30 秒级兜底 tick 被
+    /// Windows 15.6ms CPU 计时量化放大为可观的常驻占用，同时保留漏事件自愈能力。
+    pub const ACTIVITY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
     /// 在 GPUI 主线程启动真实会话：先建视图/桥接，再接平台会话与异步初始化。
     ///
     /// 平台窗口与非隐藏启动在 `show_when_ready` / `--hidden` 对应的时机显示；
     /// 初始化失败会显示可重试错误卡，不会静默把空窗口当成功。任何平台启动失败
     /// 都会同步关闭已创建的共享宿主，避免留下运行时与线程。
     pub fn start(app: &mut App, options: LauncherStartOptions) -> Result<Self, String> {
+        Self::start_with_shortcut_priority(app, options, false)
+    }
+
+    /// 按命令行显式快捷键策略启动会话；`--shortcut` 显式配置优先于持久化/默认设置，
+    /// 避免启动设置阶段把用户明确传入的快捷键覆盖回 `Alt+Space`。
+    pub fn start_with_shortcut_priority(
+        app: &mut App,
+        options: LauncherStartOptions,
+        initial_shortcut_explicit: bool,
+    ) -> Result<Self, String> {
         let mut host = DesktopHost::boot(BootOptions::default())
             .map_err(|error| format!("启动共享运行时宿主失败：{error}"))?;
         let handle = host
@@ -221,22 +254,36 @@ impl LauncherRuntime {
             launcher_options,
             app,
         );
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake_hook: Arc<dyn Fn() + Send + Sync> = {
+            let wake = Arc::clone(&wake);
+            Arc::new(move || wake.notify_one())
+        };
         let view = driver.view().clone();
         let events: Arc<Mutex<VecDeque<LauncherEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
         let subscription_events = Arc::clone(&events);
+        let subscription_wake = Arc::clone(&wake_hook);
         let subscription = app.subscribe(&view, move |_view, event: &LauncherEvent, _cx| {
             subscription_events
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push_back(event.clone());
+            subscription_wake();
         });
-        let platform = match start_platform(bridge, &options) {
+        // 任何 GPUI 窗口被系统关闭按钮或外部动作移除时立即唤醒主循环，
+        // 让 prune_closed_windows 在下一 tick 清理句柄并恢复启动器，不能等 300 秒兜底。
+        let window_closed_wake = Arc::clone(&wake_hook);
+        let window_closed_subscription = app.on_window_closed(move |_app, _window_id| {
+            window_closed_wake();
+        });
+        let mut platform = match start_platform(bridge, &options) {
             Ok(platform) => platform,
             Err(error) => {
                 let _ = host.shutdown();
                 return Err(error);
             }
         };
+        platform.set_wake_notifier(Arc::clone(&wake_hook));
         let refresh_interval = if options.refresh_interval.is_zero() {
             Duration::from_millis(250)
         } else {
@@ -256,10 +303,16 @@ impl LauncherRuntime {
         let system_locale = system.system_locale();
         let system_reduced_motion = system.system_reduced_motion();
         let integration = options.integration;
+        if let Some(live) = integration.as_live_plugins() {
+            live.set_wake_notifier(Arc::clone(&wake_hook));
+        }
         let settings_host = integration
             .as_live_plugins()
             .map(|live| live.settings_host());
-        let backend = LauncherBackend::new(
+        if let Some(host) = &settings_host {
+            host.set_wake_notifier(Arc::clone(&wake_hook));
+        }
+        let mut backend = LauncherBackend::new(
             handle,
             options.storage_paths,
             options.index_config,
@@ -267,6 +320,7 @@ impl LauncherRuntime {
             options.show_when_ready,
             Arc::clone(&integration),
         );
+        backend.set_wake_notifier(Arc::clone(&wake_hook));
         Ok(Self {
             host,
             platform,
@@ -287,6 +341,7 @@ impl LauncherRuntime {
             applied_settings: SettingsState::default(),
             startup_settings_applied: false,
             initial_shortcut: options.session.shortcut.clone(),
+            initial_shortcut_explicit,
             theme: options.theme,
             system,
             system_dark,
@@ -297,7 +352,12 @@ impl LauncherRuntime {
             restore_in_progress: false,
             restore_reopen_settings: false,
             restore_error: None,
+            wake,
+            wake_hook,
+            #[cfg(windows)]
+            timer_resolution: None,
             _subscription: subscription,
+            _window_closed_subscription: window_closed_subscription,
             quit_requested: false,
             last_shutdown: None,
         })
@@ -383,6 +443,14 @@ impl LauncherRuntime {
         self.backend.request_manual_refresh();
     }
 
+    /// 插件管理入口已改动活动状态后，立即刷新命令目录与搜索索引。
+    ///
+    /// 插件中心窗口经事件自动触发同一路径；P22 压力基准与其他无窗口管理入口
+    /// 需要显式通知时复用本方法，避免另造一套命令缓存或搜索更新逻辑。
+    pub fn refresh_plugin_commands(&mut self) {
+        self.backend.reload_plugin_commands();
+    }
+
     /// 暴露真实插件组合根，供验收读取同一引擎、中心和设置服务。
     pub fn live_plugins(&self) -> Option<&super::plugins::LivePlugins> {
         self.integration.as_live_plugins()
@@ -427,6 +495,32 @@ impl LauncherRuntime {
         self.theme
     }
 
+    /// 返回主循环下一次应当醒来的最大等待时间。
+    ///
+    /// 热键、IPC、托盘、视图事件、窗口关闭、后台刷新/搜索/图标完成、设置宿主请求
+    /// 与插件任务都已接入 Notify；这里仅返回 300 秒漏唤醒兜底，不再因隐藏拆除
+    /// 图形会话而插入短延迟唤醒。
+    pub fn next_wait_timeout(&self) -> Duration {
+        Self::ACTIVITY_FALLBACK_TIMEOUT
+    }
+
+    /// 等待下一次外部事件或兜底超时，返回 `true` 表示收到 Notify、`false` 表示超时。
+    ///
+    /// Windows/Unix 热键、IPC、托盘/Portal、视图事件、设置宿主请求与后台搜索/图标
+    /// 消息都通过 Notify 立即唤醒主循环；调用方使用
+    /// `ACTIVITY_FALLBACK_TIMEOUT`（5 分钟）作为没有外部事件时的保险超时，隐藏空闲
+    /// 不再周期性空转。返回值供空闲采样区分真实事件与测量截止定时器，避免后者
+    /// 额外触发一次主线程 tick 污染 CPU 统计。
+    pub async fn wait_for_activity(&self, cx: &AsyncApp, timeout: Duration) -> bool {
+        let notified = self.wake.notified();
+        let timer = cx.background_executor().timer(timeout);
+        futures::pin_mut!(notified, timer);
+        match futures::future::select(notified, timer).await {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right(_) => false,
+        }
+    }
+
     /// 主循环单次 tick：平台泵 → 视图事件 → 后台消息 → 设置端口 → 宿主窗口/面板动作 → 窗口驱动。
     ///
     /// 所有磁盘/网络/插件执行都在共享执行器或独立窗口工作线程中完成；主线程只处理
@@ -454,10 +548,11 @@ impl LauncherRuntime {
             if let UiMessage::IndexReloadFinished {
                 search,
                 result,
-                reply,
+                generation,
+                expects_reply,
             } = message
             {
-                self.finish_index_reload(&search, result, reply);
+                self.finish_index_reload(&search, result, generation, expects_reply);
             } else {
                 let shell = self.platform.as_shell();
                 self.backend.handle_message(message, shell);
@@ -469,9 +564,14 @@ impl LauncherRuntime {
         }
         self.handle_settings_requests(cx);
         self.maybe_apply_startup_settings(cx);
+        #[cfg(windows)]
+        self.prepare_gpu_for_windows(cx);
         self.handle_host_events(cx).await;
         self.handle_center_events(cx);
         self.handle_settings_events(cx);
+        // 先取走服务层成功副作用再处理恢复：旧窗口关闭后的历史清除/权限撤销靠这里落地，
+        // 且恢复前已取走的旧状态副作用会在随后 release/reset 中失效。
+        self.handle_settings_service_effects(cx);
         self.process_pending_restore(cx).await;
         loop {
             let actions = self.integration.take_host_actions();
@@ -485,9 +585,14 @@ impl LauncherRuntime {
         let updates = self.backend.take_view_updates();
         self.apply_view_updates(cx, updates);
         self.sync_settings_targets(cx);
+        #[cfg(windows)]
+        self.prepare_gpu_for_windows(cx);
+        self.sync_timer_resolution();
         self.driver.tick(cx).await;
         self.try_open_pending_panel(cx);
         self.prune_closed_windows(cx);
+        self.sync_refresh_visibility();
+        self.sync_timer_resolution();
         if self.backend.quit_requested() {
             self.quit_requested = true;
         }
@@ -495,6 +600,80 @@ impl LauncherRuntime {
             quit_requested: self.quit_requested,
         })
     }
+
+    /// 判断当前是否仍有需要 GPUI 图形会话的窗口或待打开窗口。
+    ///
+    /// 隐藏态必须等窗口驱动处理完隐藏命令后再释放 GPU，而插件中心/设置窗口和
+    /// 待打开标记也属于可见窗口需求，避免在它们创建间隙误切换到 Headless。
+    #[cfg(windows)]
+    fn gpu_window_required(&self) -> bool {
+        self.platform.status().visible
+            || self.driver.window().is_some()
+            || self.center_window.is_some()
+            || self.settings_window.is_some()
+            || self.pending_center
+            || self.pending_settings
+            || self.active_panel.is_some()
+            || self.pending_panel.is_some()
+    }
+
+    /// 在打开窗口前按需连接 GPUI Windows 图形会话。
+    ///
+    /// Windows 上 GPUI 应用启动时保持 Headless，不创建 D3D11 设备与 VSync 线程；
+    /// 首次需要真实窗口前才连接 GPU（懒加载），未创建过窗口的 `--hidden` 实例
+    /// 因此保持低内存。首次连接后默认常驻期间保持图形会话，不在隐藏 1.5 秒后
+    /// 拆除重建，保证真实间隔隐藏后的热键唤起仍为首帧目标内的热路径；只有显式
+    /// 内存压力等确有需要的策略才允许通过 `request_windowing(Headless)` 回收。
+    #[cfg(windows)]
+    fn prepare_gpu_for_windows(&mut self, cx: &mut AsyncApp) {
+        if !self.gpu_window_required() {
+            return;
+        }
+        let windowed = cx.update(|app| app.graphical_environment().is_some());
+        if windowed {
+            return;
+        }
+        let request = cx.update(|app| {
+            app.request_windowing(gpui_kit::WindowingRequest::Windowed(
+                gpui_kit::GraphicalEnvironment::detect(),
+            ))
+        });
+        if let Some(Err(error)) = futures::FutureExt::now_or_never(request) {
+            self.backend.report_host_error(
+                "host:window",
+                "启动器窗口",
+                format!("初始化图形会话失败：{error}"),
+            );
+        }
+    }
+
+    /// 按当前真实存在的启动器 GPUI 窗口同步索引周期刷新开关。
+    ///
+    /// 后端测试外壳可通过逻辑可见性驱动刷新；真实桌面会话必须在 driver.tick
+    /// 处理完显示/隐藏/窗口创建后，以实际启动器窗口是否存在为准：可见时允许
+    /// 周期刷新并在重新显示时立即补刷新，隐藏时暂停，避免隐藏空闲扫描。
+    fn sync_refresh_visibility(&mut self) {
+        self.backend
+            .set_refresh_visible(self.driver.window().is_some());
+    }
+
+    /// 窗口可见时提升计时器精度、隐藏后立即恢复，避免常驻影响系统且保证首帧调度精确。
+    ///
+    /// 必须在窗口驱动之后再次调用：隐藏命令在同一 tick 内移除窗口，若只在驱动前
+    /// 检查，1ms 计时器精度会残留到下一个无关事件才释放。
+    #[cfg(windows)]
+    fn sync_timer_resolution(&mut self) {
+        let visible = self.gpu_window_required();
+        if visible && self.timer_resolution.is_none() {
+            self.timer_resolution = Some(TimerResolutionGuard::acquire());
+        } else if !visible && self.timer_resolution.is_some() {
+            self.timer_resolution = None;
+        }
+    }
+
+    /// 非 Windows 平台不调用 Win32 计时器 API，保持主循环行为不变。
+    #[cfg(not(windows))]
+    fn sync_timer_resolution(&mut self) {}
 
     /// 把后端队列里的视图更新一次性应用到同一 GPUI 实体，保持事件顺序与选中稳定。
     fn apply_view_updates(&mut self, cx: &mut AsyncApp, updates: Vec<ViewUpdate>) {
@@ -851,6 +1030,22 @@ impl LauncherRuntime {
         });
     }
 
+    /// 判断启动时是否允许用持久化快捷键覆盖当前平台请求键。
+    ///
+    /// 显式 CLI `--shortcut` 必须绝对优先；未显式指定时仅在平台请求键与启动选项
+    /// 一致且持久化设置键不同才事务改绑，避免把用户明确指定的冲突键改写成默认键。
+    fn should_apply_persisted_shortcut(
+        initial_shortcut_explicit: bool,
+        persisted_global: &str,
+        platform_active: &str,
+        platform_requested: &str,
+        normalized_initial: &str,
+    ) -> bool {
+        !initial_shortcut_explicit
+            && persisted_global != platform_active
+            && platform_requested == normalized_initial
+    }
+
     /// 首次启动就绪后应用 P06 中持久化的主题/宽度/快捷键/别名/自定义/搜索/隐私设置。
     fn maybe_apply_startup_settings(&mut self, cx: &mut AsyncApp) {
         if self.startup_settings_applied || !self.backend.ready() {
@@ -891,7 +1086,17 @@ impl LauncherRuntime {
             .active
             .clone()
             .unwrap_or_else(|| status.shortcut.requested.clone());
-        if initial.shortcut.global != active && status.shortcut.requested == self.initial_shortcut {
+        let normalized_initial = Shortcut::parse(&self.initial_shortcut)
+            .map(|shortcut| shortcut.normalized())
+            .unwrap_or_else(|_| self.initial_shortcut.clone());
+        let should_rebind = Self::should_apply_persisted_shortcut(
+            self.initial_shortcut_explicit,
+            &initial.shortcut.global,
+            &active,
+            &status.shortcut.requested,
+            &normalized_initial,
+        );
+        if should_rebind {
             if let Ok(new_status) = self.platform.as_shell().rebind(&initial.shortcut.global) {
                 let label = new_status
                     .shortcut
@@ -899,8 +1104,13 @@ impl LauncherRuntime {
                     .unwrap_or_else(|| initial.shortcut.global.clone());
                 self.update_hide_shortcut_view(cx, &label);
             } else {
-                self.applied_settings.shortcut.global = active.clone();
-                self.update_hide_shortcut_view(cx, &active);
+                let latest = self.platform.status();
+                let label = latest
+                    .shortcut
+                    .active
+                    .unwrap_or_else(|| latest.shortcut.requested.clone());
+                self.applied_settings.shortcut.global = label.clone();
+                self.update_hide_shortcut_view(cx, &label);
             }
         } else {
             let label = self
@@ -908,7 +1118,11 @@ impl LauncherRuntime {
                 .status()
                 .shortcut
                 .active
-                .unwrap_or_else(|| initial.shortcut.global.clone());
+                .unwrap_or_else(|| active.clone());
+            if self.initial_shortcut_explicit {
+                // 显式 CLI 快捷键优先：回读与品牌菜单均以平台当前实际请求/生效值为准。
+                self.applied_settings.shortcut.global = label.clone();
+            }
             self.update_hide_shortcut_view(cx, &label);
         }
         let bindings: Vec<(String, String)> = initial
@@ -938,25 +1152,48 @@ impl LauncherRuntime {
             self.show_launcher();
         } else if self.restore_reopen_settings {
             self.restore_reopen_settings = false;
-            self.request_settings_window();
+            self.request_settings_window(cx);
         }
     }
 
-    /// 异步索引重载完成：成功时原子替换索引并回复设置回读，失败时保留旧索引并回滚。
+    /// 异步索引重载完成：仅在代号仍当前且设置等待方仍存活时原子替换索引并回读。
+    ///
+    /// 超时回滚/等待方已关闭时 reply.send 返回错误，必须保留旧索引且不修改
+    /// applied_settings；退出、恢复或新重载已递增代号时直接丢弃旧消息。
     fn finish_index_reload(
         &mut self,
         search: &runba_settings_view::SearchSettings,
         result: Result<AppIndex, IndexError>,
-        reply: Option<std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>>,
+        generation: u64,
+        expects_reply: bool,
     ) {
-        let from_settings = reply.is_some();
-        let outcome = match result {
+        if !self.backend.index_reload_is_current(generation) {
+            return;
+        }
+        // 设置请求必须取回当前代次的回复发送端后才允许应用；超时或会话关闭后
+        // 槽位已被取消/替换，这里不会再改动宿主索引与 applied_settings。
+        let reply = if expects_reply {
+            match self.backend.take_index_reply(generation) {
+                Some(reply) => Some(reply),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let from_settings = expects_reply;
+        match result {
             Ok(index) => {
-                self.backend.apply_reloaded_index(index, search);
-                if from_settings {
-                    self.applied_settings.search = search.clone();
+                let readback = HostReadback::Search(search.clone());
+                let should_apply = match reply {
+                    Some(reply) => reply.send(Ok(readback)).is_ok(),
+                    None => true,
+                };
+                if should_apply {
+                    self.backend.apply_reloaded_index(index, search);
+                    if from_settings {
+                        self.applied_settings.search = search.clone();
+                    }
                 }
-                Ok(HostReadback::Search(search.clone()))
             }
             Err(error) => {
                 let message = format!(
@@ -968,11 +1205,10 @@ impl LauncherRuntime {
                     self.backend
                         .report_host_error("host:index", "应用索引", message.clone());
                 }
-                Err(PortError::new("index-reload", message))
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(PortError::new("index-reload", message)));
+                }
             }
-        };
-        if let Some(reply) = reply {
-            let _ = reply.send(outcome);
         }
     }
 
@@ -1116,12 +1352,14 @@ impl LauncherRuntime {
             })
         });
         let events = Arc::clone(&self.center_events);
+        let wake = Arc::clone(&self.wake_hook);
         let subscription = cx.update(|app| {
             app.subscribe(&view, move |_view, event: &PluginCenterEvent, _cx| {
                 events
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push_back(event.clone());
+                wake();
             })
         });
         let bounds = Bounds::new(point(px(120.0), px(80.0)), size(px(1120.0), px(760.0)));
@@ -1169,12 +1407,14 @@ impl LauncherRuntime {
             })
         });
         let events = Arc::clone(&self.settings_events);
+        let wake = Arc::clone(&self.wake_hook);
         let subscription = cx.update(|app| {
             app.subscribe(&view, move |_view, event: &SettingsViewEvent, _cx| {
                 events
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push_back(event.clone());
+                wake();
             })
         });
         let bounds = Bounds::new(point(px(120.0), px(90.0)), size(px(1120.0), px(800.0)));
@@ -1269,25 +1509,10 @@ impl LauncherRuntime {
                     self.close_settings_window(cx);
                     self.show_launcher();
                 }
-                SettingsViewEvent::HistoryCleared(_) => {
-                    self.backend.clear_history_in_memory();
-                }
-                SettingsViewEvent::PluginPermissionsChanged(outcome) => {
-                    if let Some(live) = self.integration.as_live_plugins() {
-                        live.revoke_explicit_resources_for(&outcome.plugin_id);
-                    }
-                    self.backend.reload_plugin_commands();
-                    if self
-                        .active_panel
-                        .as_ref()
-                        .is_some_and(|panel| panel.plugin_id == outcome.plugin_id)
-                    {
-                        self.close_panel(cx);
-                        if self.driver.window().is_none() {
-                            self.show_launcher();
-                        }
-                    }
-                }
+                // 历史清除与权限变化由共享设置服务的副作用队列统一落地，窗口提前关闭
+                // 导致的视图事件缺失不会丢掉已提交事务的后续处理；此处忽略重复事件。
+                SettingsViewEvent::HistoryCleared(_)
+                | SettingsViewEvent::PluginPermissionsChanged(_) => {}
                 SettingsViewEvent::ConfigImported(outcome)
                 | SettingsViewEvent::DefaultsRestored(outcome) => {
                     self.applied_settings = outcome.state.clone();
@@ -1313,6 +1538,51 @@ impl LauncherRuntime {
         }
     }
 
+    /// 应用设置服务成功事务留下的宿主后续动作。
+    ///
+    /// 视图在会话关闭后会丢弃 worker 晚到消息且不再发射事件，因此历史清除、插件权限
+    /// 变化必须由共享服务队列驱动；每帧在主线程幂等消费，不依赖设置窗口仍存在。
+    fn handle_settings_service_effects(&mut self, cx: &mut AsyncApp) {
+        let effects = self
+            .integration
+            .as_live_plugins()
+            .and_then(|live| live.settings_service())
+            .map(|service| service.take_host_effects())
+            .unwrap_or_default();
+        for effect in effects {
+            match effect {
+                SettingsHostEffect::HistoryCleared(_) => {
+                    self.backend.clear_history_in_memory();
+                }
+                SettingsHostEffect::PluginPermissionsChanged(outcome) => {
+                    self.apply_plugin_permissions_changed(cx, &outcome);
+                }
+            }
+        }
+    }
+
+    /// 权限授权/撤销成功后同步主窗口：释放被撤销权限的显式资源并刷新插件命令与面板。
+    fn apply_plugin_permissions_changed(
+        &mut self,
+        cx: &mut AsyncApp,
+        outcome: &PluginPermissionOutcome,
+    ) {
+        if let Some(live) = self.integration.as_live_plugins() {
+            live.revoke_explicit_resources_for(&outcome.plugin_id);
+        }
+        self.backend.reload_plugin_commands();
+        if self
+            .active_panel
+            .as_ref()
+            .is_some_and(|panel| panel.plugin_id == outcome.plugin_id)
+        {
+            self.close_panel(cx);
+            if self.driver.window().is_none() {
+                self.show_launcher();
+            }
+        }
+    }
+
     /// 执行插件接线排队的宿主动作。
     fn handle_host_action(&mut self, cx: &mut AsyncApp, action: HostAction) {
         match action {
@@ -1320,7 +1590,7 @@ impl LauncherRuntime {
                 self.request_plugin_center(cx, query, import);
             }
             HostAction::OpenSettings => {
-                self.request_settings_window();
+                self.request_settings_window(cx);
             }
             HostAction::UsePlugin { plugin_id, version } => {
                 self.use_plugin(cx, &plugin_id, &version);
@@ -1399,6 +1669,7 @@ impl LauncherRuntime {
         self.pending_center = true;
         let _ = self.platform.as_shell().hide();
         let host_events = Arc::clone(&self.host_events);
+        let wake = Arc::clone(&self.wake_hook);
         handle.spawn_blocking(move || {
             let initial = backend.initial_data();
             host_events
@@ -1409,12 +1680,26 @@ impl LauncherRuntime {
                     query,
                     import,
                 });
+            wake();
         });
     }
 
     /// 请求打开设置窗口：首次在共享阻塞池读取 SQLite/P11 初始快照，再开独立窗口。
-    fn request_settings_window(&mut self) {
-        if self.settings_window.is_some() || self.pending_settings {
+    fn request_settings_window(&mut self, cx: &mut AsyncApp) {
+        if let Some(state) = self.settings_window.as_ref() {
+            let window = state.window;
+            // 已有设置窗口时隐藏启动器并激活/聚焦目标设置窗口；快捷键意图由视图立即应用，
+            // 避免 runtime 直接返回后用户点击菜单看似无响应。
+            let _ = self.platform.as_shell().hide();
+            cx.update(|app| {
+                let _ = window.update(app, |view, window, cx| {
+                    view.activate_from_host(window, cx);
+                });
+            });
+            return;
+        }
+        if self.pending_settings {
+            let _ = self.platform.as_shell().hide();
             return;
         }
         let service = self
@@ -1435,6 +1720,7 @@ impl LauncherRuntime {
         self.pending_settings = true;
         let _ = self.platform.as_shell().hide();
         let host_events = Arc::clone(&self.host_events);
+        let wake = Arc::clone(&self.wake_hook);
         handle.spawn_blocking(move || {
             let initial = service.initial_snapshot();
             host_events
@@ -1443,6 +1729,7 @@ impl LauncherRuntime {
                 .push_back(HostEvent::SettingsReady {
                     initial: Box::new(initial),
                 });
+            wake();
         });
     }
 
@@ -1603,7 +1890,19 @@ impl LauncherRuntime {
                         host.clone().into(),
                         cx,
                     );
-                    host.update(cx, |host, cx| host.focus(window, cx));
+                    // 面板 Esc 的组合态必须来自真实 AppView；把宿主查询闭包绑定到
+                    // 当前面板，隐藏面板时随 PanelState 一起释放，不残留旧实体引用。
+                    let host_for_probe = host.clone();
+                    view.set_panel_composition_probe(Arc::new(move |window, app| {
+                        host_for_probe.update(app, |host, cx| host.has_ime_composition(window, cx))
+                    }));
+                    // 激活/重显示时由视图把焦点转交当前真实 AppView，而不是写回
+                    // 启动器隐藏查询框；该回调随 hide_panel 清除。
+                    let host_for_focus = host.clone();
+                    view.set_panel_focus_restorer(move |window, app| {
+                        host_for_focus.update(app, |host, cx| host.focus_app(window, cx))
+                    });
+                    let _ = view.focus_active_input(window, cx);
                     Ok(host)
                 },
             )
@@ -1660,7 +1959,7 @@ impl LauncherRuntime {
             cx.update(|app| {
                 let _ = handle.update(app, |view, window, cx| {
                     view.hide_panel(cx);
-                    window.focus(view.focus_handle(), cx);
+                    let _ = view.focus_active_input(window, cx);
                 });
             });
         } else {
@@ -1707,6 +2006,12 @@ impl LauncherRuntime {
             (None, host) => host,
         };
         self.driver.shutdown_window(cx).await;
+        // 退出只释放可见期计时器精度；默认常驻期间保持图形会话，不在隐藏或
+        // 会话收尾时拆除 GPU 设备，避免下一次窗口显示重新承担冷图形初始化。
+        #[cfg(windows)]
+        {
+            self.timer_resolution = None;
+        }
         let outcome = LauncherShutdown {
             status,
             cleanup,
@@ -1778,24 +2083,35 @@ fn start_platform(
 /// 退出后由 CLI 打印与 P05 一致的会话摘要；初始化/平台启动失败在进入循环前
 /// 就会返回错误并关闭已创建资源，不会留下后台 GPUI 事件循环。
 pub fn run_gui_session(options: LauncherStartOptions) -> Result<LauncherRunOutcome, String> {
+    run_gui_session_with_shortcut_priority(options, false)
+}
+
+/// 启动真实 GUI 会话并携带显式命令行快捷键优先级；不改变既有 `run_gui_session` 调用者。
+pub fn run_gui_session_with_shortcut_priority(
+    options: LauncherStartOptions,
+    shortcut_explicit: bool,
+) -> Result<LauncherRunOutcome, String> {
     let outcome: Arc<Mutex<Option<Result<LauncherRunOutcome, String>>>> =
         Arc::new(Mutex::new(None));
     let outcome_for_run = Arc::clone(&outcome);
     // 隐藏启动器时会移除最后一个窗口；必须使用显式退出，否则 GPUI 默认的
     // LastWindowClosed 会把“隐藏”误当成应用退出，导致托盘/热键/IPC 一起消失。
-    gpui_kit::application()
-        .with_quit_mode(gpui_kit::QuitMode::Explicit)
-        .run(move |cx: &mut App| {
-            let outcome = Arc::clone(&outcome_for_run);
-            cx.spawn(async move |cx: &mut AsyncApp| {
-                let result = run_session_foreground(cx, options).await;
-                *outcome
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
-                cx.update(|app| app.quit());
-            })
-            .detach();
-        });
+    let application = gpui_kit::application().with_quit_mode(gpui_kit::QuitMode::Explicit);
+    // Windows 启动时先保持 Headless：未显示窗口的隐藏进程不创建 D3D11 设备与
+    // VSync 线程；首次展示或打开设置/插件中心前由 tick 按需连接图形会话。
+    #[cfg(windows)]
+    let application = application.with_windowing(gpui_kit::WindowingRequest::Headless);
+    application.run(move |cx: &mut App| {
+        let outcome = Arc::clone(&outcome_for_run);
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let result = run_session_foreground(cx, options, shortcut_explicit).await;
+            *outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+            cx.update(|app| app.quit());
+        })
+        .detach();
+    });
     let result = outcome
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1807,8 +2123,11 @@ pub fn run_gui_session(options: LauncherStartOptions) -> Result<LauncherRunOutco
 async fn run_session_foreground(
     cx: &mut AsyncApp,
     options: LauncherStartOptions,
+    shortcut_explicit: bool,
 ) -> Result<LauncherRunOutcome, String> {
-    let mut session = cx.update(|app| LauncherRuntime::start(app, options))?;
+    let mut session = cx.update(|app| {
+        LauncherRuntime::start_with_shortcut_priority(app, options, shortcut_explicit)
+    })?;
     let mut fatal_error = None;
     loop {
         match session.tick(cx).await {
@@ -1822,9 +2141,8 @@ async fn run_session_foreground(
                 break;
             }
         }
-        cx.background_executor()
-            .timer(Duration::from_millis(16))
-            .await;
+        let timeout = session.next_wait_timeout();
+        let _ = session.wait_for_activity(cx, timeout).await;
     }
     let shutdown = session.shutdown(cx).await;
     if let Some(error) = fatal_error {
@@ -1835,4 +2153,62 @@ async fn run_session_foreground(
         cleanup: shutdown.cleanup,
         host_error: shutdown.host_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LauncherRuntime;
+
+    /// 显式 CLI 快捷键高于持久化/默认设置，即使两者相同或平台处于冲突也不得重绑覆盖。
+    #[test]
+    fn explicit_cli_shortcut_takes_priority_over_persisted_settings() {
+        assert!(!LauncherRuntime::should_apply_persisted_shortcut(
+            true,
+            "Alt+Space",
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F11",
+        ));
+        assert!(!LauncherRuntime::should_apply_persisted_shortcut(
+            true,
+            "Alt+Space",
+            "Alt+Space",
+            "Alt+Space",
+            "Alt+Space",
+        ));
+    }
+
+    /// 未显式指定时才应用持久化快捷键；平台请求键已被其他来源改动时不覆盖。
+    #[test]
+    fn persisted_shortcut_applies_only_for_implicit_matching_startup() {
+        assert!(LauncherRuntime::should_apply_persisted_shortcut(
+            false,
+            "Ctrl+Alt+Shift+F8",
+            "Alt+Space",
+            "Alt+Space",
+            "Alt+Space",
+        ));
+        assert!(!LauncherRuntime::should_apply_persisted_shortcut(
+            false,
+            "Ctrl+Alt+Shift+F8",
+            "Alt+Space",
+            "Ctrl+Alt+Shift+F11",
+            "Alt+Space",
+        ));
+        // 持久化键与当前激活键相同则无需重绑；请求键不等于启动选项时也不抢夺平台状态。
+        assert!(!LauncherRuntime::should_apply_persisted_shortcut(
+            false,
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F11",
+        ));
+        assert!(!LauncherRuntime::should_apply_persisted_shortcut(
+            false,
+            "Alt+Space",
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F11",
+            "Alt+Space",
+        ));
+    }
 }

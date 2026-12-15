@@ -571,6 +571,7 @@ pub(crate) fn lookup_var_ci<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use runba_contracts::{
         ActionKind, IconKind, ItemId, ResultItem, ResultKind, ResultSource, validate_action,
         validate_result_item,

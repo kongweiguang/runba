@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::AnyView;
+use gpui_kit::{AnyView, App, Window};
 use serde::{Deserialize, Serialize};
 
 /// 条目种类，与 P03 契约 `ResultKind` 对齐。
@@ -438,6 +438,19 @@ impl LauncherContext {
         })
     }
 
+    /// 从用户主动粘贴的剪贴板文本构造可移除上下文。
+    ///
+    /// 剪贴板可能包含密码、令牌等敏感内容：`input` 仍保留完整原文供用户显式选中的命令使用，
+    /// 但标签只给出类型与字符数，不回显正文，也避免较长内容撑破 96 字预览；内容识别仍复用
+    /// `from_text` 的 JSON/网址判断，不把普通文本误报为结构化类型。
+    pub fn from_clipboard_text(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let mut context = Self::from_text(text);
+        let chars = context.input.chars().count();
+        context.label = format!("剪贴板{} · {chars} 字符", context.kind.label());
+        context
+    }
+
     /// 为宿主已上传句柄的图片构造上下文；标签使用纯文件名或默认“图片”。
     pub fn image_handle(handle: impl Into<String>, name: Option<&str>) -> Self {
         let label = name
@@ -496,16 +509,24 @@ fn is_image_name(name: &str) -> bool {
         .any(|extension| lower.ends_with(extension))
 }
 
+/// 嵌入面板输入法组合状态探针。
+///
+/// 面板打开后键盘焦点在内嵌视图内部，启动器保留的查询框不接收组合输入；
+/// 宿主据此把真实 AppView 的 IME 标记区暴露给捕获阶段，避免用启动器
+/// controller 的状态误判面板 Esc。参数为当前窗口与 App，返回真实组合态。
+pub type PanelCompositionProbe = Arc<dyn Fn(&mut Window, &mut App) -> bool + 'static>;
+
 /// 可嵌入启动器窗口的插件面板状态。
 ///
-/// 只保存标题与类型擦除的 GPUI 视图句柄，不在这里判断插件类型；NSH/脚本宿主
-/// 负责创建真实面板实体。面板打开期间启动器控制器状态保持不变，返回时无需重建
-/// 查询、选中、展开或滚动位置。
+/// 只保存标题、类型擦除的 GPUI 视图句柄与宿主组合态探针，不在这里判断插件类型；
+/// NSH/脚本宿主负责创建真实面板实体。面板打开期间启动器控制器状态保持不变，
+/// 返回时无需重建查询、选中、展开或滚动位置。
 #[derive(Clone)]
 pub struct PanelState {
     pub title: String,
     pub subtitle: Option<String>,
     pub view: AnyView,
+    pub composition_probe: Option<PanelCompositionProbe>,
 }
 
 /// 宿主传给视图的完整数据快照。
@@ -529,6 +550,40 @@ pub struct LaunchError {
     pub item_id: String,
     pub title: String,
     pub reason: String,
+}
+
+/// 主界面动作反馈级别；成功/信息用轻量提示，错误保留到用户重试、关闭或下一次输入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// 反馈条可触发的恢复动作；只表达视图状态机语义，不直接访问系统剪贴板或设置文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackAction {
+    /// 重新发出上次复制请求（路径/插件 ID 等宿主受控复制对象不变）。
+    RetryCopy,
+    /// 重新发出粘贴请求；只有这次显式触发才会再次读取剪贴板。
+    RetryPaste,
+    /// 撤销刚才的粘贴上下文并恢复粘贴前的查询与焦点状态。
+    UndoPaste,
+    /// 重新打开独立快捷键设置入口。
+    RetryShortcut,
+}
+
+/// 宿主受控动作完成后回填给启动器的可读反馈。
+///
+/// 文案不包含剪贴板正文或敏感数据；`detail` 只用于解释原因与下一步可操作项，
+/// 由视图统一绘制为不改变布局高度的浮层提示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionFeedback {
+    pub kind: FeedbackKind,
+    pub title: String,
+    pub detail: Option<String>,
+    pub action: Option<FeedbackAction>,
 }
 
 /// 品牌菜单（右上角 Runba 入口）的动作集合。
@@ -573,7 +628,8 @@ pub enum LauncherEvent {
         result: String,
         open: LauncherItem,
     },
-    /// 复制文本请求；P09 不写系统剪贴板，由宿主执行受控复制。
+    /// 复制文本请求；视图不写系统剪贴板，由宿主执行受控复制并回填成功/失败反馈。
+    /// `label` 仍是成功后的用户可读回执文案（如“路径已复制”），兼容既有宿主与验收。
     CopyText {
         text: String,
         label: String,
@@ -613,8 +669,11 @@ pub enum LauncherEvent {
     },
     OpenSettings,
     CheckUpdates,
-    /// 用户按下 Ctrl+V：宿主负责受控读取剪贴板并调用 `set_context`，视图不接触系统剪贴板。
-    PasteRequested,
+    /// 用户按下 Ctrl+V：携带视图单调递增请求令牌，宿主读取剪贴板后原样回填，
+    /// 只接受匹配当前待粘贴令牌的结果；输入法组合期间不会发出该事件。
+    PasteRequested {
+        token: u64,
+    },
     /// 空首页按 Esc 或菜单选择隐藏窗口；由 P05 适配器执行真实隐藏并恢复焦点。
     HideRequested,
     /// 菜单选择退出 Runba。
@@ -665,15 +724,34 @@ mod tests {
         assert_eq!(plain.kind, ContextKind::Text);
         assert_eq!(plain.label, "hello world");
 
-        let file = LauncherContext::from_paths(&["C:\\demo\\文档\\报告.pdf"]).expect("文件上下文");
+        // 剪贴板上下文保留完整原文供显式命令使用，但标签不得回显可能的密码/令牌。
+        let secret = LauncherContext::from_clipboard_text("p@ssw0rd-秘密");
+        assert_eq!(secret.kind, ContextKind::Text);
+        assert_eq!(secret.input, "p@ssw0rd-秘密");
+        assert_eq!(secret.label, "剪贴板文本 · 11 字符");
+        assert!(!secret.label.contains("p@ssw0rd"));
+        let pasted_json = LauncherContext::from_clipboard_text("{\"token\":\"secret\"}");
+        assert_eq!(pasted_json.kind, ContextKind::Json);
+        assert_eq!(pasted_json.label, "剪贴板JSON · 18 字符");
+
+        // 路径按宿主平台构造，使 Windows 反斜杠与 Unix 正斜杠实现都验证真实
+        // Path::file_name 行为，同时保持“标签只保留纯文件名”的同一断言强度。
+        let base = if cfg!(windows) { r"C:\demo" } else { "/demo" };
+        let sep = std::path::MAIN_SEPARATOR;
+        let file_path = format!("{base}{sep}文档{sep}报告.pdf");
+        let file = LauncherContext::from_paths(&[file_path.as_str()]).expect("文件上下文");
         assert_eq!(file.kind, ContextKind::File);
         assert_eq!(file.label, "报告.pdf");
-        assert_eq!(file.origin_paths, vec!["C:\\demo\\文档\\报告.pdf"]);
-        assert!(!file.label.contains("C:"));
-        let image = LauncherContext::from_paths(&["C:\\demo\\图片\\截图.PNG"]).expect("图片上下文");
+        assert_eq!(file.origin_paths, vec![file_path.clone()]);
+        assert!(!file.label.contains("demo"));
+        assert!(!file.label.contains(sep));
+        let image_path = format!("{base}{sep}图片{sep}截图.PNG");
+        let image = LauncherContext::from_paths(&[image_path.as_str()]).expect("图片上下文");
         assert_eq!(image.kind, ContextKind::Image);
-        let files =
-            LauncherContext::from_paths(&["C:\\a.txt", "C:\\b.txt"]).expect("文件集合上下文");
+        let first = format!("{base}{sep}a.txt");
+        let second = format!("{base}{sep}b.txt");
+        let files = LauncherContext::from_paths(&[first.as_str(), second.as_str()])
+            .expect("文件集合上下文");
         assert_eq!(files.kind, ContextKind::Files);
         assert_eq!(files.label, "a.txt 等 2 个文件");
     }

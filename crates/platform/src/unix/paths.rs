@@ -7,10 +7,12 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use super::desktop::DesktopSession;
-use super::process::run_tool;
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
 
 /// macOS 的 `sun_path` 上限为 104 字节，预留 NUL 与余量后统一限制为 100 字节。
 const SOCKET_PATH_LIMIT: usize = 100;
@@ -168,6 +170,39 @@ pub(crate) fn acquire_session_lock(path: &Path, uid: u32) -> Result<SessionLock,
     }
 }
 
+/// 非侵入式检查会话锁是否已释放：只打开已有锁文件测试 try_lock，不创建或删除锁文件。
+///
+/// 供 Unix `quit` 客户端等待旧实例清理完成后返回；避免用 `acquire_session_lock` 时
+/// 意外创建新锁文件或与立即重启的新实例产生锁竞争。
+pub(crate) fn session_lock_released(path: &Path, uid: u32) -> Result<bool, String> {
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => {
+            return Err(format!("无法打开会话锁文件 {}：{error}", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("无法读取会话锁文件 {}：{error}", path.display()))?;
+    if !metadata.file_type().is_file() || metadata.uid() != uid {
+        return Err(format!(
+            "会话锁文件 {} 被其他文件或用户占用",
+            path.display()
+        ));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(format!("无法检查会话锁文件 {}：{error}", path.display()))
+        }
+    }
+}
+
 /// 派生可读且确定性的 profile 目录名。
 ///
 /// 原始 profile 可能包含路径分隔符或 Unicode，因此只保留少量 ASCII 前缀便于
@@ -304,7 +339,10 @@ fn validate_private_dir_if_exists(path: &Path, uid: u32) -> Result<(), String> {
     }
 }
 
-/// 当前进程的有效 UID；Linux 读 `/proc/self/status`，其他 Unix 用 `id -u`。
+/// 当前进程的有效 UID；Linux 优先读 `/proc/self/status`，macOS 等直接调用 `geteuid`。
+///
+/// 不在主线程启动 `id -u` 外部进程，避免每次启动/客户端命令都同步等待子进程；
+/// `geteuid` 是 libc 常量时间调用，且与文件系统权限检查使用的有效 UID 一致。
 pub(crate) fn current_uid() -> Result<u32, String> {
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -318,11 +356,8 @@ pub(crate) fn current_uid() -> Result<u32, String> {
             }
         }
     }
-    let output = run_tool("id", &["-u"], Duration::from_millis(400))?;
-    output
-        .trim()
-        .parse::<u32>()
-        .map_err(|error| format!("无法解析当前用户 UID：{error}"))
+    // SAFETY: geteuid 无参数、无副作用，只返回当前进程有效 UID；libc 由 std 已链接。
+    Ok(unsafe { geteuid() })
 }
 
 /// 套接字完整路径必须在 Unix `sun_path` 长度以内，否则提前给出明确配置错误。

@@ -226,7 +226,7 @@ fn install_demo_host(cx: &mut App, view: &Entity<LauncherView>) -> Subscription 
             LauncherEvent::CheckUpdates => {
                 println!("[demo] 检查更新请求（更新流程由 P24 提供）");
             }
-            LauncherEvent::PasteRequested => {
+            LauncherEvent::PasteRequested { .. } => {
                 // 不读系统剪贴板：演示改用固定样例文本经公开 API 进入可移除上下文标签。
                 println!("[demo] 收到粘贴请求；演示不读系统剪贴板，改用样例文本上下文");
                 view.update(cx, |view, cx| {

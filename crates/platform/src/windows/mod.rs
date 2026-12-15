@@ -14,9 +14,9 @@ mod tray;
 mod win32;
 
 pub use runtime::{
-    HOST_WINDOW_CLASS, PlatformRuntime, PumpOutcome, cursor_display_info, display_info_for_point,
-    host_window_title, placement_for_cursor, placement_for_point, quit_instance, request,
-    run_session, start_with_config,
+    HOST_WINDOW_CLASS, PlatformRuntime, PumpOutcome, TimerResolutionGuard, cursor_display_info,
+    display_info_for_point, host_window_title, placement_for_cursor, placement_for_point,
+    quit_instance, request, request_with_timeout, run_session, start_with_config,
 };
 pub use shell::NativeShellUi;
 pub use tray::{

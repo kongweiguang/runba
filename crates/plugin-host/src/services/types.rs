@@ -56,6 +56,19 @@ pub trait ClipboardBackend: Send + Sync {
         Err(HostServiceError::unsupported("clipboard.readText"))
     }
 
+    /// 显式用户粘贴读取：只在用户主动 Ctrl+V 或菜单粘贴时读取一次当前剪贴板快照，
+    /// 按平台优先级返回文本、图片或文件列表之一。
+    ///
+    /// 默认明确拒绝，防止未注入平台实现时误触系统剪贴板；实现方必须复用与
+    /// `ClipboardHistoryContent` 相同的体积、数量与解码上限，不轮询、不落盘、
+    /// 不在错误消息中回显正文或真实路径。
+    fn read_for_paste(
+        &self,
+        _context: &HostAccessContext,
+    ) -> HostServiceResult<Option<ClipboardHistoryContent>> {
+        Err(HostServiceError::unsupported("clipboard.paste"))
+    }
+
     /// 写入纯文本并传递敏感标记。
     fn write_text(
         &self,

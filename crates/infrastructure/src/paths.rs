@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::error::{RecoveryAction, StorageError, StorageErrorKind, from_io_error};
 
@@ -132,7 +132,32 @@ fn xdg_path(
     {
         return path;
     }
-    home.join(fallback_relative)
+    let parts: Vec<&str> = fallback_relative.split('/').collect();
+    join_platform_path(StoragePlatform::Linux, home, &parts)
+}
+
+/// 按目标平台路径语义拼接路径，避免在非目标主机上运行纯规则测试时混入宿主分隔符。
+///
+/// `PathBuf::push` 使用当前编译目标的分隔符；当 Windows 规则在 Unix 上执行或 Linux/macOS
+/// 规则在 Windows 上执行时，仅转换宿主分隔符为目标分隔符，宿主与目标一致时保留原路径，
+/// 不误改 Unix 文件名中合法的反斜杠。
+fn join_platform_path(platform: StoragePlatform, base: &Path, parts: &[&str]) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for part in parts {
+        path.push(part);
+    }
+    let target_separator = match platform {
+        StoragePlatform::Windows => '\\',
+        StoragePlatform::MacOs | StoragePlatform::Linux => '/',
+    };
+    let host_separator = std::path::MAIN_SEPARATOR;
+    if host_separator == target_separator {
+        return path;
+    }
+    let text = path
+        .to_string_lossy()
+        .replace(host_separator, &target_separator.to_string());
+    PathBuf::from(text)
 }
 
 /// 按指定平台和环境解析默认目录，不读取当前进程环境。
@@ -153,33 +178,39 @@ where
         StoragePlatform::Windows => {
             let home =
                 non_empty_path(lookup("USERPROFILE")).or_else(|| non_empty_path(lookup("HOME")));
-            let roaming_fallback = home
-                .as_ref()
-                .map(|home| home.join("AppData").join("Roaming"));
-            let local_fallback = home.as_ref().map(|home| home.join("AppData").join("Local"));
+            let roaming_fallback = home.as_ref().map(|home| {
+                join_platform_path(StoragePlatform::Windows, home, &["AppData", "Roaming"])
+            });
+            let local_fallback = home.as_ref().map(|home| {
+                join_platform_path(StoragePlatform::Windows, home, &["AppData", "Local"])
+            });
             let roaming = required_path(&lookup, "APPDATA", roaming_fallback)?;
             let local = required_path(&lookup, "LOCALAPPDATA", local_fallback)?;
             let app = environment.display_name();
             StoragePaths::from_parts_for(
                 platform,
                 environment,
-                roaming.join(app).join("config"),
-                roaming.join(app).join("data"),
-                local.join(app).join("cache"),
-                local.join(app).join("logs"),
+                join_platform_path(StoragePlatform::Windows, &roaming, &[app, "config"]),
+                join_platform_path(StoragePlatform::Windows, &roaming, &[app, "data"]),
+                join_platform_path(StoragePlatform::Windows, &local, &[app, "cache"]),
+                join_platform_path(StoragePlatform::Windows, &local, &[app, "logs"]),
             )
         }
         StoragePlatform::MacOs => {
             let home = required_path(&lookup, "HOME", non_empty_path(lookup("USERPROFILE")))?;
             let app = environment.display_name();
-            let support = home.join("Library").join("Application Support").join(app);
+            let support = join_platform_path(
+                StoragePlatform::MacOs,
+                &home,
+                &["Library", "Application Support", app],
+            );
             StoragePaths::from_parts_for(
                 platform,
                 environment,
-                support.join("config"),
-                support.join("data"),
-                home.join("Library").join("Caches").join(app),
-                home.join("Library").join("Logs").join(app),
+                join_platform_path(StoragePlatform::MacOs, &support, &["config"]),
+                join_platform_path(StoragePlatform::MacOs, &support, &["data"]),
+                join_platform_path(StoragePlatform::MacOs, &home, &["Library", "Caches", app]),
+                join_platform_path(StoragePlatform::MacOs, &home, &["Library", "Logs", app]),
             )
         }
         StoragePlatform::Linux => {
@@ -192,10 +223,10 @@ where
             StoragePaths::from_parts_for(
                 platform,
                 environment,
-                config_base.join(app),
-                data_base.join(app),
-                cache_base.join(app),
-                state_base.join(app).join("logs"),
+                join_platform_path(StoragePlatform::Linux, &config_base, &[app]),
+                join_platform_path(StoragePlatform::Linux, &data_base, &[app]),
+                join_platform_path(StoragePlatform::Linux, &cache_base, &[app]),
+                join_platform_path(StoragePlatform::Linux, &state_base, &[app, "logs"]),
             )
         }
     }
@@ -284,7 +315,7 @@ impl StoragePaths {
             for right in (left + 1)..candidates.len() {
                 let (left_name, left_path) = &candidates[left];
                 let (right_name, right_path) = &candidates[right];
-                if paths_overlap(left_path, right_path) {
+                if paths_overlap_for(platform, left_path, right_path) {
                     return Err(StorageError::new(
                         StorageErrorKind::InvalidLayout,
                         "resolve-paths",
@@ -434,7 +465,7 @@ impl StoragePaths {
             for right in (left + 1)..canonical.len() {
                 let (left_name, left_original, left_real) = &canonical[left];
                 let (right_name, right_original, right_real) = &canonical[right];
-                if paths_overlap(left_real, right_real) {
+                if paths_overlap_for(StoragePlatform::current(), left_real, right_real) {
                     return Err(StorageError::new(
                         StorageErrorKind::InvalidLayout,
                         "verify-layout",
@@ -473,43 +504,69 @@ fn is_absolute_for(platform: StoragePlatform, path: &Path) -> bool {
     }
 }
 
-/// 判断两个路径是否相等或存在祖先/后代关系，按组件比较并在 Windows 忽略大小写。
+/// 判断两个路径在目标平台词法规则下是否相等或存在祖先/后代关系。
 ///
 /// 词法比较刻意不处理 `..` 之外的符号链接，真实路径隔离在目录创建后再用
-/// canonicalize 结果复核；这样既能尽早拒绝明显嵌套，又能覆盖链接场景。
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    let left_components = normalized_components(left);
-    let right_components = normalized_components(right);
+/// canonicalize 结果复核；按目标平台而不是宿主平台拆分分隔符与大小写，保证
+/// Linux 上也能验证 Windows 嵌套目录规则，反之亦然。
+fn paths_overlap_for(platform: StoragePlatform, left: &Path, right: &Path) -> bool {
+    let left_components = normalized_components_for(platform, left);
+    let right_components = normalized_components_for(platform, right);
     left_components.starts_with(&right_components) || right_components.starts_with(&left_components)
 }
 
-/// 把路径组件规范为可比较字符串序列；绝对根与普通组件保留，`.` 被忽略。
-fn normalized_components(path: &Path) -> Vec<String> {
+/// 按目标平台规则拆分并规范化路径组件；Windows 统一分隔符且忽略大小写，
+/// POSIX 仅按 `/` 拆分并保留大小写。
+fn normalized_components_for(platform: StoragePlatform, path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
     let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(value) => {
-                let text = value.to_string_lossy();
-                if cfg!(windows) {
-                    parts.push(text.to_ascii_lowercase());
-                } else {
-                    parts.push(text.into_owned());
+    match platform {
+        StoragePlatform::Windows => {
+            let unified = raw.replace('/', "\\").to_ascii_lowercase();
+            if let Some(rest) = unified.strip_prefix("\\\\") {
+                parts.push("\\\\".to_owned());
+                let mut segments = rest.split('\\').filter(|segment| !segment.is_empty());
+                if let Some(server) = segments.next() {
+                    parts.push(server.to_owned());
+                }
+                if let Some(share) = segments.next() {
+                    parts.push(share.to_owned());
+                }
+                for segment in segments {
+                    push_normalized_component(&mut parts, segment);
+                }
+            } else if unified.len() >= 2 && unified.as_bytes()[1] == b':' {
+                parts.push(unified[..2].to_owned());
+                for segment in unified[2..].trim_start_matches('\\').split('\\') {
+                    push_normalized_component(&mut parts, segment);
+                }
+            } else {
+                for segment in unified.split('\\') {
+                    push_normalized_component(&mut parts, segment);
                 }
             }
-            Component::RootDir => parts.push("/".to_owned()),
-            Component::Prefix(prefix) => {
-                let text = prefix.as_os_str().to_string_lossy();
-                if cfg!(windows) {
-                    parts.push(text.to_ascii_lowercase());
-                } else {
-                    parts.push(text.into_owned());
-                }
+        }
+        StoragePlatform::MacOs | StoragePlatform::Linux => {
+            if raw.starts_with('/') {
+                parts.push("/".to_owned());
             }
-            Component::ParentDir => parts.push("..".to_owned()),
+            for segment in raw.split('/') {
+                push_normalized_component(&mut parts, segment);
+            }
         }
     }
     parts
+}
+
+/// 追加单个规范化路径段：忽略空段与当前目录，父目录回退上一个普通段。
+fn push_normalized_component(parts: &mut Vec<String>, segment: &str) {
+    match segment {
+        "" | "." => {}
+        ".." => {
+            parts.pop();
+        }
+        other => parts.push(other.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -632,6 +689,22 @@ mod tests {
             error.recovery(),
             &RecoveryAction::SetEnvironmentVariable { variable: "HOME" }
         );
+    }
+
+    /// Windows 布局重叠校验必须在任意宿主上都按反斜杠组件比较，避免在 Linux/macOS
+    /// 上把嵌套 Windows 路径误当成两个互不相干的单段字符串。
+    #[test]
+    fn windows_layout_validation_is_host_independent() {
+        let error = StoragePaths::from_parts_for(
+            StoragePlatform::Windows,
+            StorageEnvironment::Production,
+            PathBuf::from(r"C:\Users\tester\AppData\Roaming\Runba\config"),
+            PathBuf::from(r"C:\Users\tester\AppData\Roaming\Runba\data"),
+            PathBuf::from(r"C:\Users\tester\AppData\Roaming\Runba\data\cache"),
+            PathBuf::from(r"C:\Users\tester\AppData\Local\Runba\logs"),
+        )
+        .expect_err("嵌套 Windows 缓存目录应被拒绝");
+        assert_eq!(error.kind(), StorageErrorKind::InvalidLayout);
     }
 
     /// 验证同根下三种环境目录不碰撞，且重叠或相对目录被布局校验拒绝。

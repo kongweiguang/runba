@@ -9,7 +9,7 @@
 //! 视图。启动器成功隐藏、失败保留错误卡与重扫恢复都在这里有明确状态转换。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -129,9 +129,15 @@ pub(super) enum UiMessage {
     IndexReloadFinished {
         search: SearchSettings,
         result: Result<AppIndex, IndexError>,
-        reply: Option<std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>>,
+        /// 本次重载代号；超时回滚、新请求或恢复/退出后旧消息不得再应用索引。
+        generation: u64,
+        /// 是否需要向设置宿主回复；回复发送端保留在后端槽位，取消时可立即断开唤醒 worker。
+        expects_reply: bool,
     },
 }
+
+/// 索引重载设置回复发送端；由后端槽位统一保管，取消/替换时可直接断开唤醒等待方。
+type IndexReplySender = std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>;
 
 /// 持久化写队列命令；带 ack 的命令用于退出前 flush，写入任务按到达顺序串行落盘。
 struct PersistCommand {
@@ -206,20 +212,62 @@ impl HostShell for runba_platform::windows::PlatformRuntime {
     }
 }
 
-/// 主线程排空的后台队列；用短临界区避免回调线程阻塞，tick 固定周期取出全部消息。
-type MessageQueue = Arc<Mutex<VecDeque<UiMessage>>>;
+/// 主线程后台消息队列：除消息外携带可选唤醒回调，后台完成时立即唤醒桌面主循环。
+///
+/// 调用方仍只在主线程 drain；回调在释放消息锁后执行，避免唤醒路径再次进入
+/// 队列而产生锁顺序问题。
+struct LauncherQueue {
+    messages: Mutex<VecDeque<UiMessage>>,
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl LauncherQueue {
+    /// 构造空队列；唤醒回调由桌面组合根在启动后安装。
+    fn new() -> Self {
+        Self {
+            messages: Mutex::new(VecDeque::new()),
+            wake: Mutex::new(None),
+        }
+    }
+
+    /// 安装唤醒回调，后续任意后台消息都会立即通知主循环。
+    fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wake);
+    }
+
+    /// 通知主循环处理新消息；回调只在锁外调用。
+    fn notify_wake(&self) {
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// 主线程排空的后台队列；用短临界区避免回调线程阻塞，tick 取出全部消息。
+type MessageQueue = Arc<LauncherQueue>;
 
 /// 向后台消息队列追加一条完成通知；锁中毒时仍保留消息，避免静默丢结果。
 fn send_message(queue: &MessageQueue, message: UiMessage) {
     queue
+        .messages
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push_back(message);
+    queue.notify_wake();
 }
 
 /// 取出队列中的全部后台消息；主线程处理期间不持有队列锁，防止后台任务被卡住。
 fn drain_messages(queue: &MessageQueue) -> Vec<UiMessage> {
     let mut guard = queue
+        .messages
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.drain(..).collect()
@@ -519,9 +567,17 @@ pub(super) struct LauncherBackend {
     index_report: Option<OpenReport>,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
     stop_refresh: Arc<AtomicBool>,
+    /// 后端上次观察到的窗口可见性；隐藏时暂停周期索引扫描，显示时立即刷新一次，
+    /// 避免常驻隐藏态按 15 秒轮询磁盘与唤醒后台线程。
+    refresh_visible: Arc<AtomicBool>,
+    refresh_wake: Arc<tokio::sync::Notify>,
     refresh_gate: Arc<tokio::sync::Mutex<()>>,
     refresh_sequence: Arc<std::sync::atomic::AtomicU64>,
     applied_refresh_sequence: u64,
+    /// 搜索目录异步重载代号；新请求、退出与恢复均递增使旧任务/旧消息失效。
+    index_reload_generation: Arc<AtomicU64>,
+    /// 当前等待主线程应答的索引重载回复发送端；取消时直接丢弃以立即唤醒设置 worker。
+    active_index_reply: Arc<Mutex<Option<(u64, IndexReplySender)>>>,
     instant_generation: u64,
     pending_instant: Option<(u64, String, InstantResult)>,
     history_enabled: bool,
@@ -544,7 +600,7 @@ impl LauncherBackend {
         show_when_ready: bool,
         integration: Arc<dyn PluginIntegration>,
     ) -> Self {
-        let queue: MessageQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let queue: MessageQueue = Arc::new(LauncherQueue::new());
         let mut backend = Self {
             custom_entries: Vec::new(),
             custom_items: HashMap::new(),
@@ -555,6 +611,8 @@ impl LauncherBackend {
             storage_paths,
             index_config,
             refresh_interval,
+            refresh_visible: Arc::new(AtomicBool::new(false)),
+            refresh_wake: Arc::new(tokio::sync::Notify::new()),
             show_when_ready,
             integration,
             queue,
@@ -581,6 +639,8 @@ impl LauncherBackend {
             refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
             refresh_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             applied_refresh_sequence: 0,
+            index_reload_generation: Arc::new(AtomicU64::new(0)),
+            active_index_reply: Arc::new(Mutex::new(None)),
             instant_generation: 0,
             pending_instant: None,
             history_enabled: true,
@@ -664,6 +724,11 @@ impl LauncherBackend {
     #[cfg(test)]
     pub(super) fn applied_refresh_sequence(&self) -> u64 {
         self.applied_refresh_sequence
+    }
+
+    /// 安装后台消息唤醒回调，使搜索/图标/初始化完成能立即驱动主循环 tick。
+    pub(super) fn set_wake_notifier(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.queue.set_wake(wake);
     }
 
     /// 后端是否收到退出意图。
@@ -813,8 +878,45 @@ impl LauncherBackend {
         if let Some(task) = self.refresh_task.take() {
             task.abort();
         }
+        self.invalidate_index_reloads();
         self.integration.cancel_instant();
         self.launch_inflight = false;
+    }
+
+    /// 递增索引重载代号并丢弃等待回复的发送端；代号与槽位在同一把锁内更新，
+    /// 避免后台任务在取消与投递消息之间留下仍存活的回复通道使退出等到端口超时。
+    fn invalidate_index_reloads(&mut self) {
+        let pending_reply = {
+            let mut slot = self
+                .active_index_reply
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.index_reload_generation.fetch_add(1, Ordering::SeqCst);
+            slot.take()
+        };
+        drop(pending_reply);
+    }
+
+    /// 判断索引重载消息是否仍属于当前代次；恢复、退出或新重载后的旧结果必须丢弃。
+    pub(super) fn index_reload_is_current(&self, generation: u64) -> bool {
+        self.index_reload_generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// 取回当前代次的设置回复发送端；已取消/替换时返回 None，调用方不得应用旧索引。
+    pub(super) fn take_index_reply(&self, generation: u64) -> Option<IndexReplySender> {
+        let mut slot = self
+            .active_index_reply
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.index_reload_is_current(generation) {
+            return None;
+        }
+        match slot.as_ref() {
+            Some((queued_generation, _)) if *queued_generation == generation => {
+                slot.take().map(|(_, sender)| sender)
+            }
+            _ => None,
+        }
     }
 
     /// 完整数据库恢复前释放本后端持有的 SQLite/索引/消息状态。
@@ -1066,7 +1168,11 @@ impl LauncherBackend {
     }
 
     /// 应用搜索忽略规则并重建目录/搜索引擎；目录列表不变时无需重开索引。
+    ///
+    /// 同步覆盖搜索配置前使任何在途异步重载失效，避免旧的背景/超时任务稍后完成
+    /// 又用旧目录与忽略规则覆盖这次即时生效的结果。
     pub(super) fn apply_search_filters(&mut self, search: &SearchSettings) {
+        self.invalidate_index_reloads();
         self.ignore_patterns = search.ignore_patterns.clone();
         if let Some(index) = self.index.clone() {
             let filtered: Vec<runba_app_index::AppEntry> = {
@@ -1105,7 +1211,7 @@ impl LauncherBackend {
     pub(super) fn reload_index_for_search(
         &mut self,
         search: SearchSettings,
-        reply: Option<std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>>,
+        reply: Option<IndexReplySender>,
     ) {
         let mut config = self.index_config.clone();
         for directory in &search.index_directories {
@@ -1114,6 +1220,26 @@ impl LauncherBackend {
         let paths = self.storage_paths.clone();
         let queue = self.queue.clone();
         let handle = self.handle.clone();
+        let expects_reply = reply.is_some();
+        // 代号递增与槽位替换在同一把锁内完成；旧等待方立即收到断开并回滚，
+        // 新任务只携带代号投递消息，发送端始终由槽位管理以便退出时立即断开。
+        let (generation, previous_reply) = {
+            let mut slot = self
+                .active_index_reply
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let generation = self
+                .index_reload_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            let previous = match reply {
+                Some(sender) => slot.replace((generation, sender)),
+                None => slot.take(),
+            };
+            (generation, previous.map(|(_, sender)| sender))
+        };
+        drop(previous_reply);
+        let generation_clock = Arc::clone(&self.index_reload_generation);
         handle.spawn_blocking(move || {
             // P07 打开已有快照时只恢复旧条目，不会按新来源计划重扫；额外目录设置
             // 变化后必须显式 refresh，才能让新增目录/移除目录即时进入或退出索引。
@@ -1124,12 +1250,16 @@ impl LauncherBackend {
                     Ok(index)
                 }
             });
+            if generation_clock.load(Ordering::SeqCst) != generation {
+                return;
+            }
             send_message(
                 &queue,
                 UiMessage::IndexReloadFinished {
                     search,
                     result,
-                    reply,
+                    generation,
+                    expects_reply,
                 },
             );
         });
@@ -1400,9 +1530,9 @@ impl LauncherBackend {
             }
             LauncherEvent::OpenSettings => self.integration.open_settings(),
             LauncherEvent::CheckUpdates => self.integration.check_updates(),
-            LauncherEvent::PasteRequested => {
-                // P10 明确不读系统剪贴板；后续 P20 通过受控服务回填上下文。
-                self.integration.paste_requested();
+            LauncherEvent::PasteRequested { token } => {
+                // 令牌来自视图请求；宿主受控读取后原样回填，只接受仍匹配的结果。
+                self.integration.paste_requested(token);
             }
             LauncherEvent::HideRequested => {
                 if let Err(error) = shell.hide() {
@@ -1829,6 +1959,10 @@ impl LauncherBackend {
     }
 
     /// 启动共享执行器上的周期索引刷新任务；默认 15 秒，隔离测试使用短周期。
+    ///
+    /// 只有窗口可见（或初始化测试外壳处于可见态）时才按周期扫描索引；隐藏态
+    /// 在 Notify 上休眠，不再定时唤醒后台线程；重新显示时被唤醒并立即增量刷新
+    /// 一次，再恢复可见期周期，保持用户看到的内容及时更新且隐藏空闲接近零消耗。
     fn spawn_refresh_loop(&mut self) {
         let Some(index) = self.index.clone() else {
             return;
@@ -1838,17 +1972,39 @@ impl LauncherBackend {
         }
         self.stop_refresh.store(false, Ordering::SeqCst);
         let stop = Arc::clone(&self.stop_refresh);
+        let visible = Arc::clone(&self.refresh_visible);
+        let wake = Arc::clone(&self.refresh_wake);
         let gate = Arc::clone(&self.refresh_gate);
         let refresh_sequence = Arc::clone(&self.refresh_sequence);
         let queue = self.queue.clone();
         let interval = self.refresh_interval;
         let handle = self.handle.clone();
         let task = handle.spawn(async move {
+            let mut refresh_now = false;
             loop {
-                tokio::time::sleep(interval).await;
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
+                if !visible.load(Ordering::SeqCst) {
+                    wake.notified().await;
+                    // 从隐藏态被显示通知唤醒：若此时仍隐藏则继续等待；若已显示则
+                    // 立即补一次刷新，避免等待整个周期。
+                    refresh_now = true;
+                    continue;
+                }
+                if !refresh_now {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = wake.notified() => {}
+                    }
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !visible.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                }
+                refresh_now = false;
                 let _guard = gate.lock().await;
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -2143,7 +2299,6 @@ impl LauncherBackend {
             self.push_update(ViewUpdate::ClearError);
         }
         self.spawn_persist_writer();
-        self.spawn_refresh_loop();
         self.reload_plugin_commands();
         if self.show_when_ready
             && !shell.status().visible
@@ -2155,6 +2310,9 @@ impl LauncherBackend {
                 format!("显示启动器窗口失败：{error}"),
             );
         }
+        self.refresh_visible
+            .store(shell.status().visible, Ordering::SeqCst);
+        self.spawn_refresh_loop();
         self.spawn_diagnostic(
             DiagnosticLevel::Info,
             if parse_warning {
@@ -2318,9 +2476,25 @@ impl LauncherBackend {
         Ok(())
     }
 
+    /// 按真实窗口或测试外壳状态切换周期索引刷新；只在可见性变化时唤醒任务。
+    ///
+    /// 隐藏期间刷新任务等待 Notify 而不跑定时器；重新可见时立即执行一次增量刷新，
+    /// 再回到可见期周期。调用方必须在窗口驱动完成后用真实窗口存在状态调用本方法，
+    /// 避免主线程休眠到 300 秒兜底才恢复可见窗口刷新。
+    pub(super) fn set_refresh_visible(&mut self, visible: bool) {
+        if self.refresh_visible.load(Ordering::SeqCst) != visible {
+            self.refresh_visible.store(visible, Ordering::SeqCst);
+            self.refresh_wake.notify_one();
+        }
+    }
+
     /// 每次主线程 tick 同步平台热键状态；冲突/不可用只提示一次，恢复后清除对应错误卡。
+    ///
+    /// 测试外壳与真实平台都提供逻辑可见性；真实桌面会话在 tick 末尾还会用实际
+    /// GPUI 窗口存在状态覆盖刷新可见性，保证隐藏暂停、显示立即补刷新语义。
     pub(super) fn sync_session_state(&mut self, shell: &mut dyn HostShell) {
         let status = shell.status();
+        self.set_refresh_visible(status.visible);
         let shortcut = status.shortcut;
         match shortcut.state {
             HotkeyState::Conflict | HotkeyState::Unavailable => {
@@ -2500,6 +2674,14 @@ mod tests {
         }
     }
 
+    /// 跨平台测试应用夹具：启动目标用于断言/模拟失效，入口文件用于删除或刷新观察；
+    /// Unix 夹具额外携带 marker 路径，用来验证目标确实被执行而非只返回 spawn 成功。
+    struct AppFixture {
+        launch_target: PathBuf,
+        entry_path: PathBuf,
+        marker_path: Option<PathBuf>,
+    }
+
     /// 构造最小合法 Windows .lnk；带图标路径与结构化参数，验证真实 P07 发现/图标/启动。
     #[cfg(windows)]
     fn write_lnk(directory: &Path, stem: &str, target: &Path, args: &str, icon: &Path) -> PathBuf {
@@ -2548,26 +2730,161 @@ mod tests {
         path
     }
 
-    /// 非 Windows 的分支不在本机验收范围；测试体在 cfg(windows) 模块内。
-    #[cfg(not(windows))]
-    fn write_lnk(
-        _directory: &Path,
-        _stem: &str,
-        _target: &Path,
-        _args: &str,
-        _icon: &Path,
-    ) -> PathBuf {
-        panic!("P10 后端测试当前只在 Windows 主机运行")
+    /// 复用当前测试可执行文件创建 Windows 临时目标；硬链接失败时退回复制，不碰真实程序。
+    #[cfg(windows)]
+    fn link_or_copy(source: &Path, destination: &Path) -> Result<(), String> {
+        if fs::hard_link(source, destination).is_err() {
+            fs::copy(source, destination).map_err(|error| format!("复制测试目标失败：{error}"))?;
+        }
+        Ok(())
     }
 
-    /// 复用当前测试可执行文件创建临时目标；硬链接失败时退回复制，失败不碰真实程序。
-    fn link_or_copy(source: &Path, destination: &Path) -> Result<(), String> {
-        if fs::hard_link(source, destination).is_ok() {
-            return Ok(());
+    /// 用单引号包裹 shell 参数，避免隔离根含引号或空格时命令拼接错误。
+    #[cfg(unix)]
+    fn shell_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+
+    /// 写入只记录 marker 后退出的可执行 shell 夹具。
+    ///
+    /// Unix 夹具不再复制当前 libtest 二进制：macOS `.app` 经 `open -na` 启动时
+    /// 不会携带 `--list` 等测试参数，直接执行测试二进制会递归运行整套测试；
+    /// 独立脚本先写临时文件再原子改名，避免测试在重定向初创空文件时读到半成品。
+    #[cfg(unix)]
+    fn write_fixture_script(path: &Path, marker: &Path) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut temp_marker_path = marker.as_os_str().to_os_string();
+        temp_marker_path.push(".tmp");
+        let temp_marker = shell_quote(&temp_marker_path.to_string_lossy());
+        let marker = shell_quote(&marker.to_string_lossy());
+        let script = format!(
+            "#!/bin/sh\ntmp={temp_marker}\nprintf 'runba-p23-fixture' > \"$tmp\" && mv -f \"$tmp\" {marker}\nexit 0\n"
+        );
+        fs::write(path, script).map_err(|error| format!("写入测试夹具脚本失败：{error}"))?;
+        let metadata =
+            fs::metadata(path).map_err(|error| format!("读取夹具脚本权限失败：{error}"))?;
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions)
+            .map_err(|error| format!("设置夹具脚本执行权限失败：{error}"))
+    }
+
+    /// 等待 Unix 夹具脚本写出完整 marker，确认目标真实执行；容忍旧脚本或调度
+    /// 间隙导致的空/半成品文件，必须读到完整内容才算通过。
+    fn wait_for_fixture_marker(fixture: &AppFixture) {
+        let Some(marker) = &fixture.marker_path else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if marker.is_file()
+                && fs::read_to_string(marker).is_ok_and(|contents| contents == "runba-p23-fixture")
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "应用夹具未真正执行或 marker 内容不完整：{}",
+                marker.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
-        fs::copy(source, destination)
-            .map(|_| ())
-            .map_err(|error| format!("复制测试目标失败：{error}"))
+    }
+
+    /// 在隔离应用目录创建当前平台可被 P07 真实发现的测试应用夹具。
+    ///
+    /// Windows 写 `.lnk`，Linux 写带绝对 Exec/Icon 的 `.desktop`，macOS 创建最小 `.app`
+    /// 包；Unix 启动目标改用只写 marker 的独立脚本而非 libtest 测试二进制，避免
+    /// macOS `open -na` 无参数执行测试程序时递归跑测试套件，并让启动测试等待真实执行。
+    fn create_app_fixture(
+        apps: &Path,
+        root: &Path,
+        stem: &str,
+        title: &str,
+        args: &str,
+        icon: &Path,
+    ) -> AppFixture {
+        #[cfg(windows)]
+        let source = std::env::current_exe().expect("当前测试程序");
+        #[cfg(windows)]
+        {
+            let launch_target = root.join(format!("{stem}.exe"));
+            link_or_copy(&source, &launch_target).expect("创建临时目标可执行文件");
+            let entry_path = write_lnk(apps, title, &launch_target, args, icon);
+            AppFixture {
+                launch_target,
+                entry_path,
+                marker_path: None,
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let marker_path = root.join(format!("{stem}.ran"));
+            let launch_target = root.join(format!("{title}.exe"));
+            write_fixture_script(&launch_target, &marker_path).expect("创建临时夹具脚本");
+            let entry_path = apps.join(format!("{}.desktop", title.replace(' ', "-")));
+            let quoted = launch_target.to_string_lossy().replace('"', "\\\"");
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName={title}\nExec=\"{quoted}\" {args}\nIcon={}\nTerminal=false\n",
+                icon.display()
+            );
+            fs::write(&entry_path, content).expect("写入隔离 desktop 条");
+            AppFixture {
+                launch_target,
+                entry_path,
+                marker_path: Some(marker_path),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = args;
+            let marker_path = root.join(format!("{stem}.ran"));
+            let bundle = apps.join(format!("{stem}.app"));
+            let macos_dir = bundle.join("Contents").join("MacOS");
+            let resources = bundle.join("Contents").join("Resources");
+            fs::create_dir_all(&macos_dir).expect("创建 app bundle MacOS 目录");
+            fs::create_dir_all(&resources).expect("创建 app bundle Resources 目录");
+            let executable = macos_dir.join("runba-fixture");
+            write_fixture_script(&executable, &marker_path)
+                .expect("创建 app bundle 可执行夹具脚本");
+            fs::copy(icon, resources.join("AppIcon.png")).expect("写入 app bundle 图标");
+            let xml_title = title
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\"><dict>\n\
+                 <key>CFBundleDisplayName</key><string>{xml_title}</string>\n\
+                 <key>CFBundleName</key><string>{xml_title}</string>\n\
+                 <key>CFBundleExecutable</key><string>runba-fixture</string>\n\
+                 <key>CFBundleIdentifier</key><string>dev.runba.fixture.{}</string>\n\
+                 <key>CFBundlePackageType</key><string>APPL</string>\n\
+                 <key>CFBundleShortVersionString</key><string>1.0.0</string>\n\
+                 </dict></plist>\n",
+                stem.replace(' ', ".")
+            );
+            fs::write(bundle.join("Contents").join("Info.plist"), plist)
+                .expect("写入 app bundle Info.plist");
+            AppFixture {
+                launch_target: bundle.clone(),
+                entry_path: bundle,
+                marker_path: Some(marker_path),
+            }
+        }
+    }
+
+    /// 删除夹具的启动目标以模拟应用被移除；macOS 需删除整个 app bundle 目录。
+    fn remove_fixture_path(path: &Path) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            if path.is_dir() {
+                return fs::remove_dir_all(path);
+            }
+        }
+        fs::remove_file(path)
     }
 
     /// 创建共享宿主上的后端实例；使用指定应用目录和长刷新周期避免干扰显式断言。
@@ -2601,12 +2918,17 @@ mod tests {
             StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
         let apps = root.root.join("apps");
         fs::create_dir_all(&apps).expect("创建隔离应用目录");
-        let target = root.root.join("DemoTool.exe");
-        link_or_copy(&std::env::current_exe().expect("当前测试程序"), &target)
-            .expect("创建临时目标可执行文件");
         let icon_file = root.root.join("demo-icon.png");
         fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
-        write_lnk(&apps, "Demo Tool", &target, "--list", &icon_file);
+        let fixture = create_app_fixture(
+            &apps,
+            &root.root,
+            "Demo Tool",
+            "Demo Tool",
+            "--list",
+            &icon_file,
+        );
+        let target = fixture.launch_target.clone();
 
         let mut shell = FakeShell::new();
         let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
@@ -2755,6 +3077,7 @@ mod tests {
             ),
             "真实临时应用启动成功并记录历史超时"
         );
+        wait_for_fixture_marker(&fixture);
         assert_eq!(shell.hides_for_launch, 1, "启动成功必须无焦点恢复隐藏");
         assert_eq!(shell.hides, 0, "启动成功不应走普通 hide 抢回焦点");
         assert_eq!(
@@ -2796,7 +3119,7 @@ mod tests {
                 .any(|event| { event.id == item_id && event.query.as_deref() == Some("demo") })
         );
         let _ = backend.take_view_updates();
-        fs::remove_file(&target).expect("移除临时目标模拟失效应用");
+        remove_fixture_path(&target).expect("移除临时目标模拟失效应用");
         backend.handle_event(LauncherEvent::Execute { item: item.clone() }, &mut shell);
         assert!(pump_until(
             &mut backend,
@@ -2846,6 +3169,112 @@ mod tests {
         stop_backend(backend, host);
     }
 
+    /// 隐藏态暂停周期扫描；重新显示后立即刷新并把失效条目应用到目录。
+    ///
+    /// 生产隐藏空闲不再每 15 秒唤醒后台线程和扫描磁盘；显示瞬间补一次增量刷新，
+    /// 保持用户看到的内容与索引状态一致，因此必须用真实时间窗口验证暂停与恢复。
+    #[test]
+    fn background_refresh_pauses_while_hidden_and_resumes_on_show() {
+        let root = TestRoot::new("p10-backend-watch-hidden");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let icon_file = root.root.join("hidden-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        let fixture = create_app_fixture(
+            &apps,
+            &root.root,
+            "Hidden Tool",
+            "Hidden Tool",
+            "--list",
+            &icon_file,
+        );
+        let apps_watch = apps.clone();
+        let target = fixture.launch_target.clone();
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let handle = host.runtime_handle().expect("共享运行时句柄");
+        let mut backend = LauncherBackend::new(
+            handle,
+            paths,
+            IndexConfig::only_directories([apps]),
+            Duration::from_millis(30),
+            false,
+            Arc::new(NoPlugins),
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 1
+        ));
+        let baseline = backend.applied_refresh_sequence();
+        assert_eq!(baseline, 0, "隐藏启动不应运行周期刷新");
+        // 多倍刷新周期内隐藏，仍不得产生刷新序号或消息。
+        std::thread::sleep(Duration::from_millis(120));
+        for message in backend.take_messages() {
+            backend.handle_message(message, &mut shell);
+        }
+        assert_eq!(backend.applied_refresh_sequence(), baseline);
+        remove_fixture_path(&target).expect("移除目标模拟失效应用");
+        shell.show().expect("显示窗口");
+        backend.sync_session_state(&mut shell);
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(5),
+                |backend| {
+                    backend.applied_refresh_sequence() > baseline
+                        && backend.catalog().is_empty()
+                        && backend.index.as_ref().is_some_and(|index| {
+                            index
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .is_empty()
+                        })
+                }
+            ),
+            "显示后应立即刷新并清理失效条目"
+        );
+        // 通过真实窗口存在状态（运行时同步入口）再隐藏，确认暂停不依赖 FakeShell 逻辑值。
+        let shown_sequence = backend.applied_refresh_sequence();
+        backend.set_refresh_visible(false);
+        std::thread::sleep(Duration::from_millis(120));
+        for message in backend.take_messages() {
+            backend.handle_message(message, &mut shell);
+        }
+        assert_eq!(backend.applied_refresh_sequence(), shown_sequence);
+        // 隐藏期间新增来源条目，真实窗口重新可见时应立即补刷新并出现在目录中。
+        let second = create_app_fixture(
+            &apps_watch,
+            &root.root,
+            "Shown Again",
+            "Shown Again",
+            "--list-again",
+            &icon_file,
+        );
+        let _ = second;
+        backend.set_refresh_visible(true);
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(2),
+                |backend| {
+                    backend.applied_refresh_sequence() > shown_sequence
+                        && backend
+                            .catalog()
+                            .values()
+                            .any(|item| item.title == "Shown Again")
+                }
+            ),
+            "真实窗口重新可见后应立即补刷新新增条目"
+        );
+        stop_backend(backend, host);
+    }
+
     /// 周期后台刷新在无手工事件时也能清理已消失的失效快捷方式。
     #[test]
     fn background_refresh_removes_stale_entry() {
@@ -2854,12 +3283,17 @@ mod tests {
             StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
         let apps = root.root.join("apps");
         fs::create_dir_all(&apps).expect("创建隔离应用目录");
-        let target = root.root.join("WatchedTool.exe");
-        link_or_copy(&std::env::current_exe().expect("当前测试程序"), &target)
-            .expect("创建临时目标");
         let icon_file = root.root.join("watch-icon.png");
         fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
-        write_lnk(&apps, "Watched Tool", &target, "--list", &icon_file);
+        let fixture = create_app_fixture(
+            &apps,
+            &root.root,
+            "Watched Tool",
+            "Watched Tool",
+            "--list",
+            &icon_file,
+        );
+        let target = fixture.launch_target.clone();
         let mut shell = FakeShell::new();
         let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
         let handle = host.runtime_handle().expect("共享运行时句柄");
@@ -2878,7 +3312,7 @@ mod tests {
             |backend| backend.ready() && backend.catalog().len() == 1
         ));
         let baseline = backend.applied_refresh_sequence();
-        fs::remove_file(&target).expect("移除目标模拟失效应用");
+        remove_fixture_path(&target).expect("移除目标模拟失效应用");
         assert!(
             pump_until(
                 &mut backend,
@@ -2911,12 +3345,17 @@ mod tests {
             StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
         let apps = root.root.join("apps");
         fs::create_dir_all(&apps).expect("创建隔离应用目录");
-        let target = root.root.join("SharedTool.exe");
-        link_or_copy(&std::env::current_exe().expect("当前测试程序"), &target)
-            .expect("创建临时目标");
         let icon_file = root.root.join("shared-icon.png");
         fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
-        let first_path = write_lnk(&apps, "First App", &target, "--list", &icon_file);
+        let first = create_app_fixture(
+            &apps,
+            &root.root,
+            "First App",
+            "First App",
+            "--list",
+            &icon_file,
+        );
+        let first_path = first.entry_path.clone();
         let mut shell = FakeShell::new();
         let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
         let handle = host.runtime_handle().expect("共享运行时句柄");
@@ -2981,8 +3420,16 @@ mod tests {
         );
         assert_eq!(backend.state().pinned_ids, vec![first_id.clone()]);
         let baseline = backend.applied_refresh_sequence();
-        let second_path = write_lnk(&apps, "Second App", &target, "--help", &icon_file);
-        fs::remove_file(&first_path).expect("移除首个快捷方式");
+        let second = create_app_fixture(
+            &apps,
+            &root.root,
+            "Second App",
+            "Second App",
+            "--help",
+            &icon_file,
+        );
+        let second_path = second.entry_path.clone();
+        remove_fixture_path(&first_path).expect("移除首个应用夹具");
         assert!(
             pump_until(
                 &mut backend,
@@ -3016,7 +3463,7 @@ mod tests {
         );
         assert_eq!(backend.state().pinned_ids, vec![second_id.clone()]);
         let second_baseline = backend.applied_refresh_sequence();
-        fs::remove_file(&second_path).expect("移除第二个快捷方式");
+        remove_fixture_path(&second_path).expect("移除第二个应用夹具");
         assert!(
             pump_until(
                 &mut backend,
@@ -3093,6 +3540,74 @@ mod tests {
         let _ = host.shutdown();
     }
 
+    /// 取消或同步应用搜索过滤必须立即断开旧索引重载回复并使其代号失效，
+    /// 保证退出不再等待端口超时，且超时/恢复后的旧结果无法再应用。
+    #[test]
+    fn cancel_and_immediate_search_apply_wake_and_invalidate_index_reload() {
+        let root = TestRoot::new("p25v4-index-reload");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        let extra = root.root.join("extra");
+        fs::create_dir_all(&apps).expect("创建应用目录");
+        fs::create_dir_all(&extra).expect("创建额外索引目录");
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths, apps);
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+        ));
+
+        let search = SearchSettings {
+            index_directories: vec![extra.to_string_lossy().into_owned()],
+            ignore_patterns: Vec::new(),
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        backend.reload_index_for_search(search.clone(), Some(sender));
+        let generation = backend
+            .index_reload_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(backend.index_reload_is_current(generation));
+        // 回复发送端始终留在后端槽位，后台任务独自完成也不会让退出/超时等待方失联。
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        let started = Instant::now();
+        backend.cancel_work();
+        assert!(
+            matches!(
+                receiver.recv_timeout(Duration::from_secs(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "取消索引重载后回复通道应立即断开"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!backend.index_reload_is_current(generation));
+        assert!(backend.take_index_reply(generation).is_none());
+
+        let (second_sender, second_receiver) = std::sync::mpsc::sync_channel(1);
+        backend.reload_index_for_search(search, Some(second_sender));
+        let second_generation = backend
+            .index_reload_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(backend.index_reload_is_current(second_generation));
+        backend.apply_search_filters(&SearchSettings::default());
+        assert!(!backend.index_reload_is_current(second_generation));
+        assert!(
+            matches!(
+                second_receiver.recv_timeout(Duration::from_secs(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "同步应用搜索过滤后旧重载回复通道应立即断开"
+        );
+        assert!(backend.take_index_reply(second_generation).is_none());
+        stop_backend(backend, host);
+    }
+
     /// 平台热键冲突错误卡可通过重试改绑候选快捷键恢复，状态保持事务语义。
     #[test]
     fn hotkey_conflict_notice_can_rebind_with_candidate() {
@@ -3124,7 +3639,7 @@ mod tests {
             refresh_interval: Duration::from_secs(60),
             show_when_ready: false,
             integration: Arc::new(NoPlugins),
-            queue: Arc::new(Mutex::new(VecDeque::new())),
+            queue: Arc::new(LauncherQueue::new()),
             state: LauncherPersistedState::default(),
             storage: None,
             index: None,
@@ -3145,9 +3660,13 @@ mod tests {
             index_report: None,
             refresh_task: None,
             stop_refresh: Arc::new(AtomicBool::new(false)),
+            refresh_visible: Arc::new(AtomicBool::new(false)),
+            refresh_wake: Arc::new(tokio::sync::Notify::new()),
             refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
             refresh_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             applied_refresh_sequence: 0,
+            index_reload_generation: Arc::new(AtomicU64::new(0)),
+            active_index_reply: Arc::new(Mutex::new(None)),
             instant_generation: 0,
             pending_instant: None,
             history_enabled: true,

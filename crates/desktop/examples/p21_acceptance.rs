@@ -9,10 +9,12 @@
 //! - P21b 候选随真实索引/插件/自定义命令刷新，自定义命令与独立快捷键真实执行；
 //! - 额外索引目录/忽略规则、字号/密度/动效/ theme/语言/隐私/开机启动即时生效；
 //! - 设置失败（开机启动注入失败）回滚持久化并显示错误反馈；
-//! - 完整数据库备份恢复重建桌面组合并恢复设置与可用性。
+//! - 完整数据库备份恢复重建桌面组合并恢复设置与可用性；
+//! - 主窗口菜单复制路径/插件 ID、Ctrl+V 内容标签、反馈重试/撤销与菜单直达独立快捷键设置。
 //!
 //! 所有窗口只创建在 `RunbaP21C-*` 私有桌面，不切换用户桌面、不读写真实剪贴板、
-//! 不修改系统开机项、不访问网络、不做系统跟踪或提权。
+//! 不修改系统开机项、不访问网络、不做系统跟踪或提权；主界面剪贴板使用注入内存替身，
+//! 插件受控剪贴板绑定在 Test 环境仍按要求返回 `unsupported`。
 
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
@@ -401,13 +403,19 @@ mod acceptance {
         MouseUpEvent, PlatformInput, Render, Window, WindowHandle, point, px,
     };
     use runba_app_index::IndexConfig;
+    use runba_contracts::ErrorCode;
     use runba_desktop::launcher::{
         LauncherRuntime, LauncherStartOptions, LivePlugins, SystemAction,
     };
     use runba_infrastructure::{BackupInfo, StorageEnvironment, StoragePaths};
-    use runba_launcher_view::{ContextKind, LauncherContext, ThemeKind};
+    use runba_launcher_view::{
+        ActionFeedback, ContextKind, FeedbackAction, FeedbackKind, LauncherContext, ThemeKind,
+        pending_host_ui_count, wait_for_window_frame,
+    };
+    use runba_nsh_runtime::{HostServiceError, HostServiceResult};
     use runba_platform::SessionConfig;
     use runba_plugin_center::PluginCenterView;
+    use runba_plugin_host::{ClipboardBackend, HostAccessContext};
     use runba_settings_view::{
         CommandTab, FieldId, FontSize, IconDensity, LanguageSetting, MotionSetting, NoticeKind,
         SettingsPage, SettingsState, SettingsView, ThemeSetting, WindowWidth,
@@ -417,6 +425,202 @@ mod acceptance {
     const PLUGIN_COMMAND: &str = "plugin:dev.runba.p21.script:read";
 
     static STAGE: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+
+    /// 主界面复制/粘贴验收替身；只记录调用与返回预设结果，不访问真实系统剪贴板。
+    struct MockClipboard {
+        state: std::sync::Mutex<MockClipboardState>,
+        read_gate: std::sync::Mutex<Option<Arc<MockReadGate>>>,
+    }
+
+    /// 可阻塞的模拟读取闸门；用于在读取进行中隐藏窗口、继续键入或发起第二次粘贴。
+    struct MockReadGate {
+        entered: std::sync::atomic::AtomicBool,
+        released: std::sync::atomic::AtomicBool,
+        lock: std::sync::Mutex<()>,
+        condvar: std::sync::Condvar,
+    }
+
+    impl MockReadGate {
+        /// 创建未进入、未释放的闸门。
+        fn new() -> Self {
+            Self {
+                entered: std::sync::atomic::AtomicBool::new(false),
+                released: std::sync::atomic::AtomicBool::new(false),
+                lock: std::sync::Mutex::new(()),
+                condvar: std::sync::Condvar::new(),
+            }
+        }
+
+        /// 标记读取已进入闸门并阻塞工作线程直到测试释放。
+        fn wait_in_read(&self) {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                guard = self
+                    .condvar
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        /// 测试断言工作线程是否已到达阻塞读取点。
+        fn has_entered(&self) -> bool {
+            self.entered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// 释放阻塞读取；可重复调用且不持有状态锁。
+        fn release(&self) {
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.condvar.notify_all();
+        }
+    }
+
+    /// 内存剪贴板状态；错误注入保持到显式清除，用于验证失败反馈与重试恢复。
+    #[derive(Default)]
+    struct MockClipboardState {
+        text: Option<String>,
+        read_error: Option<String>,
+        write_error: Option<String>,
+        reads: usize,
+        write_attempts: usize,
+        writes: Vec<(String, bool)>,
+        contexts: Vec<(String, String)>,
+    }
+
+    impl MockClipboard {
+        /// 创建空文本剪贴板替身；未注入错误前所有操作立即返回内存状态。
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new(MockClipboardState::default()),
+                read_gate: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// 让下一次显式读取在快照后阻塞，返回测试可控闸门。
+        fn block_next_read(&self) -> Arc<MockReadGate> {
+            let gate = Arc::new(MockReadGate::new());
+            *self
+                .read_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate.clone());
+            gate
+        }
+
+        /// 设置或清空当前可粘贴文本；仅验收测试调用。
+        fn set_text(&self, text: Option<&str>) {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .text = text.map(str::to_owned);
+        }
+
+        /// 设置或清空下一次及后续读取失败；错误文案不含真实剪贴板内容。
+        fn set_read_error(&self, message: Option<&str>) {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .read_error = message.map(str::to_owned);
+        }
+
+        /// 设置或清空下一次及后续写入失败；用于验证错误反馈与重试成功。
+        fn set_write_error(&self, message: Option<&str>) {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .write_error = message.map(str::to_owned);
+        }
+
+        /// 当前累计显式读取次数；用于证明启动/搜索/撤销不会自动读取剪贴板。
+        fn reads(&self) -> usize {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reads
+        }
+
+        /// 当前累计写入尝试次数（含失败），用于验证重试确实再次调用后端。
+        fn write_attempts(&self) -> usize {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .write_attempts
+        }
+
+        /// 成功写入的文本与敏感标记快照。
+        fn writes(&self) -> Vec<(String, bool)> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .writes
+                .clone()
+        }
+
+        /// 调用后端时携带的身份标识快照；核对主界面走宿主通道而非插件权限身份。
+        fn contexts(&self) -> Vec<(String, String)> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contexts
+                .clone()
+        }
+    }
+
+    impl ClipboardBackend for MockClipboard {
+        /// 模拟单次文本读取：先计数与记录身份，再返回注入错误或当前内存文本。
+        fn read_text(&self, context: &HostAccessContext) -> HostServiceResult<Option<String>> {
+            let gate = self
+                .read_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let snapshot = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.reads += 1;
+                state
+                    .contexts
+                    .push((context.plugin_id.clone(), context.command_id.clone()));
+                if let Some(message) = state.read_error.clone() {
+                    Err(HostServiceError::new(ErrorCode::Unavailable, message).retryable())
+                } else {
+                    Ok(state.text.clone())
+                }
+            };
+            if let Some(gate) = gate {
+                gate.wait_in_read();
+            }
+            snapshot
+        }
+
+        /// 模拟单次文本写入：失败不写入成功列表，成功记录原文与敏感标记供断言。
+        fn write_text(
+            &self,
+            context: &HostAccessContext,
+            text: &str,
+            sensitive: bool,
+        ) -> HostServiceResult<()> {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.write_attempts += 1;
+            state
+                .contexts
+                .push((context.plugin_id.clone(), context.command_id.clone()));
+            if let Some(message) = state.write_error.clone() {
+                return Err(HostServiceError::new(ErrorCode::Unavailable, message).retryable());
+            }
+            state.writes.push((text.to_owned(), sensitive));
+            Ok(())
+        }
+    }
 
     /// 记录验收当前阶段，便于超时错误直接定位；只写测试进程日志。
     fn mark(stage: &str) {
@@ -637,7 +841,10 @@ mod acceptance {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             tick_once(cx, session).await?;
-            if session.window().is_some() && session.status().visible {
+            if let Some(window) = session.window()
+                && session.status().visible
+            {
+                wait_for_window_frame(cx, window, Duration::from_secs(5)).await?;
                 return Ok(());
             }
             match receiver.try_recv() {
@@ -689,9 +896,11 @@ mod acceptance {
         })
         .await?;
         pump(cx, session, 3).await?;
-        session
+        let window = session
             .plugin_center_window()
-            .ok_or_else(|| "插件中心窗口未打开".to_owned())
+            .ok_or_else(|| "插件中心窗口未打开".to_owned())?;
+        wait_for_window_frame(cx, window, Duration::from_secs(5)).await?;
+        Ok(window)
     }
 
     /// 插件中心状态摘要：后台作业、确认弹层、目标插件状态与提示。
@@ -802,13 +1011,35 @@ mod acceptance {
         session: &mut LauncherRuntime,
         center: WindowHandle<PluginCenterView>,
     ) -> Result<(), String> {
+        // 确认安装成功后状态机已关闭弹层，但 GPUI 鼠标派发使用上一帧 hitbox；
+        // 先等待最新状态真实绘制一帧，避免旧确认弹层遮罩吞掉顶栏返回按钮点击。
+        wait_for_window_frame(cx, center, Duration::from_secs(5)).await?;
         click_at(cx, center, 28.0, 29.0)?;
-        wait_until(cx, session, Duration::from_secs(10), |session| {
-            session.plugin_center_window().is_none()
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            tick_once(cx, session).await?;
+            if session.plugin_center_window().is_none()
                 && session.window().is_some()
                 && session.status().visible
-        })
-        .await?;
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "关闭插件中心超时：center_window={} launcher_window={} visible={}",
+                    session.plugin_center_window().is_some(),
+                    session.window().is_some(),
+                    session.status().visible
+                ));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+        }
+        let launcher = session
+            .window()
+            .ok_or_else(|| "关闭插件中心后启动器窗口未打开".to_owned())?;
+        wait_for_window_frame(cx, launcher, Duration::from_secs(5)).await?;
         pump(cx, session, 4).await
     }
 
@@ -834,6 +1065,7 @@ mod acceptance {
             .settings_view_window()
             .ok_or_else(|| "设置窗口未打开".to_owned())?;
         pump(cx, session, 4).await?;
+        wait_for_window_frame(cx, window, Duration::from_secs(5)).await?;
         Ok(window)
     }
 
@@ -916,6 +1148,72 @@ mod acceptance {
         }
     }
 
+    /// 读取主界面当前动作反馈快照，供验收核对真实回填结果。
+    fn launcher_feedback(cx: &mut AsyncApp, session: &LauncherRuntime) -> Option<ActionFeedback> {
+        let view = session.view().clone();
+        cx.update(|app| view.read(app).controller().feedback().cloned())
+    }
+
+    /// 通过真实查询、真实 Ctrl+K 菜单与键盘导航执行当前条目的指定操作。
+    ///
+    /// 先等待真实搜索选中目标条目，再按菜单 enabled 项顺序计算下移次数，避免禁用项
+    /// （如自定义条目的复制/定位）导致固定次数偏移；最后用 Enter 触发与用户相同的视图事件。
+    async fn trigger_item_menu_action(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        query: &str,
+        item_id: &str,
+        label: &str,
+    ) -> Result<(), String> {
+        set_query(cx, session, query).await?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let selected_item = cx.update(|app| {
+                let view = view.read(app);
+                let controller = view.controller();
+                let selected = controller.selected_key().map(str::to_owned);
+                controller
+                    .visible_items()
+                    .into_iter()
+                    .find(|item| Some(&item.key) == selected.as_ref())
+                    .map(|item| item.item_id)
+            });
+            if selected_item.as_deref() == Some(item_id) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 1).await?;
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "k", None, true, false, false)?;
+        pump(cx, session, 1).await?;
+        let view = session.view().clone();
+        let downs = cx.update(|app| {
+            let view = view.read(app);
+            let entries = view.controller().item_menu_entries();
+            let target = entries
+                .iter()
+                .position(|entry| entry.label == label && entry.enabled)
+                .ok_or_else(|| format!("条目菜单缺少可用动作：{label}"))?;
+            Ok::<usize, String>(
+                entries
+                    .iter()
+                    .take(target + 1)
+                    .filter(|entry| entry.enabled)
+                    .count()
+                    .saturating_sub(1),
+            )
+        })?;
+        for _ in 0..downs {
+            dispatch_key(cx, launcher, "down", None, false, false, false)?;
+        }
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        pump(cx, session, 2).await?;
+        Ok(())
+    }
+
     /// 记录一条检查结果。
     fn record(checks: &mut Vec<Check>, name: &str, passed: bool, detail: impl Into<String>) {
         if passed {
@@ -971,7 +1269,7 @@ mod acceptance {
                     "id": "read",
                     "title": "P21 文件读取",
                     "keywords": ["p21file", "p21read"],
-                    "accepts": ["file", "image"],
+                    "accepts": ["file", "image", "text"],
                     "mode": "action",
                     "permissions": ["files.open", "storage", "clipboard.read"]
                 }],
@@ -1018,7 +1316,8 @@ mod acceptance {
         let paths = StoragePaths::under_root(StorageEnvironment::Test, root)
             .map_err(|error| format!("构造隔离存储路径失败：{error}"))?;
         let profile = format!("p21c-gui-{}", std::process::id());
-        let shortcut = "Ctrl+Alt+Shift+F11";
+        // 并发验收/基准会占用 F6–F12 热键，本私有桌面验收使用未占用的 F3/F4 验证同一路径。
+        let shortcut = "Ctrl+Alt+Shift+F3";
         let session_config = SessionConfig {
             profile: profile.clone(),
             shortcut: shortcut.to_owned(),
@@ -1027,6 +1326,11 @@ mod acceptance {
             logical_height: 560.0,
             product_version: env!("CARGO_PKG_VERSION").to_owned(),
         };
+        // 主界面复制/粘贴使用注入的内存剪贴板替身；插件受控绑定仍是 Test 拒绝端口，
+        // 因此本验收不会读写真实系统剪贴板，也能验证成功、失败与重试的真实后端调用。
+        let clipboard = Arc::new(MockClipboard::new());
+        let live_plugins = Arc::new(LivePlugins::new());
+        live_plugins.set_host_clipboard_for_testing(clipboard.clone());
         let options = LauncherStartOptions {
             session: session_config,
             show_when_ready: true,
@@ -1034,7 +1338,7 @@ mod acceptance {
             index_config: IndexConfig::only_directories([apps.clone()]),
             refresh_interval: Duration::from_secs(30),
             theme: ThemeKind::Dark,
-            integration: Arc::new(LivePlugins::new()),
+            integration: live_plugins,
         };
         let mut session = cx.update(|app| LauncherRuntime::start(app, options))?;
         wait_until(cx, &mut session, Duration::from_secs(15), |session| {
@@ -1051,8 +1355,11 @@ mod acceptance {
         // 1. 安装真实测试插件（文件/图片读取 + 隔离能力拒绝）。
         mark("install-plugin");
         let center = open_center_via_menu(cx, &mut session).await?;
+        mark("import-plugin");
         let permissions = import_in_center(cx, &mut session, center, package).await?;
+        mark("confirm-plugin");
         confirm_in_center(cx, &mut session, center).await?;
+        mark("wait-plugin-active");
         wait_for(cx, &mut session, Duration::from_secs(15), |cx, _session| {
             let summary = center_summary(cx, center)?;
             if summary.2.as_deref() == Some("dev.runba.p21.script@1.0.0:active") {
@@ -1090,7 +1397,806 @@ mod acceptance {
                 session.catalog().len()
             ),
         );
+        mark("close-plugin-center");
         close_center_via_button(cx, &mut session, center).await?;
+        record(
+            &mut checks,
+            "plugin_center_closes_after_modal_dismiss_render_and_launcher_ready",
+            session.plugin_center_window().is_none()
+                && session.window().is_some()
+                && session.status().visible,
+            format!(
+                "center_closed={} launcher_window={} visible={} frame_barrier=passed",
+                session.plugin_center_window().is_none(),
+                session.window().is_some(),
+                session.status().visible
+            ),
+        );
+
+        // 1b. 主界面复制/粘贴接线：真实菜单与 Ctrl+V → LivePlugins → 模拟剪贴板 → 视图反馈。
+        mark("copy-path-success");
+        let (app_id, app_target) = session
+            .catalog()
+            .values()
+            .find(|item| item.title == "P21 Real App")
+            .map(|item| (item.id.clone(), item.target.clone()))
+            .ok_or_else(|| "目录缺少 P21 Real App".to_owned())?;
+        let app_target = app_target.ok_or_else(|| "P21 Real App 缺少路径目标".to_owned())?;
+        record(
+            &mut checks,
+            "clipboard_not_read_before_explicit_paste",
+            clipboard.reads() == 0 && clipboard.writes().is_empty(),
+            format!(
+                "reads={} writes={}",
+                clipboard.reads(),
+                clipboard.writes().len()
+            ),
+        );
+        trigger_item_menu_action(cx, &mut session, "P21 Real App", &app_id, "复制路径").await?;
+        let copy_path_feedback =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+                if clipboard.writes().len() != 1 {
+                    return Ok(None);
+                }
+                let feedback = launcher_feedback(cx, session);
+                if feedback
+                    .as_ref()
+                    .is_some_and(|feedback| feedback.kind == FeedbackKind::Success)
+                {
+                    Ok(feedback)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        let copy_path_writes = clipboard.writes();
+        let copy_path_contexts = clipboard.contexts();
+        record(
+            &mut checks,
+            "item_menu_copy_path_writes_host_clipboard_and_feedback",
+            copy_path_writes.len() == 1
+                && copy_path_writes[0].0 == app_target
+                && !copy_path_writes[0].1
+                && copy_path_feedback.title == "路径已复制"
+                && copy_path_feedback.action.is_none()
+                && copy_path_contexts.iter().any(|(plugin_id, command_id)| {
+                    plugin_id == "runba.launcher"
+                        && command_id == "copy-text"
+                        && !command_id.contains("runba.p21")
+                }),
+            format!(
+                "writes={copy_path_writes:?} feedback={copy_path_feedback:?} contexts={copy_path_contexts:?}"
+            ),
+        );
+
+        mark("copy-plugin-id-success");
+        trigger_item_menu_action(
+            cx,
+            &mut session,
+            "P21 文件读取",
+            PLUGIN_COMMAND,
+            "复制插件 ID",
+        )
+        .await?;
+        let copy_plugin_feedback =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+                if clipboard.writes().len() != 2 {
+                    return Ok(None);
+                }
+                let feedback = launcher_feedback(cx, session);
+                if feedback
+                    .as_ref()
+                    .is_some_and(|feedback| feedback.kind == FeedbackKind::Success)
+                {
+                    Ok(feedback)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        let copy_plugin_writes = clipboard.writes();
+        record(
+            &mut checks,
+            "item_menu_copy_plugin_id_writes_plugin_id_and_feedback",
+            copy_plugin_writes.len() == 2
+                && copy_plugin_writes[1].0 == PLUGIN_ID
+                && !copy_plugin_writes[1].1
+                && copy_plugin_feedback.title == "插件 ID 已复制",
+            format!(
+                "write={:?} feedback={copy_plugin_feedback:?}",
+                copy_plugin_writes.get(1)
+            ),
+        );
+
+        mark("copy-failure-retry");
+        clipboard.set_write_error(Some("验收注入：系统剪贴板正被占用"));
+        let write_attempts_before_fail = clipboard.write_attempts();
+        trigger_item_menu_action(cx, &mut session, "P21 Real App", &app_id, "复制路径").await?;
+        let copy_failure_feedback =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+                let feedback = launcher_feedback(cx, session);
+                if feedback.as_ref().is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Error
+                        && feedback.action == Some(FeedbackAction::RetryCopy)
+                }) {
+                    Ok(feedback)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        record(
+            &mut checks,
+            "copy_failure_shows_error_without_claiming_success",
+            copy_failure_feedback.title == "无法复制路径"
+                && copy_failure_feedback
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("验收注入"))
+                && clipboard.write_attempts() == write_attempts_before_fail + 1
+                && clipboard.writes().len() == 2,
+            format!(
+                "feedback={copy_failure_feedback:?} attempts={} writes={}",
+                clipboard.write_attempts(),
+                clipboard.writes().len()
+            ),
+        );
+        clipboard.set_write_error(None);
+        let view_entity = session.view().clone();
+        cx.update(|app| {
+            view_entity.update(app, |view, cx| {
+                view.activate_feedback_action(cx);
+            });
+        });
+        let copy_retry_feedback =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+                if clipboard.writes().len() != 3 {
+                    return Ok(None);
+                }
+                let feedback = launcher_feedback(cx, session);
+                if feedback
+                    .as_ref()
+                    .is_some_and(|feedback| feedback.kind == FeedbackKind::Success)
+                {
+                    Ok(feedback)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        let retried_write = clipboard.writes().get(2).cloned().unwrap_or_default();
+        record(
+            &mut checks,
+            "copy_retry_action_writes_clipboard_and_replaces_error",
+            retried_write.0 == app_target
+                && !retried_write.1
+                && copy_retry_feedback.title == "路径已复制"
+                && copy_retry_feedback.kind == FeedbackKind::Success
+                && clipboard.write_attempts() == write_attempts_before_fail + 2,
+            format!(
+                "write={retried_write:?} feedback={copy_retry_feedback:?} attempts={}",
+                clipboard.write_attempts()
+            ),
+        );
+
+        mark("paste-success-privacy-undo");
+        set_query(cx, &mut session, "p21 keep").await?;
+        let secret = "p21-secret-令牌-very-sensitive-42\nsecond-line";
+        clipboard.set_text(Some(secret));
+        let reads_before_paste = clipboard.reads();
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            if clipboard.reads() != reads_before_paste + 1 {
+                return Ok(None);
+            }
+            let view = session.view().clone();
+            let (has_context, has_match) = cx.update(|app| {
+                let view = view.read(app);
+                let controller = view.controller();
+                (
+                    controller.context().is_some(),
+                    controller
+                        .data()
+                        .context_matches
+                        .iter()
+                        .any(|item| item.id == PLUGIN_COMMAND),
+                )
+            });
+            if has_context && has_match && launcher_feedback(cx, session).is_some() {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let (context_after_paste, query_after_paste, paste_feedback, matches_plugin) =
+            cx.update(|app| {
+                let view = session.view().clone();
+                let view = view.read(app);
+                let controller = view.controller();
+                (
+                    controller.context().cloned(),
+                    controller.query().to_owned(),
+                    controller.feedback().cloned(),
+                    controller
+                        .data()
+                        .context_matches
+                        .iter()
+                        .any(|item| item.id == PLUGIN_COMMAND),
+                )
+            });
+        let context_after_paste =
+            context_after_paste.ok_or_else(|| "粘贴成功后缺少内容标签".to_owned())?;
+        let paste_feedback = paste_feedback.ok_or_else(|| "粘贴成功后缺少反馈".to_owned())?;
+        let expected_paste_label = format!("剪贴板文本 · {} 字符", secret.chars().count());
+        let paste_detail = paste_feedback.detail.as_deref().unwrap_or("");
+        record(
+            &mut checks,
+            "ctrl_v_reads_clipboard_on_user_action_and_protects_secret",
+            clipboard.reads() == reads_before_paste + 1
+                && context_after_paste.kind == ContextKind::Text
+                && context_after_paste.input == secret
+                && context_after_paste.label == expected_paste_label
+                && !context_after_paste.label.contains("p21-secret")
+                && !context_after_paste.label.contains("令牌")
+                && query_after_paste.is_empty()
+                && matches_plugin
+                && paste_feedback.kind == FeedbackKind::Success
+                && paste_feedback.action == Some(FeedbackAction::UndoPaste)
+                && paste_feedback.title == "已粘贴剪贴板内容"
+                && !paste_detail.contains("p21-secret")
+                && !paste_detail.contains("令牌")
+                && clipboard.contexts().iter().any(|(plugin_id, command_id)| {
+                    plugin_id == "runba.launcher" && command_id == "paste-text"
+                }),
+            format!(
+                "kind={:?} label={:?} query={query_after_paste:?} matches_plugin={matches_plugin} feedback={paste_feedback:?} reads={}",
+                context_after_paste.kind,
+                context_after_paste.label,
+                clipboard.reads()
+            ),
+        );
+
+        let reads_before_undo = clipboard.reads();
+        dispatch_key(cx, launcher, "z", None, true, false, false)?;
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let (context_cleared, query, feedback_cleared) = cx.update(|app| {
+                let view = view.read(app);
+                let controller = view.controller();
+                (
+                    controller.context().is_none(),
+                    controller.query().to_owned(),
+                    controller.feedback().is_none(),
+                )
+            });
+            if context_cleared && query == "p21 keep" && feedback_cleared {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        record(
+            &mut checks,
+            "ctrl_z_undo_restores_query_without_reading_clipboard",
+            clipboard.reads() == reads_before_undo,
+            format!(
+                "query={:?} reads_before={reads_before_undo} reads_after={}",
+                cx.update(|app| {
+                    let view = session.view().clone();
+                    let view = view.read(app);
+                    view.controller().query().to_owned()
+                }),
+                clipboard.reads()
+            ),
+        );
+
+        mark("paste-feedback-undo");
+        clipboard.set_text(Some("p21-second-paste"));
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let has_context = cx.update(|app| view.read(app).controller().context().is_some());
+            let feedback = launcher_feedback(cx, session);
+            if has_context && feedback.is_some() {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let reads_before_button_undo = clipboard.reads();
+        cx.update(|app| {
+            view_entity.update(app, |view, cx| {
+                view.activate_feedback_action(cx);
+            });
+        });
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let (context_cleared, query, feedback_cleared) = cx.update(|app| {
+                let view = view.read(app);
+                let controller = view.controller();
+                (
+                    controller.context().is_none(),
+                    controller.query().to_owned(),
+                    controller.feedback().is_none(),
+                )
+            });
+            if context_cleared && query == "p21 keep" && feedback_cleared {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        record(
+            &mut checks,
+            "paste_feedback_undo_action_restores_previous_query",
+            clipboard.reads() == reads_before_button_undo,
+            format!(
+                "query={:?} reads={} writes={}",
+                cx.update(|app| {
+                    let view = session.view().clone();
+                    let view = view.read(app);
+                    view.controller().query().to_owned()
+                }),
+                clipboard.reads(),
+                clipboard.writes().len()
+            ),
+        );
+
+        mark("paste-failure-retry");
+        set_query(cx, &mut session, "p21 keep on failure").await?;
+        let selection_before_failure = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            (
+                view.controller().text_selection(),
+                view.controller().text_caret(),
+                view.controller().text_marked(),
+            )
+        });
+        let reads_before_failure = clipboard.reads();
+        clipboard.set_read_error(Some("验收注入：系统剪贴板正被其他程序占用"));
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        let paste_failure_feedback =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+                if clipboard.reads() != reads_before_failure + 1 {
+                    return Ok(None);
+                }
+                let feedback = launcher_feedback(cx, session);
+                if feedback.as_ref().is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Error
+                        && feedback.action == Some(FeedbackAction::RetryPaste)
+                }) {
+                    Ok(feedback)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        let (query_after_failure, context_after_failure, selection_after_failure) =
+            cx.update(|app| {
+                let view = session.view().clone();
+                let view = view.read(app);
+                let controller = view.controller();
+                (
+                    controller.query().to_owned(),
+                    controller.context().cloned(),
+                    (
+                        controller.text_selection(),
+                        controller.text_caret(),
+                        controller.text_marked(),
+                    ),
+                )
+            });
+        record(
+            &mut checks,
+            "paste_failure_keeps_input_selection_and_offers_retry",
+            paste_failure_feedback.title == "无法读取剪贴板"
+                && paste_failure_feedback
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("验收注入"))
+                && query_after_failure == "p21 keep on failure"
+                && context_after_failure.is_none()
+                && selection_after_failure == selection_before_failure
+                && clipboard.reads() == reads_before_failure + 1,
+            format!(
+                "feedback={paste_failure_feedback:?} query={query_after_failure:?} selection_equal={}",
+                selection_after_failure == selection_before_failure
+            ),
+        );
+        clipboard.set_read_error(None);
+        clipboard.set_text(Some("p21-retry-paste"));
+        cx.update(|app| {
+            view_entity.update(app, |view, cx| {
+                view.activate_feedback_action(cx);
+            });
+        });
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let input = cx.update(|app| {
+                view.read(app)
+                    .controller()
+                    .context()
+                    .map(|context| context.input.clone())
+            });
+            if input.as_deref() == Some("p21-retry-paste")
+                && launcher_feedback(cx, session).is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Success
+                        && feedback.action == Some(FeedbackAction::UndoPaste)
+                })
+            {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        record(
+            &mut checks,
+            "paste_retry_action_reads_clipboard_again_and_pastes",
+            clipboard.reads() == reads_before_failure + 2,
+            format!(
+                "reads={} input={:?}",
+                clipboard.reads(),
+                cx.update(|app| {
+                    let view = session.view().clone();
+                    let view = view.read(app);
+                    view.controller()
+                        .context()
+                        .map(|context| context.input.clone())
+                })
+            ),
+        );
+        cx.update(|app| {
+            view_entity.update(app, |view, cx| {
+                view.clear_context(cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
+
+        mark("paste-empty");
+        set_query(cx, &mut session, "p21 keep empty").await?;
+        clipboard.set_text(None);
+        let reads_before_empty = clipboard.reads();
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        let empty_feedback = wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            if clipboard.reads() != reads_before_empty + 1 {
+                return Ok(None);
+            }
+            let feedback = launcher_feedback(cx, session);
+            if feedback.as_ref().is_some_and(|feedback| {
+                feedback.kind == FeedbackKind::Warning
+                    && feedback.action == Some(FeedbackAction::RetryPaste)
+            }) {
+                Ok(feedback)
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let (query_after_empty, context_after_empty) = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            let controller = view.controller();
+            (controller.query().to_owned(), controller.context().cloned())
+        });
+        record(
+            &mut checks,
+            "paste_empty_explains_alternative_and_keeps_query",
+            empty_feedback.title == "剪贴板里没有可粘贴的文本"
+                && empty_feedback
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("拖入"))
+                && query_after_empty == "p21 keep empty"
+                && context_after_empty.is_none()
+                && clipboard.reads() == reads_before_empty + 1,
+            format!("feedback={empty_feedback:?} query={query_after_empty:?}"),
+        );
+        cx.update(|app| {
+            view_entity.update(app, |view, cx| {
+                view.dismiss_feedback(cx);
+                view.clear_context(cx);
+                view.set_query_text("", cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
+
+        // 1c. 隐藏窗口期间返回的粘贴不得在新界面补应用敏感正文或反馈。
+        mark("paste-hidden-discard");
+        set_query(cx, &mut session, "p21 hidden base").await?;
+        let hidden_gate = clipboard.block_next_read();
+        clipboard.set_text(Some("p21-hidden-sensitive-secret"));
+        let reads_before_hidden = clipboard.reads();
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| {
+                if hidden_gate.has_entered() {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await?;
+        dispatch_key(cx, launcher, "space", None, false, true, false)?;
+        wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+            !session.status().visible && session.window().is_none()
+        })
+        .await?;
+        pump(cx, &mut session, 2).await?;
+        hidden_gate.release();
+        cx.background_executor()
+            .timer(Duration::from_millis(80))
+            .await;
+        pump(cx, &mut session, 4).await?;
+        let (hidden_context, hidden_feedback, hidden_query, hidden_pending) = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            let controller = view.controller();
+            (
+                controller.context().cloned(),
+                controller.feedback().cloned(),
+                controller.query().to_owned(),
+                controller.paste_pending(),
+            )
+        });
+        reopen_launcher(cx, &mut session, runba_exe, &profile).await?;
+        pump(cx, &mut session, 4).await?;
+        let (reopened_context, reopened_feedback, reopened_query) = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            let controller = view.controller();
+            (
+                controller.context().cloned(),
+                controller.feedback().cloned(),
+                controller.query().to_owned(),
+            )
+        });
+        record(
+            &mut checks,
+            "hidden_window_discards_late_paste_context_and_feedback",
+            clipboard.reads() == reads_before_hidden + 1
+                && hidden_context.is_none()
+                && hidden_feedback.is_none()
+                && !hidden_pending
+                && hidden_query == "p21 hidden base"
+                && reopened_context.is_none()
+                && reopened_feedback.is_none()
+                && reopened_query == "p21 hidden base",
+            format!(
+                "reads={} hidden_pending={hidden_pending} query={reopened_query:?} context_after_reopen={} feedback_after_reopen={}",
+                clipboard.reads(),
+                reopened_context.is_some(),
+                reopened_feedback.is_some()
+            ),
+        );
+
+        // 1d. 粘贴读取期间重新键入：迟到正文/错误不得覆盖新输入。
+        mark("paste-retype-discard");
+        set_query(cx, &mut session, "p21 retype").await?;
+        let retype_gate = clipboard.block_next_read();
+        clipboard.set_text(Some("p21-stale-retype-secret"));
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| {
+                if retype_gate.has_entered() {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await?;
+        dispatch_key(cx, launcher, "x", Some("x"), false, false, false)?;
+        pump(cx, &mut session, 2).await?;
+        let (query_after_typing, pending_after_typing) = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            let controller = view.controller();
+            (controller.query().to_owned(), controller.paste_pending())
+        });
+        retype_gate.release();
+        cx.background_executor()
+            .timer(Duration::from_millis(80))
+            .await;
+        pump(cx, &mut session, 4).await?;
+        let (retyped_context, retyped_feedback, retyped_query) = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            let controller = view.controller();
+            (
+                controller.context().cloned(),
+                controller.feedback().cloned(),
+                controller.query().to_owned(),
+            )
+        });
+        record(
+            &mut checks,
+            "paste_response_after_retyping_does_not_replace_input",
+            query_after_typing == "p21 retypex"
+                && !pending_after_typing
+                && retyped_context.is_none()
+                && retyped_feedback.is_none()
+                && retyped_query == query_after_typing,
+            format!(
+                "query_after_typing={query_after_typing:?} pending_after_typing={pending_after_typing} context_after_response={} feedback_after_response={} final_query={retyped_query:?}",
+                retyped_context.is_some(),
+                retyped_feedback.is_some()
+            ),
+        );
+
+        // 1e. 连续两次粘贴且首次响应被阻塞：乱序旧响应必须丢弃，只应用最新粘贴文本。
+        mark("paste-latest-wins");
+        set_query(cx, &mut session, "").await?;
+        let out_of_order_gate = clipboard.block_next_read();
+        clipboard.set_text(Some("p21-old-sensitive-secret"));
+        let reads_before_out_of_order = clipboard.reads();
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| {
+                if out_of_order_gate.has_entered() {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await?;
+        clipboard.set_text(Some("p21-newest-safe"));
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        pump(cx, &mut session, 1).await?;
+        out_of_order_gate.release();
+        let latest_input = wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let input = cx.update(|app| {
+                view.read(app)
+                    .controller()
+                    .context()
+                    .map(|context| context.input.clone())
+            });
+            if input.as_deref() == Some("p21-newest-safe")
+                && launcher_feedback(cx, session).is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Success
+                        && feedback.action == Some(FeedbackAction::UndoPaste)
+                })
+            {
+                Ok(input)
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let latest_label = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            view.controller()
+                .context()
+                .map(|context| context.label.clone())
+                .unwrap_or_default()
+        });
+        record(
+            &mut checks,
+            "out_of_order_paste_only_applies_latest_response",
+            latest_input == "p21-newest-safe"
+                && !latest_label.contains("p21-newest")
+                && !latest_label.contains("old-sensitive")
+                && clipboard.reads() == reads_before_out_of_order + 2,
+            format!(
+                "input={latest_input:?} label={latest_label:?} reads={}",
+                clipboard.reads()
+            ),
+        );
+        cx.update(|app| {
+            view_entity.update(app, |view, cx| {
+                view.dismiss_feedback(cx);
+                view.clear_context(cx);
+                view.set_query_text("", cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
+
+        // 1f. 老粘贴响应已经进入 host_ui 队列但尚未消费时用户又发出新 Ctrl+V：
+        // 控制器已切到新请求令牌，旧结果不得被新请求接受，只有最新读取结果生效。
+        mark("paste-queued-old-token");
+        set_query(cx, &mut session, "").await?;
+        let queued_old_gate = clipboard.block_next_read();
+        clipboard.set_text(Some("p21-old-queued-secret"));
+        let reads_before_queued_old = clipboard.reads();
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| {
+                if queued_old_gate.has_entered() {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await?;
+        let old_token = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            view.controller().pending_paste_token()
+        });
+        queued_old_gate.release();
+        let queue_deadline = Instant::now() + Duration::from_secs(5);
+        while pending_host_ui_count() == 0 {
+            if Instant::now() >= queue_deadline {
+                return Err("等待旧粘贴响应入队超时".to_owned());
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(4))
+                .await;
+        }
+        clipboard.set_text(Some("p21-fresh-after-queued"));
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        let new_token = cx.update(|app| {
+            let view = session.view().clone();
+            let view = view.read(app);
+            view.controller().pending_paste_token()
+        });
+        let fresh_input = wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let input = cx.update(|app| {
+                view.read(app)
+                    .controller()
+                    .context()
+                    .map(|context| context.input.clone())
+            });
+            if input.as_deref() == Some("p21-fresh-after-queued")
+                && launcher_feedback(cx, session).is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Success
+                        && feedback.action == Some(FeedbackAction::UndoPaste)
+                })
+            {
+                Ok(input)
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        record(
+            &mut checks,
+            "queued_old_paste_result_rejected_after_new_request_token",
+            old_token.is_some()
+                && old_token != new_token
+                && fresh_input == "p21-fresh-after-queued"
+                && clipboard.reads() == reads_before_queued_old + 2,
+            format!(
+                "old_token={old_token:?} new_token={new_token:?} input={fresh_input:?} reads={}",
+                clipboard.reads()
+            ),
+        );
+        cx.update(|app| {
+            view_entity.update(app, |view, cx| {
+                view.dismiss_feedback(cx);
+                view.clear_context(cx);
+                view.set_query_text("", cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
 
         // 2. 打开设置窗口，验证候选名称来自真实索引与插件命令，随后随自定义条目/新增目录刷新。
         mark("open-settings");
@@ -1127,7 +2233,7 @@ mod acceptance {
         );
 
         // 验收会话使用私有桌面上可注册的全局键；先把已保存的默认 Alt+Space 对齐到
-        // 当前实际全局键（后者在部分环境会被系统占用），再测试独立快捷键与失败回滚。
+        // 当前实际全局键（避开并发测试可能占用的 F6–F12），再测试独立快捷键与失败回滚。
         mark("align-global-shortcut");
         update_view(cx, settings, |view, _window, cx| {
             view.set_global_shortcut(shortcut, cx);
@@ -1260,8 +2366,9 @@ mod acceptance {
             ),
         );
 
-        // 4. 独立快捷键绑定自定义条目；随后通过真实 WM_HOTKEY 投递验证执行。
-        mark("add-item-shortcut");
+        // 4. 从主窗口条目菜单“设置独立快捷键…”进入现有设置页，按名称定位条目后保存；
+        // 随后通过真实 WM_HOTKEY 投递验证原生快捷键闭环。
+        mark("shortcut-menu-opens-settings");
         let custom_target_id = read_view(cx, settings, |view| {
             view.available_targets()
                 .into_iter()
@@ -1269,14 +2376,135 @@ mod acceptance {
                 .map(|target| target.id)
                 .ok_or_else(|| "候选列表缺少 P21 工具".to_owned())
         })?;
-        update_view(cx, settings, |view, _window, cx| {
-            view.select_page(SettingsPage::Shortcuts, cx);
-            view.set_field_text(FieldId::ItemId, &custom_target_id, cx);
-            view.set_field_text(FieldId::ItemShortcut, "Ctrl+Alt+Shift+F8", cx);
+        // 4a. 设置窗口已存在时：先用真实 toggle 显示启动器，再从条目菜单请求独立快捷键，
+        // 设置窗口必须被置前激活并切到目标条目，避免已有窗口时点击看似无响应。
+        mark("shortcut-existing-window");
+        reopen_launcher(cx, &mut session, runba_exe, &profile).await?;
+        pump(cx, &mut session, 2).await?;
+        trigger_item_menu_action(
+            cx,
+            &mut session,
+            "p21cmd",
+            "user:custom:1",
+            "设置独立快捷键…",
+        )
+        .await?;
+        let existing_shortcut_settings = session
+            .settings_view_window()
+            .ok_or_else(|| "已有设置窗口在请求后丢失".to_owned())?;
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, _session| {
+            let (page, target_field) = read_view(cx, existing_shortcut_settings, |view| {
+                Ok((view.page(), view.field_text(FieldId::ItemId).to_owned()))
+            })?;
+            let active = with_window(cx, existing_shortcut_settings, |window, _| {
+                window.is_window_active()
+            })?;
+            if page == SettingsPage::Shortcuts && target_field == custom_target_id && active {
+                Ok(Some(active))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        record(
+            &mut checks,
+            "existing_settings_window_is_activated_and_routes_shortcut_request",
+            session.settings_view_window().is_some()
+                && read_view(cx, existing_shortcut_settings, |view| {
+                    Ok(view.page() == SettingsPage::Shortcuts
+                        && view.field_text(FieldId::ItemId) == custom_target_id)
+                })?
+                && with_window(cx, existing_shortcut_settings, |window, _| {
+                    window.is_window_active()
+                })?,
+            format!(
+                "page={:?} target={:?} active={}",
+                read_view(cx, existing_shortcut_settings, |view| Ok(view.page()))?,
+                read_view(cx, existing_shortcut_settings, |view| {
+                    Ok(view.field_text(FieldId::ItemId).to_owned())
+                })?,
+                with_window(cx, existing_shortcut_settings, |window, _| {
+                    window.is_window_active()
+                })?
+            ),
+        );
+        let settings_focused = read_view(cx, settings, |view| Ok(view.focused_field()))?;
+        if settings_focused.is_some() {
+            dispatch_key(cx, settings, "escape", None, false, false, false)?;
+            pump(cx, &mut session, 1).await?;
+        }
+        dispatch_key(cx, settings, "escape", None, false, false, false)?;
+        wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+            session.settings_view_entity().is_none()
+                && session.window().is_some()
+                && session.status().visible
+        })
+        .await?;
+        pump(cx, &mut session, 4).await?;
+        trigger_item_menu_action(
+            cx,
+            &mut session,
+            "p21cmd",
+            "user:custom:1",
+            "设置独立快捷键…",
+        )
+        .await?;
+        wait_until(cx, &mut session, Duration::from_secs(15), |session| {
+            session.settings_view_window().is_some()
+        })
+        .await?;
+        let shortcut_settings = session
+            .settings_view_window()
+            .ok_or_else(|| "条目菜单未打开设置窗口".to_owned())?;
+        pump(cx, &mut session, 4).await?;
+        let (shortcut_page, shortcut_target_field, shortcut_focused, shortcut_notice) =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, _session| {
+                let snapshot = read_view(cx, shortcut_settings, |view| {
+                    Ok((
+                        view.page(),
+                        view.field_text(FieldId::ItemId).to_owned(),
+                        view.focused_field(),
+                        view.notice().map(|notice| {
+                            (notice.kind, notice.title.clone(), notice.message.clone())
+                        }),
+                    ))
+                })?;
+                if snapshot.0 == SettingsPage::Shortcuts
+                    && snapshot.1 == custom_target_id
+                    && snapshot.2 == Some(FieldId::ItemShortcut)
+                    && snapshot.3.is_some()
+                {
+                    Ok(Some(snapshot))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        record(
+            &mut checks,
+            "item_menu_shortcut_opens_settings_with_target_preselected",
+            shortcut_page == SettingsPage::Shortcuts
+                && custom_target_id == "custom:1"
+                && shortcut_target_field == custom_target_id
+                && shortcut_focused == Some(FieldId::ItemShortcut)
+                && shortcut_notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.0 == NoticeKind::Info)
+                && session.settings_view_window().is_some(),
+            format!(
+                "page={shortcut_page:?} target_field={shortcut_target_field:?} focused={shortcut_focused:?} notice={:?}",
+                shortcut_notice
+                    .as_ref()
+                    .map(|notice| (&notice.0, &notice.1))
+            ),
+        );
+        mark("add-item-shortcut");
+        update_view(cx, shortcut_settings, |view, _window, cx| {
+            view.set_field_text(FieldId::ItemShortcut, "Ctrl+Alt+Shift+F4", cx);
             view.add_item_shortcut_from_fields(cx);
         })?;
         let (notice_shortcut, state_shortcut) =
-            wait_settings_idle(cx, &mut session, settings).await?;
+            wait_settings_idle(cx, &mut session, shortcut_settings).await?;
         record(
             &mut checks,
             "independent_shortcut_saved_and_registered",
@@ -1285,14 +2513,17 @@ mod acceptance {
                 .is_some_and(|n| n.0 == NoticeKind::Success)
                 && custom_target_id == "custom:1"
                 && state_shortcut.shortcut.item_shortcuts.iter().any(|item| {
-                    item.item_id == custom_target_id && item.shortcut == "Ctrl+Alt+Shift+F8"
+                    item.item_id == custom_target_id && item.shortcut == "Ctrl+Alt+Shift+F4"
                 }),
             format!(
                 "target_id={custom_target_id:?} item_shortcuts={:?} notice={:?}",
                 state_shortcut.shortcut.item_shortcuts,
-                notice_shortcut.as_ref().map(notice_cmd_title)
+                notice_shortcut
+                    .as_ref()
+                    .map(|notice| format!("{:?}:{}:{}", notice.0, notice.1, notice.2))
             ),
         );
+        let settings = shortcut_settings;
 
         // 5. 外观即时应用：主题/宽度/固定密度/字号/动效（设置视图一次只接受一个作业）。
         mark("appearance");
@@ -1962,6 +3193,38 @@ mod acceptance {
             format!(
                 "backup={} schema={} size={}",
                 backup.file_name, backup.schema_version, backup.size_bytes
+            ),
+        );
+
+        // 设置异步写入期间点击恢复备份必须在界面就地拒绝，不发射恢复事件、不替换数据库。
+        mark("restore-busy-guard");
+        update_view(cx, settings, |view, _window, cx| {
+            view.select_page(SettingsPage::Config, cx);
+            view.create_backup(cx);
+            view.request_restore_backup(backup.path.clone(), cx);
+        })?;
+        let (busy_seen, busy_notice_kind, busy_notice_title) = read_view(cx, settings, |view| {
+            Ok((
+                view.busy(),
+                view.notice().map(|notice| notice.kind),
+                view.notice().map(|notice| notice.title.clone()),
+            ))
+        })?;
+        let _ = wait_settings_idle(cx, &mut session, settings).await?;
+        record(
+            &mut checks,
+            "restore_backup_rejected_while_settings_busy",
+            busy_seen
+                && busy_notice_kind == Some(NoticeKind::Warning)
+                && matches!(
+                    busy_notice_title.as_deref(),
+                    Some("暂不能恢复备份" | "Cannot restore yet")
+                )
+                && session.settings_view_window().is_some()
+                && read_view(cx, settings, |view| Ok(view.page() == SettingsPage::Config))?,
+            format!(
+                "busy={busy_seen} notice={busy_notice_kind:?}:{busy_notice_title:?} settings_open={}",
+                session.settings_view_window().is_some()
             ),
         );
 

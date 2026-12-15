@@ -167,32 +167,34 @@ impl HostShell for UnixHostShell {
 
     /// 从 P05 Unix 真实状态构造与 Windows 相同形状的状态快照，供后端提示/诊断。
     ///
-    /// 未注册但无冲突的快捷键映射为 Inactive，避免把 Wayland 等明确降级路径误报成
-    /// 启动错误；真正冲突仍显示可恢复错误卡；托盘不可用按 P05 状态如实报告。
+    /// 快捷键通过 `shared_shortcut_labels` 输出共享设置模型规范的 Ctrl/Alt/Shift/Win
+    /// 写法，避免 macOS 的 Option/Command 或 Linux 的 Super 与设置回读不一致；冲突时
+    /// 给出共享候选列表，真正不可用（Wayland Portal 受限等）保持 Inactive 并保留降级文案。
     fn status(&self) -> SessionStatus {
         let shortcut = self.session.shortcut_status();
+        let (requested, active_label) = self.session.shared_shortcut_labels();
         let hotkey = if shortcut.native_registration {
-            let active = shortcut
-                .native_shortcut
-                .clone()
-                .unwrap_or_else(|| shortcut.requested.clone());
+            let active = active_label.unwrap_or_else(|| requested.clone());
             HotkeyStatus {
-                requested: shortcut.requested.clone(),
+                requested,
                 active: Some(active),
                 state: HotkeyState::Active,
                 reason: None,
                 suggestions: Vec::new(),
             }
         } else if let Some(conflict) = &shortcut.conflict {
+            let suggestions = runba_platform::Shortcut::parse(&requested)
+                .map(|parsed| runba_platform::conflict_suggestions(&parsed))
+                .unwrap_or_default();
             HotkeyStatus {
-                requested: shortcut.requested.clone(),
+                requested,
                 active: None,
                 state: HotkeyState::Conflict,
                 reason: Some(conflict.clone()),
-                suggestions: Vec::new(),
+                suggestions,
             }
         } else {
-            HotkeyStatus::inactive(shortcut.requested.clone())
+            HotkeyStatus::inactive(requested)
         };
         let visible = self.session.visible();
         let latest_placement = *self
@@ -226,12 +228,20 @@ impl HostShell for UnixHostShell {
         }
     }
 
-    /// Unix 快捷键由原生桌面/托盘管理，运行时改绑不在 P10 范围；保留明确恢复提示。
-    fn rebind(&mut self, _shortcut: &str) -> Result<SessionStatus, String> {
-        Err(
-            "当前 Unix 桌面会话不支持运行时改绑快捷键，请使用托盘菜单或重新执行 runba start --shortcut"
-                .to_owned(),
-        )
+    /// 事务式改绑全局快捷键；失败时平台保持旧注册，由会话返回可读原因与备用入口。
+    fn rebind(&mut self, shortcut: &str) -> Result<SessionStatus, String> {
+        self.session.rebind_shortcut(shortcut)?;
+        Ok(self.status())
+    }
+
+    /// 事务式替换独立条目快捷键并保留旧绑定直到新集合全部成功注册。
+    fn set_item_shortcuts(&mut self, bindings: &[(String, String)]) -> Result<(), String> {
+        self.session.set_item_shortcuts(bindings)
+    }
+
+    /// 取出独立快捷键触发的条目 ID，交由后端执行同一打开/预检链路。
+    fn take_item_triggers(&mut self) -> Vec<String> {
+        self.session.take_item_triggers()
     }
 }
 
@@ -239,6 +249,11 @@ impl RuntimeHost for UnixHostShell {
     /// 调用 P05 Unix 非阻塞 poll；收到退出请求时返回 true 交给主循环清理。
     fn poll_events(&mut self) -> Result<bool, String> {
         Ok(self.session.poll()? == UnixSessionPoll::QuitRequested)
+    }
+
+    /// 把 GPUI 主循环的 Notify 回调接入 Unix 唤醒槽；IPC/热键/托盘事件立即唤醒主循环。
+    fn set_wake_notifier(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.session.set_wake_notifier(wake);
     }
 
     /// 关闭 Unix 会话、隐藏并恢复焦点、清理套接字与锁，并映射为清理摘要。

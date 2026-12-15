@@ -9,14 +9,15 @@
 use std::collections::VecDeque;
 use std::mem::{size_of, zeroed};
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
     LPARAM, LRESULT, WPARAM,
 };
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
@@ -37,7 +38,7 @@ use crate::windows::hotkey::{
 };
 use crate::windows::ipc::{self, IpcEnvelope, IpcServer};
 use crate::windows::shell::NativeShellUi;
-use crate::windows::tray::{self, TrayIcon, TrayMenuCommand, WM_APP_TRAY};
+use crate::windows::tray::{self, TrayIcon, TrayMenuCommand, WM_APP_IPC, WM_APP_TRAY};
 use crate::windows::win32;
 
 /// 隐藏宿主窗口类名；供本模块及测试定位本任务窗口，不用于跟踪其他程序。
@@ -68,9 +69,41 @@ enum RawEvent {
     QuitRequested,
 }
 
-/// 窗口过程与运行时共享的事件队列；用独立 Mutex 保证窗口过程不会回调运行时造成重入。
+/// 平台事件唤醒回调类型：热键/IPC/托盘等到会话线程队列时通知主循环，避免空转轮询。
+pub type WakeNotifier = Arc<dyn Fn() + Send + Sync>;
+
+/// 可见窗口期间的 1ms 定时器精度守卫。
+///
+/// GPUI Fast 在私有桌面/合成器无有效 VSync 时回退 `std::thread::sleep(16.7ms)`；
+/// 系统默认 15.6ms 粒度会把它放大到约 31ms，影响输入至首帧。仅在启动器窗口
+/// 可见时请求精度，隐藏立即恢复，避免常驻隐藏态影响系统定时器与功耗。
+pub struct TimerResolutionGuard;
+
+impl TimerResolutionGuard {
+    /// 请求 1ms 定时器精度；对称 Drop 中恢复。
+    pub fn acquire() -> Self {
+        // SAFETY: timeBeginPeriod 为进程级计时器精度请求，不修改持久系统配置。
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for TimerResolutionGuard {
+    /// 恢复进程默认定时器精度；重复调用配对保证不漏恢复。
+    fn drop(&mut self) {
+        // SAFETY: 与 acquire 配对，仅在未提升时减少一次计数。
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
+/// 窗口过程、IPC 线程与运行时共享的事件队列/唤醒槽；独立 Mutex 避免重入。
 struct WindowSignals {
     events: Mutex<VecDeque<RawEvent>>,
+    wake: Arc<Mutex<Option<WakeNotifier>>>,
 }
 
 impl WindowSignals {
@@ -79,6 +112,27 @@ impl WindowSignals {
         if let Ok(mut queue) = self.events.lock() {
             queue.push_back(event);
         }
+        self.wake();
+    }
+
+    /// 通知主循环有新平台工作；在队外锁读取避免回调反向重入队列锁。
+    fn wake(&self) {
+        let notifier = self.wake.lock().ok().and_then(|guard| guard.clone());
+        if let Some(notifier) = notifier {
+            notifier();
+        }
+    }
+
+    /// 安装唤醒回调；晚安装也覆盖后续所有平台事件。
+    fn set_wake(&self, notifier: WakeNotifier) {
+        if let Ok(mut guard) = self.wake.lock() {
+            *guard = Some(notifier);
+        }
+    }
+
+    /// 暴露与 IPC 线程共享的唤醒槽；IPC 直到唤醒槽安装后才收到请求也立即可见。
+    fn wake_slot(&self) -> Arc<Mutex<Option<WakeNotifier>>> {
+        Arc::clone(&self.wake)
     }
 
     /// 取出全部待处理事件并清空队列，按到达顺序在会话线程执行。
@@ -95,6 +149,7 @@ impl Default for WindowSignals {
     fn default() -> Self {
         Self {
             events: Mutex::new(VecDeque::new()),
+            wake: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -151,6 +206,16 @@ unsafe extern "system" fn host_window_proc(
         ) {
             return 0;
         }
+    }
+    if message == WM_APP_IPC {
+        // IPC 线程只投递 WM_APP_IPC 唤醒消息，业务请求在通道中；这里只需唤醒主循环。
+        if let Some(signals) = unsafe {
+            // 安全：窗口过程在有效窗口上调用，signals_for 只在窗口存活期间解引用。
+            signals_for(hwnd)
+        } {
+            signals.wake();
+        }
+        return 0;
     }
     // 安全：未处理消息交回系统默认窗口过程，参数原样传递。
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -394,6 +459,11 @@ pub struct PlatformRuntime {
 }
 
 impl PlatformRuntime {
+    /// 安装平台事件唤醒回调，使桌面主循环无需固定高频轮询即可响应热键与 IPC。
+    pub fn set_wake_notifier(&self, notifier: WakeNotifier) {
+        self.signals.set_wake(notifier);
+    }
+
     /// 供 P09 在自有 GPUI 主循环中启动平台会话。
     ///
     /// 必须在与 GPUI 窗口相同的线程调用，且同 profile 已有实例时返回明确错误；
@@ -450,7 +520,11 @@ impl PlatformRuntime {
 
     /// 启动 IPC、托盘、热键并执行初始显示；任何致命错误上抛给 start_with_lock 回滚。
     fn initialize(&mut self, requested: &Shortcut) -> Result<(), String> {
-        let (server, receiver) = IpcServer::start(&self.config.profile, self.host_hwnd)?;
+        let (server, receiver) = IpcServer::start(
+            &self.config.profile,
+            self.host_hwnd,
+            self.signals.wake_slot(),
+        )?;
         self.ipc = Some(server);
         self.ipc_rx = Some(receiver);
         self.add_tray();
@@ -653,13 +727,30 @@ impl PlatformRuntime {
             Err(failure) => {
                 let suggestions = conflict_suggestions(&shortcut);
                 if let Some(active) = &self.active_hotkey {
-                    let reason = match failure {
+                    let reason = match &failure {
                         HotkeyRegisterError::Conflict(reason)
-                        | HotkeyRegisterError::Unavailable(reason) => reason,
+                        | HotkeyRegisterError::Unavailable(reason) => reason.clone(),
                     };
                     return Err(format!(
                         "{reason}；继续保留快捷键 `{}`，可尝试 {}",
                         active.text,
+                        suggestions.join("、")
+                    ));
+                }
+                // 初始快捷键已处于冲突/不可用且无活动键时，失败改绑必须保留原请求键
+                // 与冲突原因，避免多次改绑失败把 CLI/配置指定的快捷键覆盖丢失。
+                if matches!(
+                    self.hotkey_status.state,
+                    HotkeyState::Conflict | HotkeyState::Unavailable
+                ) {
+                    let reason = match &failure {
+                        HotkeyRegisterError::Conflict(reason)
+                        | HotkeyRegisterError::Unavailable(reason) => reason.clone(),
+                    };
+                    return Err(format!(
+                        "无法改用快捷键 `{normalized}`：{reason}；继续保留原快捷键 `{}` 的冲突状态；备用入口：{}；可尝试 {}",
+                        self.hotkey_status.requested,
+                        self.fallback_entries.join("、"),
                         suggestions.join("、")
                     ));
                 }
@@ -1206,6 +1297,15 @@ pub fn run_session(command: &str, profile: &str, shortcut: &str) -> Result<(), S
 /// 向运行中的实例发送任意受支持请求；桌面 CLI 状态/改键/切换复用同一客户端。
 pub fn request(profile: &str, request: SessionRequest) -> Result<SessionStatus, RequestError> {
     ipc::request(profile, request)
+}
+
+/// 带自定义超时的 IPC 请求；启动前零超时探测避免新实例为不存在的管道等待 1.2 秒。
+pub fn request_with_timeout(
+    profile: &str,
+    request: SessionRequest,
+    timeout: Duration,
+) -> Result<SessionStatus, RequestError> {
+    ipc::request_with_timeout(profile, request, timeout)
 }
 
 /// 请求实例退出并等待其进程退出；返回 None 表示当时没有运行实例。

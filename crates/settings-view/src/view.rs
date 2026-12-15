@@ -16,11 +16,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, Bounds, ClickEvent, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement,
-    Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, img,
-    linear_color_stop, linear_gradient, point, px, rgba,
+    AnyElement, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, ClipboardReadError, Context,
+    ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, ImageSource,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, img, linear_color_stop,
+    linear_gradient, point, px, rgba,
 };
 use runba_infrastructure::BackupInfo;
 use runba_launcher_view::controller::TextField;
@@ -29,6 +30,11 @@ use runba_launcher_view::theme::ThemePalette;
 
 use crate::error::{RollbackStatus, SettingsError};
 use crate::i18n::{Lang, resolve_language, tr};
+use crate::intent::{
+    ShortcutSetupRequest, has_pending_settings_window_focus_request,
+    has_pending_shortcut_setup_requests, take_settings_window_focus_request,
+    take_shortcut_setup_requests,
+};
 use crate::model::{
     AliasBinding, CommandTarget, CustomAction, CustomEntry, FontSize, IconDensity, LanguageSetting,
     MotionSetting, SearchSettings, SettingsSection, SettingsState, ShortcutConflict, ThemeSetting,
@@ -410,6 +416,26 @@ enum ClearFields {
     CustomForm,
 }
 
+/// 显式粘贴失败类别：只决定固定提示，不携带剪贴板正文或底层平台错误文本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardPasteIssue {
+    Empty,
+    Unsupported,
+    Unavailable,
+    Denied,
+}
+
+impl ClipboardPasteIssue {
+    /// 将平台异步读取错误收敛为固定类别，避免底层错误文本或剪贴板内容进入界面反馈。
+    fn from_read_error(error: ClipboardReadError) -> Self {
+        match error {
+            ClipboardReadError::Unavailable => Self::Unavailable,
+            ClipboardReadError::Denied(_) => Self::Denied,
+            ClipboardReadError::UnsupportedContent => Self::Unsupported,
+        }
+    }
+}
+
 /// 后台线程回传消息；每条消息都是一次工作线程任务的终态。
 enum WorkerMessage {
     Applied {
@@ -442,7 +468,8 @@ enum WorkerMessage {
 
 /// 设置窗口 GPUI 实体；控制器状态由自身字段承载，所有阻塞操作交工作线程。
 pub struct SettingsView {
-    service: SettingsService,
+    /// 当前窗口独立服务会话；关闭/恢复时取出并关闭，释放此视图持有的 SQLite 连接。
+    service: Option<SettingsService>,
     state: SettingsState,
     page: SettingsPage,
     command_tab: CommandTab,
@@ -455,6 +482,8 @@ pub struct SettingsView {
     load_error: Option<SettingsError>,
     fields: BTreeMap<FieldId, TextField>,
     active_field: Option<FieldId>,
+    /// 显式粘贴请求代次；按键、焦点或弹层变化后使尚未完成的异步剪贴板结果失效。
+    paste_generation: u64,
     focus_handle: FocusHandle,
     field_metrics: Rc<Cell<FieldMetrics>>,
     busy: bool,
@@ -462,6 +491,11 @@ pub struct SettingsView {
     target_picker: Option<TargetPickerKind>,
     picker_highlight: usize,
     capture: Option<ShortcutCaptureKind>,
+    shortcut_intent_watch_started: bool,
+    render_generation: u64,
+    last_intent_render_generation: u64,
+    session_closed: bool,
+    activate_requested: bool,
     _activation_subscription: Option<gpui_kit::Subscription>,
 }
 
@@ -481,8 +515,10 @@ impl SettingsView {
         }
         let mut backups = initial.backups;
         sort_backups(&mut backups);
+        // 每个窗口分叉独立会话：旧窗口关闭只失效自己的宿主通道，新窗口不会与旧 worker 共享会话。
+        let service = service.fork_session();
         Self {
-            service,
+            service: Some(service),
             state: initial.state,
             page: SettingsPage::General,
             command_tab: CommandTab::WebSearch,
@@ -495,6 +531,7 @@ impl SettingsView {
             load_error: initial.load_error,
             fields,
             active_field: None,
+            paste_generation: 0,
             focus_handle: cx.focus_handle(),
             field_metrics: Rc::new(Cell::new(FieldMetrics::default())),
             busy: false,
@@ -502,27 +539,186 @@ impl SettingsView {
             target_picker: None,
             picker_highlight: 0,
             capture: None,
+            shortcut_intent_watch_started: false,
+            render_generation: 0,
+            last_intent_render_generation: 0,
+            session_closed: false,
+            activate_requested: false,
             _activation_subscription: None,
         }
     }
 
+    /// 关闭当前窗口服务会话并释放视图持有的服务句柄；不阻塞等待后台线程（由共享生命周期收尾）。
+    fn close_service_session(&mut self) {
+        self.session_closed = true;
+        if let Some(service) = self.service.take() {
+            service.close_session();
+        }
+    }
+
+    /// 发射关闭/返回事件前先结束本窗口会话，防止旧任务在窗口销毁后继续写入。
+    fn emit_close_event(&mut self, event: SettingsViewEvent, cx: &mut Context<Self>) {
+        self.close_service_session();
+        cx.emit(event);
+    }
+
+    /// 宿主在已有设置窗口再次收到打开/快捷键意图时调用：消费最近意图并置前聚焦。
+    ///
+    /// 运行时会隐藏启动器并把现有窗口激活到前台；耗时的快捷键定位由视图轮询/消费路径
+    /// 统一写入目标字段，调用方无需在运行时复制设置状态机；不阻塞 UI。
+    pub fn activate_from_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
+        let _ = take_settings_window_focus_request();
+        self.apply_pending_shortcut_setup_requests(cx);
+        self.activate_requested = false;
+        window.activate_window();
+        window.focus(&self.focus_handle, cx);
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
     /// 附着窗口后聚焦根焦点句柄，并在窗口重新激活时恢复输入焦点与光标坐标。
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         window.focus(&self.focus_handle, cx);
+        let _ = take_settings_window_focus_request();
+        self.apply_pending_shortcut_setup_requests(cx);
+        self.start_shortcut_intent_watch(cx);
         self._activation_subscription =
             Some(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     window.focus(&this.focus_handle, cx);
                     window.invalidate_character_coordinates();
+                    let _ = take_settings_window_focus_request();
+                    this.apply_pending_shortcut_setup_requests(cx);
                     cx.notify();
                 }
             }));
         cx.notify();
     }
 
-    /// 只读服务句柄，供宿主在无窗口时复用配置/权限 API。
+    /// 消费主窗口菜单排入的“设置独立快捷键”意图；窗口新建或已打开时都统一定位到快捷键页。
+    fn apply_pending_shortcut_setup_requests(&mut self, cx: &mut Context<Self>) -> bool {
+        let requests = take_shortcut_setup_requests();
+        if requests.is_empty() {
+            return false;
+        }
+        for request in requests {
+            self.apply_shortcut_setup_request(request, cx);
+        }
+        true
+    }
+
+    /// 将单个意图落到可见控件状态：选中快捷键页、写入稳定条目 ID 并聚焦快捷键录入框。
+    fn apply_shortcut_setup_request(
+        &mut self,
+        request: ShortcutSetupRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = request.item_id.trim();
+        let target_id = raw.strip_prefix("user:").unwrap_or(raw);
+        if target_id.is_empty() {
+            return;
+        }
+        self.select_page(SettingsPage::Shortcuts, cx);
+        self.target_picker = None;
+        self.capture = None;
+        self.conflict = None;
+        self.picker_highlight = 0;
+        // 复用名称候选选择的字段写入路径，保持“按名称选择后录入”的现有设置数据形状。
+        self.choose_target(TargetPickerKind::Shortcut, target_id, None, cx);
+        let lang = self.resolved_language();
+        let existing = self
+            .state
+            .shortcut
+            .item_shortcuts
+            .iter()
+            .find(|item| item.item_id == target_id)
+            .map(|item| item.shortcut.clone());
+        let (title, message) = match (lang, existing) {
+            (Lang::ZhCn, Some(shortcut)) => (
+                "独立快捷键",
+                format!("该条目已绑定 {shortcut}；可在下方列表移除后重新添加，或改选其他条目。"),
+            ),
+            (Lang::ZhCn, None) => (
+                "独立快捷键",
+                "已选中条目。请点击“录入”按组合键或手动填写快捷键，然后点击“添加”；Esc 可取消。"
+                    .to_owned(),
+            ),
+            (Lang::EnUs, Some(shortcut)) => (
+                "Item shortcut",
+                format!(
+                    "This item is bound to {shortcut}. Remove it below before adding another combination."
+                ),
+            ),
+            (Lang::EnUs, None) => (
+                "Item shortcut",
+                "Target selected. Record or type a shortcut, then choose Add; press Esc to cancel."
+                    .to_owned(),
+            ),
+        };
+        self.notice = Some(SettingsNotice {
+            kind: NoticeKind::Info,
+            title: title.to_owned(),
+            message,
+        });
+        self.activate_requested = true;
+        cx.notify();
+    }
+
+    /// 消费待处理置前请求并标记下一次渲染激活窗口；已移除旧视图不再绘制，不会误抢焦点。
+    fn apply_pending_window_focus(&mut self, cx: &mut Context<Self>) -> bool {
+        if take_settings_window_focus_request() {
+            self.activate_requested = true;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 打开期间定时检查后续菜单意图，使已存在的设置窗口也能响应“设置独立快捷键”入口。
+    fn start_shortcut_intent_watch(&mut self, cx: &mut Context<Self>) {
+        if self.shortcut_intent_watch_started {
+            return;
+        }
+        self.shortcut_intent_watch_started = true;
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                if weak
+                    .update(cx, |view, cx| {
+                        let pending_focus = has_pending_settings_window_focus_request();
+                        if !has_pending_shortcut_setup_requests() && !pending_focus {
+                            view.last_intent_render_generation = view.render_generation;
+                            return;
+                        }
+                        if view.render_generation == view.last_intent_render_generation {
+                            // 先请求当前仍可见的窗口完成一帧；已移除的旧设置视图不再绘制，
+                            // 下轮仍不前进便不会消费，保证新打开的窗口能接管菜单意图。
+                            cx.notify();
+                            return;
+                        }
+                        view.last_intent_render_generation = view.render_generation;
+                        view.apply_pending_shortcut_setup_requests(cx);
+                        view.apply_pending_window_focus(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 只读服务句柄，供宿主在无窗口时复用配置/权限 API；会话关闭后访问属于调用方编程错误。
     pub fn service(&self) -> &SettingsService {
-        &self.service
+        self.service
+            .as_ref()
+            .expect("设置窗口会话已关闭，无法再访问设置服务")
     }
 
     /// 当前已回读确认的设置快照。
@@ -600,8 +796,14 @@ impl SettingsView {
         self.fields.get(&field).map(TextField::text).unwrap_or("")
     }
 
+    /// 当前获得逻辑焦点的输入字段；菜单入口定位后验收可据此确认录入框已就绪。
+    pub fn focused_field(&self) -> Option<FieldId> {
+        self.active_field
+    }
+
     /// 程序化设置字段内容（例如宿主预填导入/导出路径），仍走同一 TextField 缓冲。
     pub fn set_field_text(&mut self, field: FieldId, text: &str, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         if let Some(input) = self.fields.get_mut(&field) {
             input.set_text(text);
             self.field_metrics.set(FieldMetrics::default());
@@ -689,6 +891,7 @@ impl SettingsView {
 
     /// 关闭名称选择弹层并清理搜索草稿；Esc 与关闭按钮共用。
     pub fn close_target_picker(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         if let Some(kind) = self.target_picker.take() {
             if self.active_field == Some(kind.search_field()) {
                 self.active_field = None;
@@ -718,6 +921,7 @@ impl SettingsView {
 
     /// 开始直接按组合键录入（全局或独立快捷键）；录入时清空活动文本焦点。
     pub fn begin_shortcut_capture(&mut self, kind: ShortcutCaptureKind, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         self.target_picker = None;
         self.capture = Some(kind);
         self.active_field = None;
@@ -733,6 +937,7 @@ impl SettingsView {
 
     /// 取消组合键录入并保留原草稿；Esc 与再次点击录入按钮共用。
     pub fn cancel_shortcut_capture(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         self.capture = None;
         if self
             .notice
@@ -769,6 +974,7 @@ impl SettingsView {
 
     /// 打开名称候选弹层：优先关闭快捷键录入并清空搜索草稿与高亮索引。
     fn open_target_picker(&mut self, kind: TargetPickerKind, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         self.capture = None;
         self.target_picker = Some(kind);
         self.picker_highlight = 0;
@@ -788,6 +994,7 @@ impl SettingsView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_pending_paste();
         if let Some(input) = self.fields.get_mut(&kind.target_field()) {
             input.set_text(target_id);
         }
@@ -844,6 +1051,7 @@ impl SettingsView {
 
     /// 切换页面并清除活动字段、名称弹层、录入态与快捷键冲突提示，避免旧状态混入新页面。
     pub fn select_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         if self.page != page {
             self.page = page;
             self.active_field = None;
@@ -864,6 +1072,7 @@ impl SettingsView {
 
     /// 切换自定义命令页签并清空表单字段，避免把上一种类型的输入误当新类型提交。
     pub fn select_command_tab(&mut self, tab: CommandTab, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         if self.command_tab != tab {
             self.command_tab = tab;
             self.active_field = None;
@@ -895,6 +1104,7 @@ impl SettingsView {
 
     /// 程序化聚焦某个输入字段，供输入法定位与验收点击失败时的兜底路径。
     pub fn focus_field(&mut self, field: FieldId, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         self.active_field = Some(field);
         window.focus(&self.focus_handle, cx);
         window.invalidate_character_coordinates();
@@ -1330,7 +1540,31 @@ impl SettingsView {
     }
 
     /// 请求宿主在释放活动存储句柄后执行完整数据库备份恢复；视图不直接替换活动数据库。
+    ///
+    /// 有后台任务时不发起恢复并在界面给出可读提示；无任务时先关闭本窗口服务会话并释放
+    /// 视图句柄，随后宿主在后台等待旧线程结束再替换数据库，避免旧任务跨恢复写回。
     pub fn request_restore_backup(&mut self, backup_path: PathBuf, cx: &mut Context<Self>) {
+        if self.busy {
+            let lang = self.resolved_language();
+            let (title, message) = match lang {
+                Lang::ZhCn => (
+                    "暂不能恢复备份",
+                    "请等待当前设置操作完成后再恢复备份，避免旧任务覆盖恢复结果。",
+                ),
+                Lang::EnUs => (
+                    "Cannot restore yet",
+                    "Wait for the current settings operation to finish before restoring a backup.",
+                ),
+            };
+            self.notice = Some(SettingsNotice {
+                kind: NoticeKind::Warning,
+                title: title.to_owned(),
+                message: message.to_owned(),
+            });
+            cx.notify();
+            return;
+        }
+        self.close_service_session();
         cx.emit(SettingsViewEvent::RestoreBackupRequested { backup_path });
     }
 
@@ -1359,15 +1593,22 @@ impl SettingsView {
     where
         F: FnOnce(SettingsService) -> WorkerMessage + Send + 'static,
     {
-        if self.busy {
+        if self.busy || self.session_closed {
             return;
         }
+        let Some(service) = self.service.as_ref().cloned() else {
+            return;
+        };
+        let Some(lease) = service.worker_lease() else {
+            return;
+        };
         self.busy = true;
-        let service = self.service.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            // service 被 work 消费并在闭包返回时释放，随后发送结果，最后归还 worker 租约。
             let message = work(service);
             let _ = tx.send(message);
+            drop(lease);
         });
         self.poll_worker(rx, cx);
         cx.notify();
@@ -1384,7 +1625,9 @@ impl SettingsView {
                     Ok(message) => {
                         let _ = weak.update(cx, |view, cx| {
                             view.busy = false;
-                            view.apply_worker_message(message, cx);
+                            if !view.session_closed {
+                                view.apply_worker_message(message, cx);
+                            }
                         });
                         break;
                     }
@@ -1643,14 +1886,21 @@ impl SettingsView {
 
     /// 在失败收尾后触发插件列表刷新，避免 P11 已持久化撤销却显示旧状态。
     fn refresh_plugins_after_failure(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.session_closed {
             return;
         }
+        let Some(service) = self.service.as_ref().cloned() else {
+            return;
+        };
+        let Some(lease) = service.worker_lease() else {
+            return;
+        };
         self.busy = true;
-        let service = self.service.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(WorkerMessage::Plugins(service.list_plugins()));
+            drop(service);
+            drop(lease);
         });
         self.poll_worker(rx, cx);
     }
@@ -1705,12 +1955,169 @@ impl SettingsView {
         }
     }
 
+    /// 使尚未完成的异步剪贴板读取失效；任何按键、焦点切换或文本编辑都会改变目标选区。
+    fn invalidate_pending_paste(&mut self) {
+        self.paste_generation = self.paste_generation.wrapping_add(1);
+    }
+
+    /// 将剪贴板纯文本写入活动字段当前选区；组合态或空文本保持原样。
+    ///
+    /// 复用 `TextField::replace_text_in_range` 清洗换行/控制字符并替换选区，
+    /// 不把正文写入日志、提示或持久化，避免剪贴板内容通过反馈或历史外泄。
+    fn apply_paste_text_to_field(
+        &mut self,
+        field: FieldId,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if text.is_empty() || self.active_field != Some(field) {
+            return false;
+        }
+        let Some(input) = self.fields.get_mut(&field) else {
+            return false;
+        };
+        if input.is_composing() {
+            return false;
+        }
+        let outcome = input.replace_text_in_range(None, text);
+        if outcome.text_changed
+            && matches!(
+                field,
+                FieldId::ShortcutTargetSearch | FieldId::AliasTargetSearch
+            )
+        {
+            self.picker_highlight = 0;
+        }
+        if outcome.text_changed || outcome.composition_ended || outcome.caret_moved {
+            window.invalidate_character_coordinates();
+            cx.notify();
+        }
+        true
+    }
+
+    /// 处理一次显式剪贴板项：只提取纯文本或文件路径，非文本内容给出固定警告。
+    fn paste_clipboard_item(
+        &mut self,
+        field: FieldId,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = clipboard_item_plain_text(item) else {
+            self.report_paste_issue(ClipboardPasteIssue::Unsupported, cx);
+            return false;
+        };
+        if text.is_empty() {
+            self.report_paste_issue(ClipboardPasteIssue::Empty, cx);
+            return false;
+        }
+        self.apply_paste_text_to_field(field, &text, window, cx)
+    }
+
+    /// 用户显式 Ctrl/⌘+V 时读取剪贴板；同步读取为空时回退异步读取，并丢弃过期响应。
+    fn request_clipboard_paste(
+        &mut self,
+        field: FieldId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.invalidate_pending_paste();
+        let generation = self.paste_generation;
+        if let Some(item) = cx.read_from_clipboard() {
+            self.paste_clipboard_item(field, &item, window, cx);
+            return true;
+        }
+        let read = cx.read_from_clipboard_async();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = read.await;
+            let _ = cx.update(|window, app| {
+                let _ = view.update(app, |view, cx| {
+                    if view.paste_generation != generation || view.active_field != Some(field) {
+                        return;
+                    }
+                    if view.fields.get(&field).is_some_and(TextField::is_composing) {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(item)) => {
+                            view.paste_clipboard_item(field, &item, window, cx);
+                        }
+                        Ok(None) => view.report_paste_issue(ClipboardPasteIssue::Empty, cx),
+                        Err(error) => {
+                            view.report_paste_issue(ClipboardPasteIssue::from_read_error(error), cx)
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// 显示不含剪贴板正文的空内容/读取失败反馈；调用方已保证输入和选区不被修改。
+    fn report_paste_issue(&mut self, issue: ClipboardPasteIssue, cx: &mut Context<Self>) {
+        let (kind, title, message) = match (self.resolved_language(), issue) {
+            (Lang::ZhCn, ClipboardPasteIssue::Empty) => (
+                NoticeKind::Warning,
+                "剪贴板没有可粘贴的文本",
+                "输入框和选区保持不变，可复制文本后再次按 Ctrl/⌘+V 重试，或手动输入。",
+            ),
+            (Lang::EnUs, ClipboardPasteIssue::Empty) => (
+                NoticeKind::Warning,
+                "Clipboard has no text to paste",
+                "The field and selection are unchanged. Copy text and try Ctrl/⌘+V again, or type manually.",
+            ),
+            (Lang::ZhCn, ClipboardPasteIssue::Unsupported) => (
+                NoticeKind::Warning,
+                "剪贴板内容不是文本",
+                "当前仅支持粘贴纯文本，输入框和选区保持不变。",
+            ),
+            (Lang::EnUs, ClipboardPasteIssue::Unsupported) => (
+                NoticeKind::Warning,
+                "Clipboard content is not text",
+                "Only plain text can be pasted here; the field and selection are unchanged.",
+            ),
+            (Lang::ZhCn, ClipboardPasteIssue::Unavailable) => (
+                NoticeKind::Error,
+                "无法读取剪贴板",
+                "当前环境无法访问剪贴板，输入框和选区保持不变，可手动输入或稍后重试。",
+            ),
+            (Lang::EnUs, ClipboardPasteIssue::Unavailable) => (
+                NoticeKind::Error,
+                "Clipboard unavailable",
+                "The clipboard cannot be read here. The field and selection are unchanged; type manually or retry later.",
+            ),
+            (Lang::ZhCn, ClipboardPasteIssue::Denied) => (
+                NoticeKind::Error,
+                "剪贴板访问被拒绝",
+                "未读取剪贴板内容，输入框和选区保持不变；请允许访问或改为手动输入。",
+            ),
+            (Lang::EnUs, ClipboardPasteIssue::Denied) => (
+                NoticeKind::Error,
+                "Clipboard access denied",
+                "Clipboard content was not read. The field and selection are unchanged; grant access or type manually.",
+            ),
+        };
+        self.notice = Some(SettingsNotice {
+            kind,
+            title: title.to_owned(),
+            message: message.to_owned(),
+        });
+        cx.notify();
+    }
+
     /// 键盘处理：组合键录入优先拦截（Esc 取消）；弹层用方向键/Enter 选择；
     /// 之后才是活动字段编辑与页面级 Esc 返回，避免录入组合被输入框吞掉。
+    /// 输入法组合期间候选键与 Ctrl/⌘+V 均交给平台输入法，不切换候选或结束组合。
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let key_lower = key.to_ascii_lowercase();
         let modifiers = event.keystroke.modifiers;
+        self.invalidate_pending_paste();
+        let composing = self
+            .active_field
+            .is_some_and(|field| self.fields.get(&field).is_some_and(TextField::is_composing));
         if let Some(capture) = self.capture {
             if key_lower == "escape" {
                 self.cancel_shortcut_capture(cx);
@@ -1769,7 +2176,7 @@ impl SettingsView {
                 }
             }
         }
-        if self.target_picker.is_some() {
+        if self.target_picker.is_some() && !composing {
             match key_lower.as_str() {
                 "escape" => {
                     self.close_target_picker(cx);
@@ -1800,24 +2207,18 @@ impl SettingsView {
         }
         let Some(active) = self.active_field else {
             if key_lower == "escape" {
-                cx.emit(SettingsViewEvent::BackRequested);
+                self.emit_close_event(SettingsViewEvent::BackRequested, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             return;
         };
-        let composing = self
-            .fields
-            .get(&active)
-            .is_some_and(TextField::is_composing);
         let mut handled = true;
         let mut changed = false;
         let mut enter = false;
         match key_lower.as_str() {
-            "escape" => {
-                if !composing {
-                    self.active_field = None;
-                }
+            "escape" if !composing => {
+                self.active_field = None;
             }
             "enter" if !composing => {
                 enter = true;
@@ -1859,6 +2260,9 @@ impl SettingsView {
                     field.select_all();
                     changed = true;
                 }
+            }
+            "v" if !composing && is_paste_shortcut(&key_lower, modifiers) => {
+                self.request_clipboard_paste(active, window, cx);
             }
             _ => handled = false,
         }
@@ -1970,8 +2374,8 @@ impl SettingsView {
                     .justify_center()
                     .cursor_pointer()
                     .hover(move |style| style.bg(palette.hover))
-                    .on_click(cx.listener(|_this, _event: &ClickEvent, _window, cx| {
-                        cx.emit(SettingsViewEvent::BackRequested);
+                    .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                        this.emit_close_event(SettingsViewEvent::BackRequested, cx);
                     }))
                     .child(mono_icon("arrow-left", 16.0, palette.muted)),
             )
@@ -2010,8 +2414,8 @@ impl SettingsView {
                     .justify_center()
                     .cursor_pointer()
                     .hover(move |style| style.bg(palette.hover))
-                    .on_click(cx.listener(|_this, _event: &ClickEvent, _window, cx| {
-                        cx.emit(SettingsViewEvent::CloseRequested);
+                    .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                        this.emit_close_event(SettingsViewEvent::CloseRequested, cx);
                     }))
                     .child(mono_icon("close", 16.0, palette.muted)),
             )
@@ -4776,6 +5180,7 @@ impl SettingsView {
                     if this.capture.is_some() {
                         this.cancel_shortcut_capture(cx);
                     }
+                    this.invalidate_pending_paste();
                     this.active_field = Some(field);
                     window.focus(&this.focus_handle, cx);
                     window.invalidate_character_coordinates();
@@ -5180,6 +5585,38 @@ fn format_config_outcome(lang: Lang, outcome: &ConfigOutcome) -> String {
     }
 }
 
+/// 从剪贴板项中只提取纯文本或文件路径；图片等二进制内容忽略并返回 None。
+///
+/// 文本项按原顺序拼接；只有文件路径时用空格连接成单行，后续由 TextField 统一清洗
+/// 换行/控制字符以保持单行约束；不读取或记录其他剪贴板元数据。
+fn clipboard_item_plain_text(item: &ClipboardItem) -> Option<String> {
+    let mut text = String::new();
+    let mut has_string = false;
+    for entry in item.entries() {
+        if let ClipboardEntry::String(value) = entry {
+            has_string = true;
+            text.push_str(&value.text);
+        }
+    }
+    if has_string {
+        return (!text.is_empty()).then_some(text);
+    }
+    let mut paths = Vec::new();
+    for entry in item.entries() {
+        if let ClipboardEntry::ExternalPaths(list) = entry {
+            for path in &list.0 {
+                paths.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    (!paths.is_empty()).then(|| paths.join(" "))
+}
+
+/// 判断 Ctrl/⌘+V 显式粘贴快捷键；排除 AltGr（Ctrl+Alt）组合，避免误触普通字符输入。
+fn is_paste_shortcut(key: &str, modifiers: gpui_kit::Modifiers) -> bool {
+    key.eq_ignore_ascii_case("v") && !modifiers.alt && (modifiers.control || modifiers.platform)
+}
+
 impl EntityInputHandler for SettingsView {
     /// 把 UTF-16 查询范围转发给当前活动字段；无活动字段时返回空范围。
     fn text_for_range(
@@ -5226,6 +5663,7 @@ impl EntityInputHandler for SettingsView {
 
     /// 结束输入法组合并刷新画布；不触发自动提交，用户点击按钮或回车才应用。
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         let Some(field) = self.active_field else {
             return;
         };
@@ -5239,13 +5677,18 @@ impl EntityInputHandler for SettingsView {
         }
     }
 
-    /// 设置页不直接读取系统剪贴板，粘贴由宿主受控通道后续接入以避免越权。
-    fn paste(
-        &mut self,
-        _item: gpui_kit::ClipboardItem,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
+    /// 平台主动投递的粘贴回退：仅将纯文本替换到活动选区，组合态/无字段时保持原样。
+    ///
+    /// 此处不主动读取系统剪贴板；空内容或二进制内容只显示固定提示，不回显剪贴板正文。
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
+        let Some(field) = self.active_field else {
+            return;
+        };
+        if self.fields.get(&field).is_some_and(TextField::is_composing) {
+            return;
+        }
+        self.paste_clipboard_item(field, &item, window, cx);
     }
 
     /// 把平台/输入法提交文本替换进活动字段；文本改动只更新草稿，不直接写库。
@@ -5256,6 +5699,7 @@ impl EntityInputHandler for SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_pending_paste();
         let Some(field) = self.active_field else {
             return;
         };
@@ -5286,6 +5730,7 @@ impl EntityInputHandler for SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_pending_paste();
         let Some(field) = self.active_field else {
             return;
         };
@@ -5347,7 +5792,23 @@ impl EntityInputHandler for SettingsView {
 impl Render for SettingsView {
     /// 渲染整窗：顶栏固定、内容区独立滚动，窗口缩放时预览宽度自适应不溢出。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_generation = self.render_generation.wrapping_add(1);
+        if self.activate_requested {
+            self.activate_requested = false;
+            window.activate_window();
+            window.focus(&self.focus_handle, cx);
+            window.invalidate_character_coordinates();
+        }
         self.build_root(window, cx)
+    }
+}
+
+impl Drop for SettingsView {
+    /// 外部销毁/系统关闭窗口时同样结束本窗口会话并释放视图持有句柄。
+    fn drop(&mut self) {
+        if let Some(service) = self.service.take() {
+            service.close_session();
+        }
     }
 }
 
@@ -5382,4 +5843,45 @@ pub fn search_from_events(events: &[SettingsEvent]) -> Option<SearchSettings> {
         }),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    /// 只提取文本/路径，图片与空字符串不得成为可粘贴正文。
+    #[test]
+    fn clipboard_text_extraction_ignores_non_text_content() {
+        assert_eq!(
+            clipboard_item_plain_text(&ClipboardItem::new_string("a\nb".to_owned())).as_deref(),
+            Some("a\nb")
+        );
+        assert_eq!(
+            clipboard_item_plain_text(&ClipboardItem::new_string(String::new())),
+            None
+        );
+        assert_eq!(
+            clipboard_item_plain_text(&ClipboardItem::new_image(&gpui_kit::Image::empty())),
+            None
+        );
+    }
+
+    /// 平台读取失败只映射为固定类别，不能携带被拒绝内容或底层错误正文。
+    #[test]
+    fn clipboard_read_errors_map_to_fixed_feedback_categories() {
+        assert_eq!(
+            ClipboardPasteIssue::from_read_error(ClipboardReadError::Unavailable),
+            ClipboardPasteIssue::Unavailable
+        );
+        assert_eq!(
+            ClipboardPasteIssue::from_read_error(ClipboardReadError::Denied(
+                "secret-detail".to_owned()
+            )),
+            ClipboardPasteIssue::Denied
+        );
+        assert_eq!(
+            ClipboardPasteIssue::from_read_error(ClipboardReadError::UnsupportedContent),
+            ClipboardPasteIssue::Unsupported
+        );
+    }
 }

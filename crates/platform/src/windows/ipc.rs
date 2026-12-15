@@ -7,9 +7,9 @@
 //! 创建窗口的会话线程处理，所有 UI 调用仍发生在同一线程。
 
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,11 @@ use crate::windows::win32;
 
 const MAX_LINE_BYTES: usize = 4096;
 const CLIENT_READ_LIMIT: usize = 64 * 1024;
+
+/// IPC 线程与平台会话共享的唤醒槽；发送请求后直接 Notify 主循环，
+/// 不再只依赖 WM_APP_IPC 消息（消息失败或 300 秒兜底期间也不会卡住请求）。
+type WakeNotifier = Arc<dyn Fn() + Send + Sync>;
+type WakeSlot = Arc<Mutex<Option<WakeNotifier>>>;
 
 /// 传给会话线程的 IPC 业务请求及单次响应通道；连接线程等待会话线程处理完再回写客户端。
 pub struct IpcEnvelope {
@@ -67,7 +72,11 @@ impl IpcServer {
     ///
     /// 先在调用线程创建管道，确保名称冲突/权限错误立即返回给启动流程；线程只接管
     /// 已创建的句柄并循环接收连接，所有请求通过通道送回窗口线程。
-    pub fn start(profile: &str, hwnd: HWND) -> Result<(Self, Receiver<IpcEnvelope>), String> {
+    pub fn start(
+        profile: &str,
+        hwnd: HWND,
+        wake: WakeSlot,
+    ) -> Result<(Self, Receiver<IpcEnvelope>), String> {
         let pipe_name = pipe_name(profile);
         let wide_name = win32::wide(&pipe_name);
         // 安全：名称缓冲区以 NUL 结尾；默认安全属性属于当前用户，管道路由在同会话内。
@@ -100,7 +109,14 @@ impl IpcServer {
             .spawn(move || {
                 // 安全：裸句柄来自刚创建的命名管道，所有权随线程移动且只在线程内使用。
                 let pipe = OwnedPipe(raw_handle_addr as HANDLE);
-                server_loop(pipe, &thread_name, hwnd_raw, &thread_stop, envelope_tx);
+                server_loop(
+                    pipe,
+                    &thread_name,
+                    hwnd_raw,
+                    &thread_stop,
+                    envelope_tx,
+                    wake,
+                );
             })
             .map_err(|error| {
                 // 安全：线程创建失败时关闭尚未移交的管道句柄，避免泄漏实例。
@@ -154,6 +170,7 @@ fn server_loop(
     hwnd_raw: isize,
     stop: &AtomicBool,
     request_tx: Sender<IpcEnvelope>,
+    wake: WakeSlot,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -184,7 +201,7 @@ fn server_loop(
         }
         let response_line = match read_line(&pipe.0, MAX_LINE_BYTES) {
             Ok(line) => match SessionRequest::parse_line(&line) {
-                Ok(request) => dispatch_to_session(&request_tx, request, hwnd_raw),
+                Ok(request) => dispatch_to_session(&request_tx, request, hwnd_raw, &wake),
                 Err(error) => error_response_line(&error),
             },
             Err(error) => error_response_line(&format!("读取 IPC 请求失败：{error}")),
@@ -205,6 +222,7 @@ fn dispatch_to_session(
     request_tx: &Sender<IpcEnvelope>,
     request: SessionRequest,
     hwnd_raw: isize,
+    wake: &WakeSlot,
 ) -> String {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     if request_tx
@@ -216,8 +234,14 @@ fn dispatch_to_session(
     {
         return error_response_line("Runba 会话已停止");
     }
-    // 通过投递到宿主窗口唤醒独立消息泵；消息本身不携带业务数据。
+    // 先投递 WM_APP_IPC 保持独立消息泵语义，再直接 Notify 主循环兜底；
+    // PostMessage 失败或消息泵繁忙时仍由 Notify 立刻触发 poll 消费信封。
     let _ = unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_IPC, 0, 0) };
+    if let Ok(guard) = wake.lock()
+        && let Some(notifier) = guard.clone()
+    {
+        notifier();
+    }
     match reply_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(line) => line,
         Err(_) => error_response_line("Runba 会话未在时限内处理请求"),

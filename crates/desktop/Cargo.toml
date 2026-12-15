@@ -21,6 +21,8 @@ path = "src/main.rs"
 # P17k 原生系统服务与 P21 开机启动/系统信息所需依赖；版本由 P17k 隔离验证确认可离线解析。
 arboard = "=3.7.0"
 base64.workspace = true
+# P24u 更新清单 v1：复用市场签名的 Ed25519 验签原语与已锁定 SemVer/哈希实现。
+ed25519-dalek.workspace = true
 # P20m 剪贴板历史生产后端：平台凭据库密钥、认证加密与密钥清零。
 chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
 futures.workspace = true
@@ -42,6 +44,7 @@ runba-application.workspace = true
 runba-contracts = { path = "../contracts" }
 runba-infrastructure.workspace = true
 runba-launcher-view = { path = "../launcher-view" }
+runba-market-signature = { path = "../market-signature" }
 runba-nsh-runtime = { path = "../nsh-runtime" }
 runba-platform.workspace = true
 runba-plugin-center = { path = "../plugin-center" }
@@ -52,9 +55,14 @@ runba-search = { path = "../search" }
 runba-script-runtime = { path = "../script-runtime" }
 runba-settings-view = { path = "../settings-view" }
 runba-ui.workspace = true
+semver = "=1.0.28"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
+# P24u 复用 ureq 3（已锁定 3.5.2）构造更严格的 HTTPS-only 更新传输 Agent。
+ureq = "3"
+url.workspace = true
 
 [dev-dependencies]
 # P10/P17 私有桌面验收示例需要把真实 GPUI 渲染帧读回 PNG；正式二进制不启用 test-support。
@@ -71,6 +79,9 @@ clipboard-win = { version = "=5.5.0", features = ["std"] }
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",

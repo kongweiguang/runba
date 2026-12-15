@@ -5,8 +5,13 @@
 //! 本目录实现 P20h 冻结端口的生产适配器：系统事件源、系统凭据保护与认证加密、
 //! 受控自动粘贴。构造、关闭和普通搜索不会读取剪贴板或发送输入；事件源只在 P20h
 //! 用户单独授权启用后启动，P20h 停用/撤权/关闭时同步停止，睡眠/唤醒事件由服务层
-//! 复核授权。所有真实 Win32 FFI 位于独立辅助 crate `native/`，桌面主 crate 继续
-//! 保持 `#![forbid(unsafe_code)]`。
+//! 复核授权。Win32 FFI、Linux X11 选择事件与 macOS Pasteboard 调用都位于独立辅助
+//! crate `native/`，桌面主 crate 继续保持 `#![forbid(unsafe_code)]`。
+//!
+//! 自动粘贴额外要求桌面运行时在启动器取得前台前调用
+//! [`capture_previous_paste_target`] 捕获原前台目标；未捕获、目标失效或前台切换时
+//! 返回错误并退回复制，不向不确定窗口投递。桌面接线由后续任务负责，本模块只暴露
+//! 捕获/清除接口并保证安全默认拒绝。
 //!
 //! 接入前先读 [P20 宿主契约](../../../../../../docs/P20.md)；桌面组合根只在
 //! `Development`/`Production` 注入 [`system_history_config`]，`StorageEnvironment::Test`
@@ -43,7 +48,9 @@ const MAX_FILES_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 ///
 /// 只允许在非隔离存储环境注入：事件源构造不启动监听，密钥服务构造不访问凭据库，
 /// 自动粘贴构造不查询前台窗口或发送按键；真正的系统动作仍由 P20h 授权状态驱动。
-/// 测试通过 `ClipboardHistoryHostConfig::default()` 或各适配器的 `with_*` 替身注入。
+/// Windows 使用原前台捕获目标，Linux X11 与 macOS 使用受控事件源；Wayland 或无
+/// 可用显示服务在启用时明确返回 unsupported 并回滚配置。测试通过
+/// `ClipboardHistoryHostConfig::default()` 或各适配器的 `with_*` 替身注入。
 pub fn system_history_config() -> ClipboardHistoryHostConfig {
     ClipboardHistoryHostConfig {
         event_source: Arc::new(NativeClipboardHistoryEventSource::new()),
@@ -51,6 +58,21 @@ pub fn system_history_config() -> ClipboardHistoryHostConfig {
         auto_paste: Arc::new(NativeClipboardAutoPasteBackend::new()),
         clock: Arc::new(SystemClipboardHistoryClock),
     }
+}
+
+/// 供桌面运行时在启动器取得前台前捕获原交互窗口目标。
+///
+/// 原前台窗口与宿主 UI 接线另行派工，本任务只提供安全捕获接口；未调用时自动粘贴
+/// 必须保持不可用并退回复制，禁止向不确定窗口投递。
+#[allow(dead_code)]
+pub fn capture_previous_paste_target() -> bool {
+    auto_paste::capture_previous_paste_target()
+}
+
+/// 清除宿主捕获的原前台目标，避免启动器隐藏或退出后复用过期窗口。
+#[allow(dead_code)]
+pub fn clear_previous_paste_target() {
+    auto_paste::clear_previous_paste_target();
 }
 
 #[cfg(test)]

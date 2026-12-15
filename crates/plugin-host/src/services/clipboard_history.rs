@@ -1045,14 +1045,22 @@ impl ClipboardHistoryService {
                     "pasted": true,
                     "fallback": false,
                 })),
-                Err(_) => Ok(json!({
-                    "id": id,
-                    "mode": "copied",
-                    "copied": true,
-                    "pasted": false,
-                    "fallback": true,
-                    "message": "自动粘贴不可用或失败，已复制到剪贴板",
-                })),
+                Err(error) => {
+                    let reason = sanitize_error_notice(&error.message);
+                    let message = if reason.is_empty() {
+                        "自动粘贴不可用或失败，已复制到剪贴板".to_owned()
+                    } else {
+                        format!("自动粘贴未完成，已复制到剪贴板：{reason}")
+                    };
+                    Ok(json!({
+                        "id": id,
+                        "mode": "copied",
+                        "copied": true,
+                        "pasted": false,
+                        "fallback": true,
+                        "message": message,
+                    }))
+                }
             }
         } else {
             Ok(json!({

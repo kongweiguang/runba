@@ -1689,7 +1689,7 @@ async fn run_all(
         let paste_requested = harness
             .events_since(before_paste)
             .iter()
-            .any(|event| matches!(event, LauncherEvent::PasteRequested));
+            .any(|event| matches!(event, LauncherEvent::PasteRequested { .. }));
         record(
             &mut checks,
             "ctrl_v_emits_paste_request_without_system_clipboard",

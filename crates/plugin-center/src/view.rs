@@ -13,11 +13,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, Bounds, BoxShadow, ClickEvent, Context, DragMoveEvent, EntityInputHandler,
-    EventEmitter, ExternalPaths, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    canvas, div, fill, linear_color_stop, linear_gradient, point, px, rgba,
+    AnyElement, Bounds, BoxShadow, ClickEvent, ClipboardEntry, ClipboardItem, ClipboardReadError,
+    Context, DragMoveEvent, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, linear_color_stop, linear_gradient,
+    point, px, rgba,
 };
 use runba_launcher_view::controller::TextField;
 use runba_launcher_view::theme::ThemeKind;
@@ -112,6 +113,26 @@ struct FieldMetrics {
     height: f32,
 }
 
+/// 显式粘贴失败类别：只决定固定提示，不携带剪贴板正文或底层平台错误文本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardPasteIssue {
+    Empty,
+    Unsupported,
+    Unavailable,
+    Denied,
+}
+
+impl ClipboardPasteIssue {
+    /// 将平台异步读取错误收敛为固定类别，避免底层错误文本或剪贴板内容进入界面反馈。
+    fn from_read_error(error: ClipboardReadError) -> Self {
+        match error {
+            ClipboardReadError::Unavailable => Self::Unavailable,
+            ClipboardReadError::Denied(_) => Self::Denied,
+            ClipboardReadError::UnsupportedContent => Self::Unsupported,
+        }
+    }
+}
+
 /// 后台线程回传消息；每个完成事件携带 job_id 以便丢弃过期结果。
 enum WorkerEvent {
     RefreshDone {
@@ -158,6 +179,8 @@ pub struct PluginCenterView {
     backend: PluginCenterBackend,
     options: PluginCenterViewOptions,
     query_field: TextField,
+    /// 显式粘贴请求代次；按键、文本编辑或弹层变化后使尚未完成的异步剪贴板结果失效。
+    paste_generation: u64,
     focus_handle: FocusHandle,
     field_metrics: Rc<Cell<FieldMetrics>>,
     drag_generation: u64,
@@ -180,6 +203,7 @@ impl PluginCenterView {
             backend,
             options,
             query_field: TextField::default(),
+            paste_generation: 0,
             focus_handle: cx.focus_handle(),
             field_metrics: Rc::new(Cell::new(FieldMetrics::default())),
             drag_generation: 0,
@@ -190,6 +214,7 @@ impl PluginCenterView {
 
     /// 附着窗口：聚焦搜索框，并在配置市场且尚未刷新时安排一次后台刷新。
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         window.focus(&self.focus_handle, cx);
         self._activation_subscription =
             Some(cx.observe_window_activation(window, |this, window, cx| {
@@ -250,6 +275,7 @@ impl PluginCenterView {
 
     /// 程序化设置查询文本（例如从启动器关键字进入插件中心）；与真实输入共用控制器。
     pub fn set_query_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         self.query_field.set_text(text);
         self.controller
             .set_query(self.query_field.text().to_owned());
@@ -995,15 +1021,133 @@ impl PluginCenterView {
         self.controller.set_query(text);
     }
 
+    /// 使尚未完成的异步剪贴板读取失效；任何按键或输入编辑都会改变粘贴目标。
+    fn invalidate_pending_paste(&mut self) {
+        self.paste_generation = self.paste_generation.wrapping_add(1);
+    }
+
+    /// 将剪贴板纯文本写入搜索框当前选区并同步筛选；组合态或弹层打开时不触碰输入。
+    ///
+    /// 单行清洗与选区归并沿用 `TextField`，反馈只使用固定文案，不回显剪贴板正文。
+    fn apply_paste_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if text.is_empty() || self.has_active_modal() || self.query_field.is_composing() {
+            return false;
+        }
+        let outcome = self.query_field.replace_text_in_range(None, text);
+        if outcome.text_changed {
+            self.sync_query_from_field();
+        }
+        if outcome.text_changed || outcome.composition_ended || outcome.caret_moved {
+            window.invalidate_character_coordinates();
+            cx.notify();
+        }
+        true
+    }
+
+    /// 处理一次显式剪贴板项：只提取纯文本或文件路径，非文本内容给出固定警告。
+    fn paste_clipboard_item(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() || self.query_field.is_composing() {
+            return;
+        }
+        let Some(text) = clipboard_item_plain_text(item) else {
+            self.report_paste_issue(ClipboardPasteIssue::Unsupported, cx);
+            return;
+        };
+        if text.is_empty() {
+            self.report_paste_issue(ClipboardPasteIssue::Empty, cx);
+            return;
+        }
+        self.apply_paste_text(&text, window, cx);
+    }
+
+    /// 用户显式 Ctrl/⌘+V 时读取剪贴板；同步读取为空时回退异步读取，并丢弃过期响应。
+    fn request_clipboard_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.has_active_modal() || self.query_field.is_composing() {
+            return false;
+        }
+        self.invalidate_pending_paste();
+        let generation = self.paste_generation;
+        if let Some(item) = cx.read_from_clipboard() {
+            self.paste_clipboard_item(&item, window, cx);
+            return true;
+        }
+        let read = cx.read_from_clipboard_async();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = read.await;
+            let _ = cx.update(|window, app| {
+                let _ = view.update(app, |view, cx| {
+                    if view.paste_generation != generation
+                        || view.has_active_modal()
+                        || view.query_field.is_composing()
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(item)) => view.paste_clipboard_item(&item, window, cx),
+                        Ok(None) => view.report_paste_issue(ClipboardPasteIssue::Empty, cx),
+                        Err(error) => {
+                            view.report_paste_issue(ClipboardPasteIssue::from_read_error(error), cx)
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// 显示不包含剪贴板正文的固定粘贴反馈；不读取、不记录剪贴板内容。
+    fn report_paste_issue(&mut self, issue: ClipboardPasteIssue, cx: &mut Context<Self>) {
+        let (kind, title, message) = match issue {
+            ClipboardPasteIssue::Empty => (
+                NoticeKind::Warning,
+                "剪贴板没有可粘贴的文本",
+                "搜索框保持不变，可复制文本后再次按 Ctrl/⌘+V 重试，或继续输入。",
+            ),
+            ClipboardPasteIssue::Unsupported => (
+                NoticeKind::Warning,
+                "剪贴板内容不是文本",
+                "当前仅支持粘贴纯文本，搜索框保持不变。",
+            ),
+            ClipboardPasteIssue::Unavailable => (
+                NoticeKind::Error,
+                "无法读取剪贴板",
+                "当前环境无法访问剪贴板，搜索框保持不变，可继续输入或稍后重试。",
+            ),
+            ClipboardPasteIssue::Denied => (
+                NoticeKind::Error,
+                "剪贴板访问被拒绝",
+                "未读取剪贴板内容，搜索框保持不变；请允许访问或继续手动输入。",
+            ),
+        };
+        self.controller
+            .set_notice(Notice::new(kind, title, message, None, None));
+        cx.notify();
+    }
+
     /// 键盘处理：搜索编辑优先，方向键切换列表，Esc 逐层退出，Enter 触发主操作。
+    /// 输入法组合期间候选键、回车、Esc 与粘贴全部交给平台输入法，不切换或确认任何条目。
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let key_lower = key.to_ascii_lowercase();
         let modifiers = event.keystroke.modifiers;
         let has_modal = self.has_active_modal();
+        let composing = self.query_field.is_composing();
+        self.invalidate_pending_paste();
         let mut handled = false;
         let mut query_changed = false;
-        match key {
-            "escape" => {
+        match key_lower.as_str() {
+            "escape" if !composing => {
                 if self.controller.state().clear_data_confirmation.is_some() {
                     self.cancel_clear_data_confirmation(cx);
                 } else if self.controller.state().confirmation.is_some() {
@@ -1018,49 +1162,52 @@ impl PluginCenterView {
                 }
                 handled = true;
             }
-            "enter" if !has_modal => {
+            "enter" if !has_modal && !composing => {
                 self.trigger_primary_for_selected(cx);
                 handled = true;
             }
-            "up" if !has_modal => {
+            "up" if !has_modal && !composing => {
                 self.controller.move_selection(-1);
                 handled = true;
             }
-            "down" if !has_modal => {
+            "down" if !has_modal && !composing => {
                 self.controller.move_selection(1);
                 handled = true;
             }
-            "backspace" if !has_modal && !self.query_field.is_composing() => {
+            "backspace" if !has_modal && !composing => {
                 if self.query_field.backspace() {
                     query_changed = true;
                 }
                 handled = true;
             }
-            "delete" if !has_modal && !self.query_field.is_composing() => {
+            "delete" if !has_modal && !composing => {
                 if self.query_field.delete_forward() {
                     query_changed = true;
                 }
                 handled = true;
             }
-            "left" if !has_modal && !self.query_field.is_composing() => {
+            "left" if !has_modal && !composing => {
                 self.query_field.move_left(modifiers.shift);
                 handled = true;
             }
-            "right" if !has_modal && !self.query_field.is_composing() => {
+            "right" if !has_modal && !composing => {
                 self.query_field.move_right(modifiers.shift);
                 handled = true;
             }
-            "home" if !has_modal && !self.query_field.is_composing() => {
+            "home" if !has_modal && !composing => {
                 self.query_field.move_home(modifiers.shift);
                 handled = true;
             }
-            "end" if !has_modal && !self.query_field.is_composing() => {
+            "end" if !has_modal && !composing => {
                 self.query_field.move_end(modifiers.shift);
                 handled = true;
             }
-            "a" if !has_modal && modifiers.control => {
+            "a" if !has_modal && !composing && modifiers.control => {
                 self.query_field.select_all();
                 handled = true;
+            }
+            "v" if !has_modal && !composing && is_paste_shortcut(&key_lower, modifiers) => {
+                handled = self.request_clipboard_paste(window, cx);
             }
             _ => {}
         }
@@ -4349,6 +4496,38 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
     boundary
 }
 
+/// 从剪贴板项中只提取纯文本或文件路径；图片等二进制内容忽略并返回 None。
+///
+/// 文本项按原顺序拼接；只有文件路径时用空格连接成单行，后续由 TextField 统一清洗
+/// 换行/控制字符以保持单行约束；不读取或记录其他剪贴板元数据。
+fn clipboard_item_plain_text(item: &ClipboardItem) -> Option<String> {
+    let mut text = String::new();
+    let mut has_string = false;
+    for entry in item.entries() {
+        if let ClipboardEntry::String(value) = entry {
+            has_string = true;
+            text.push_str(&value.text);
+        }
+    }
+    if has_string {
+        return (!text.is_empty()).then_some(text);
+    }
+    let mut paths = Vec::new();
+    for entry in item.entries() {
+        if let ClipboardEntry::ExternalPaths(list) = entry {
+            for path in &list.0 {
+                paths.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    (!paths.is_empty()).then(|| paths.join(" "))
+}
+
+/// 判断 Ctrl/⌘+V 显式粘贴快捷键；排除 AltGr（Ctrl+Alt）组合，避免误触普通字符输入。
+fn is_paste_shortcut(key: &str, modifiers: gpui_kit::Modifiers) -> bool {
+    key.eq_ignore_ascii_case("v") && !modifiers.alt && (modifiers.control || modifiers.platform)
+}
+
 impl EntityInputHandler for PluginCenterView {
     /// 读取 UTF-16 范围文本并回填实际范围；输入法用它同步搜索框上下文。
     fn text_for_range(
@@ -4390,6 +4569,7 @@ impl EntityInputHandler for PluginCenterView {
 
     /// 结束组合并保留最终文本；组合结束按一次普通文本提交同步查询。
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_pending_paste();
         if self.query_field.unmark_text() {
             self.sync_query_from_field();
             window.invalidate_character_coordinates();
@@ -4397,13 +4577,15 @@ impl EntityInputHandler for PluginCenterView {
         }
     }
 
-    /// 本视图不读取系统剪贴板；粘贴由宿主需要时自行处理，避免插件中心接触敏感内容。
-    fn paste(
-        &mut self,
-        _item: gpui_kit::ClipboardItem,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
+    /// 平台主动投递的粘贴回退：仅将纯文本写入搜索框选区并同步筛选，弹层或组合态保持原样。
+    ///
+    /// 此处不主动读取系统剪贴板；空内容或二进制内容只显示固定提示，不回显剪贴板正文。
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_active_modal() || self.query_field.is_composing() {
+            return;
+        }
+        self.invalidate_pending_paste();
+        self.paste_clipboard_item(&item, window, cx);
     }
 
     /// 提交文本到搜索框并同步查询；确认弹层打开时不接受文本输入。
@@ -4414,6 +4596,7 @@ impl EntityInputHandler for PluginCenterView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_pending_paste();
         if self.has_active_modal() {
             return;
         }
@@ -4438,6 +4621,7 @@ impl EntityInputHandler for PluginCenterView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_pending_paste();
         if self.has_active_modal() {
             return;
         }
@@ -4514,6 +4698,42 @@ impl Render for PluginCenterView {
 mod tests {
     use super::*;
     use crate::market::MarketSourceKind;
+
+    /// 只提取文本/路径，图片与空字符串不得成为可粘贴正文。
+    #[test]
+    fn clipboard_text_extraction_ignores_non_text_content() {
+        assert_eq!(
+            clipboard_item_plain_text(&ClipboardItem::new_string("a\nb".to_owned())).as_deref(),
+            Some("a\nb")
+        );
+        assert_eq!(
+            clipboard_item_plain_text(&ClipboardItem::new_string(String::new())),
+            None
+        );
+        assert_eq!(
+            clipboard_item_plain_text(&ClipboardItem::new_image(&gpui_kit::Image::empty())),
+            None
+        );
+    }
+
+    /// 平台读取失败只映射为固定类别，不能携带被拒绝内容或底层错误正文。
+    #[test]
+    fn clipboard_read_errors_map_to_fixed_feedback_categories() {
+        assert_eq!(
+            ClipboardPasteIssue::from_read_error(ClipboardReadError::Unavailable),
+            ClipboardPasteIssue::Unavailable
+        );
+        assert_eq!(
+            ClipboardPasteIssue::from_read_error(ClipboardReadError::Denied(
+                "secret-detail".to_owned()
+            )),
+            ClipboardPasteIssue::Denied
+        );
+        assert_eq!(
+            ClipboardPasteIssue::from_read_error(ClipboardReadError::UnsupportedContent),
+            ClipboardPasteIssue::Unsupported
+        );
+    }
 
     /// 测试快照状态的提示条和底栏必须明确写出“测试快照/非正式发布”。
     #[test]

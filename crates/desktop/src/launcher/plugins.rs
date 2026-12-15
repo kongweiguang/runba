@@ -11,25 +11,32 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use runba_application::CancelToken;
 use runba_contracts::{
-    Action, ActionKind, CommandId, CommandMode, Context, ContextKind, HttpUrl, Icon, IconKind,
-    IconName, Output, OutputKind, PluginId, PluginRef, ResponseStatus, Runtime,
+    Action, ActionKind, CommandId, CommandMode, Context, ContextKind, ErrorCode, HttpUrl, Icon,
+    IconKind, IconName, Output, OutputKind, PluginId, PluginRef, ResponseStatus, Runtime,
 };
 use runba_infrastructure::{StorageEnvironment, StoragePaths, StorageService};
 use runba_launcher_view::{
-    IconSpec, InstantResult, ItemKind, ItemSource, LauncherContext, LauncherItem,
+    ActionFeedback, FeedbackAction, FeedbackKind, HostUiSession, HostUiUpdate, IconSpec,
+    InstantResult, ItemKind, ItemSource, LauncherContext, LauncherItem, begin_host_ui_session,
+    clear_host_ui_updates, end_host_ui_session, is_host_ui_session_active, push_host_ui_update,
 };
+use runba_nsh_runtime::HostServiceError;
 use runba_plugin_center::{MarketConfig, PluginCenterBackend};
 use runba_plugin_host::{
-    ClipboardBackend, CommandRequest, PluginHostConfig, PluginHostEngine, RoutedCommand,
-    UnsupportedClipboardBackend,
+    ClipboardBackend, CommandRequest, HostAccessContext, PluginHostConfig, PluginHostEngine,
+    RoutedCommand, UnsupportedClipboardBackend,
 };
 use runba_plugin_manager::{ManagerConfig, RegisteredCommand};
 use runba_search::CommandItem;
-use runba_settings_view::{SettingsService, SettingsState};
+use runba_settings_view::{
+    SettingsService, SettingsState, clear_shortcut_setup_requests, request_settings_window_focus,
+    request_shortcut_setup,
+};
 use tokio::runtime::Handle;
 
 use super::integration::{
@@ -39,6 +46,36 @@ use super::integration::{
 use super::resources::{DesktopHostCalls, DesktopHostServices, ExplicitResources};
 use super::settings_host::DesktopSettingsHost;
 use super::system::{DesktopSystemPort, system_port_for};
+use super::update::UpdateRuntime;
+
+/// 主界面粘贴允许的最大文本字节数；超过上限不回显正文也不交给插件，避免占满界面内存。
+const MAX_LAUNCHER_CLIPBOARD_BYTES: usize = 1024 * 1024;
+/// 剪贴板任务队列上限；工作线程串行执行，满时明确报排队繁忙而不无限占用内存。
+const CLIPBOARD_QUEUE_CAPACITY: usize = 16;
+
+/// 剪贴板工作线程消息；只接受纯闭包，由单线程按用户操作顺序串行执行。
+type ClipboardTask = Box<dyn FnOnce() + Send>;
+
+/// 单线程剪贴板执行器；首次需要时惰性创建，退出/恢复时丢弃发送端让其自行退出。
+struct ClipboardWorker {
+    sender: SyncSender<ClipboardTask>,
+}
+
+/// 复制请求排序状态；只有最新序号允许写系统剪贴板与回填反馈，旧响应直接丢弃。
+#[derive(Default)]
+struct CopyGate {
+    session: Option<HostUiSession>,
+    next_seq: u64,
+    latest_seq: u64,
+}
+
+/// 粘贴请求排序状态；只有最新序号允许读取剪贴板与投递上下文，避免乱序覆盖新输入。
+#[derive(Default)]
+struct PasteGate {
+    session: Option<HostUiSession>,
+    next_seq: u64,
+    latest_seq: u64,
+}
 
 /// 真实插件组合根；通过 `Arc<LivePlugins>` 注入 `LauncherStartOptions::integration`。
 pub struct LivePlugins {
@@ -46,6 +83,14 @@ pub struct LivePlugins {
     system: Arc<dyn DesktopSystemPort>,
     resources: Arc<ExplicitResources>,
     clipboard: Mutex<Option<Arc<dyn ClipboardBackend>>>,
+    /// 隔离验收注入的主界面剪贴板替身；只影响复制/粘贴入口，不改变插件权限服务绑定。
+    host_clipboard_for_testing: Mutex<Option<Arc<dyn ClipboardBackend>>>,
+    /// 当前宿主 UI 投递会话；退出/恢复结束旧会话，新会话令牌使迟到剪贴板任务全部失效。
+    host_ui_session: Mutex<Option<HostUiSession>>,
+    /// 当前生命周期内的有界串行剪贴板执行器；未触发剪贴板动作时不创建线程。
+    clipboard_worker: Mutex<Option<ClipboardWorker>>,
+    copy_gate: Arc<Mutex<CopyGate>>,
+    paste_gate: Arc<Mutex<PasteGate>>,
     nsh_services: Mutex<Option<Arc<DesktopHostServices>>>,
     handle: Mutex<Option<Handle>>,
     engine: Mutex<Option<Arc<PluginHostEngine>>>,
@@ -54,8 +99,12 @@ pub struct LivePlugins {
     initial_settings: Mutex<Option<SettingsState>>,
     host: Arc<DesktopSettingsHost>,
     host_actions: Mutex<VecDeque<HostAction>>,
+    host_actions_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     market_override: Mutex<Option<MarketConfig>>,
     instant_cancel: Mutex<Option<CancelToken>>,
+    update: UpdateRuntime,
+    update_profile: Mutex<String>,
+    update_portable: AtomicBool,
     shutdown_started: AtomicBool,
 }
 
@@ -80,6 +129,11 @@ impl LivePlugins {
             system: system_port_for(environment),
             resources: Arc::new(ExplicitResources::new()),
             clipboard: Mutex::new(None),
+            host_clipboard_for_testing: Mutex::new(None),
+            host_ui_session: Mutex::new(Some(begin_host_ui_session())),
+            clipboard_worker: Mutex::new(None),
+            copy_gate: Arc::new(Mutex::new(CopyGate::default())),
+            paste_gate: Arc::new(Mutex::new(PasteGate::default())),
             nsh_services: Mutex::new(None),
             handle: Mutex::new(None),
             engine: Mutex::new(None),
@@ -88,8 +142,12 @@ impl LivePlugins {
             initial_settings: Mutex::new(None),
             host: Arc::new(DesktopSettingsHost::new()),
             host_actions: Mutex::new(VecDeque::new()),
+            host_actions_wake: Mutex::new(None),
             market_override: Mutex::new(None),
             instant_cancel: Mutex::new(None),
+            update: UpdateRuntime::new(),
+            update_profile: Mutex::new("default".to_owned()),
+            update_portable: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
         }
     }
@@ -99,6 +157,53 @@ impl LivePlugins {
         let plugins = Self::new();
         *lock(&plugins.market_override) = Some(market);
         plugins
+    }
+
+    /// 仅隔离验收注入主界面复制/粘贴使用的内存替身。
+    ///
+    /// 正式生产路径必须保持未注入，继续走 P06 环境绑定的剪贴板适配器；Test 环境的
+    /// 插件权限绑定保持全拒绝，因此测试只验证替身行为，不会触达真实系统剪贴板。
+    pub fn set_host_clipboard_for_testing(&self, backend: Arc<dyn ClipboardBackend>) {
+        *lock(&self.host_clipboard_for_testing) = Some(backend);
+    }
+
+    /// 配置生产更新交接所需的实例 profile 与安装形态。
+    ///
+    /// 便携版必须在启动初始化前显式标记，更新入口才能改为保留 data/ 的手动引导，
+    /// 而不是把安装版 setup 当作便携升级路径。
+    pub fn configure_update_runtime(&self, profile: &str, portable: bool) {
+        let profile = profile.trim();
+        *lock(&self.update_profile) = if profile.is_empty() {
+            "default".to_owned()
+        } else {
+            profile.to_owned()
+        };
+        self.update_portable.store(portable, Ordering::SeqCst);
+    }
+
+    /// 当前组合根是否标记为便携版更新模式；供 CLI 接线测试核对。
+    pub fn update_portable(&self) -> bool {
+        self.update_portable.load(Ordering::SeqCst)
+    }
+
+    /// 当前组合根传递的更新实例 profile；供 CLI 接线测试核对。
+    pub fn update_profile(&self) -> String {
+        lock(&self.update_profile).clone()
+    }
+
+    /// 安装桌面主循环唤醒回调；设置端口与后台插件宿主动作共用。
+    pub fn set_wake_notifier(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.host.set_wake_notifier(Arc::clone(&wake));
+        *lock(&self.host_actions_wake) = Some(wake);
+    }
+
+    /// 排队一个宿主动作并在释放队列锁后唤醒桌面主循环。
+    fn push_host_action(&self, action: HostAction) {
+        lock(&self.host_actions).push_back(action);
+        let wake = lock(&self.host_actions_wake).clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     /// 返回当前系统端口；验收据此核对开机启动与自定义动作的真实结果。
@@ -176,13 +281,24 @@ impl LivePlugins {
         if self.shutdown_started.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.update.shutdown();
+        if let Some(session) = lock(&self.host_ui_session).take() {
+            end_host_ui_session(session);
+        } else {
+            clear_host_ui_updates();
+        }
+        lock(&self.clipboard_worker).take();
+        clear_shortcut_setup_requests();
         if let Some(cancel) = lock(&self.instant_cancel).take() {
             cancel.cancel();
         }
         self.host.close();
         let engine = lock(&self.engine).take();
-        // 先释放只读句柄，避免管理器的错误快照与关闭后的运行时并存。
-        lock(&self.settings).take();
+        // 退出时同样结束设置生命周期并等待旧 worker 退出，避免关闭后继续写配置。
+        if let Some(settings) = lock(&self.settings).take() {
+            settings.close_for_restore_and_wait();
+            drop(settings);
+        }
         lock(&self.center).take();
         lock(&self.nsh_services).take();
         lock(&self.clipboard).take();
@@ -198,11 +314,23 @@ impl LivePlugins {
     /// P06 恢复要求没有活动 SQLite 连接；因此恢复前必须先关闭唯一引擎及其管理器、
     /// 插件中心和设置服务。恢复后由后端重新初始化同一组合根，不复用旧插件代次。
     pub fn release_for_restore(&self) {
+        self.update.shutdown();
+        if let Some(session) = lock(&self.host_ui_session).take() {
+            end_host_ui_session(session);
+        } else {
+            clear_host_ui_updates();
+        }
+        lock(&self.clipboard_worker).take();
+        clear_shortcut_setup_requests();
         if let Some(cancel) = lock(&self.instant_cancel).take() {
             cancel.cancel();
         }
         let engine = lock(&self.engine).take();
-        lock(&self.settings).take();
+        // 先关闭并在后台等待设置生命周期结束，再释放引擎/存储；旧 worker 不跨恢复写入。
+        if let Some(settings) = lock(&self.settings).take() {
+            settings.close_for_restore_and_wait();
+            drop(settings);
+        }
         lock(&self.center).take();
         lock(&self.nsh_services).take();
         lock(&self.clipboard).take();
@@ -227,6 +355,59 @@ impl LivePlugins {
     /// 安全读取内部锁；锁中毒时仍返回内部状态，避免一次 panic 让插件入口永久失效。
     fn handle(&self) -> Option<Handle> {
         lock(&self.handle).clone()
+    }
+
+    /// 当前宿主 UI 投递会话；退出/恢复结束后为 None，旧任务与旧入口均不得再写界面。
+    fn current_host_session(&self) -> Option<HostUiSession> {
+        *lock(&self.host_ui_session)
+    }
+
+    /// 取当前主循环唤醒回调；每次用户动作捕获一份，后台完成后只唤醒不加锁阻塞。
+    fn current_wake(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        lock(&self.host_actions_wake).clone()
+    }
+
+    /// 将任务投递到有界串行剪贴板工作线程；队列满或线程不可用时返回可重试原因。
+    fn enqueue_clipboard(&self, task: ClipboardTask) -> Result<(), String> {
+        let sender = {
+            let mut guard = lock(&self.clipboard_worker);
+            if guard.is_none() {
+                let (sender, receiver) = sync_channel::<ClipboardTask>(CLIPBOARD_QUEUE_CAPACITY);
+                std::thread::Builder::new()
+                    .name("runba-clipboard-actions".to_owned())
+                    .spawn(move || {
+                        while let Ok(task) = receiver.recv() {
+                            task();
+                        }
+                    })
+                    .map_err(|error| format!("无法创建剪贴板工作线程：{error}"))?;
+                *guard = Some(ClipboardWorker { sender });
+            }
+            guard
+                .as_ref()
+                .map(|worker| worker.sender.clone())
+                .ok_or_else(|| "剪贴板工作线程尚未就绪，请稍后重试。".to_owned())?
+        };
+        match sender.try_send(task) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("剪贴板操作排队已满，请稍后重试。".to_owned()),
+            Err(TrySendError::Disconnected(_)) => {
+                lock(&self.clipboard_worker).take();
+                Err("剪贴板工作线程不可用，请稍后重试。".to_owned())
+            }
+        }
+    }
+
+    /// 解析主界面复制/粘贴使用的剪贴板后端；测试注入优先，否则沿用 P06 环境绑定。
+    ///
+    /// 夹具初始化前返回明确可重试提示，而不是把“未就绪”伪装成空剪贴板或成功写入。
+    fn host_clipboard_backend(&self) -> Result<Arc<dyn ClipboardBackend>, String> {
+        if let Some(backend) = lock(&self.host_clipboard_for_testing).clone() {
+            return Ok(backend);
+        }
+        lock(&self.clipboard)
+            .clone()
+            .ok_or_else(|| "剪贴板服务尚未就绪，请稍后重试或重新启动 Runba。".to_owned())
     }
 
     /// 当前活动命令的原始 P11 注册项；用于路由前解析模式、清单与权限收窄。
@@ -590,7 +771,7 @@ impl PluginIntegration for LivePlugins {
             .find(|command| command.id.as_str() == command_id)
             .map(|command| command.mode);
         if descriptor.runtime == Runtime::Nsh && command_mode == Some(CommandMode::View) {
-            lock(&self.host_actions).push_back(HostAction::OpenNshPanel {
+            self.push_host_action(HostAction::OpenNshPanel {
                 item_id: item.id.clone(),
                 query: query.to_owned(),
                 plugin_id,
@@ -641,7 +822,7 @@ impl PluginIntegration for LivePlugins {
 
     /// 排队打开插件中心，由主线程创建独立窗口。
     fn open_plugin_center(&self, query: Option<&str>) {
-        lock(&self.host_actions).push_back(HostAction::OpenPluginCenter {
+        self.push_host_action(HostAction::OpenPluginCenter {
             query: query.map(str::to_owned),
             import: None,
         });
@@ -649,7 +830,7 @@ impl PluginIntegration for LivePlugins {
 
     /// 拖入本地 `.runba`：打开插件中心并立即进入后台预检。
     fn open_plugin_package(&self, path: PathBuf) {
-        lock(&self.host_actions).push_back(HostAction::OpenPluginCenter {
+        self.push_host_action(HostAction::OpenPluginCenter {
             query: None,
             import: Some(path),
         });
@@ -660,9 +841,212 @@ impl PluginIntegration for LivePlugins {
         LivePlugins::cancel_instant(self);
     }
 
-    /// 排队打开设置窗口。
+    /// 排队打开设置窗口；普通入口先清空遗留快捷键定位意图，避免旧请求意外改页。
     fn open_settings(&self) {
-        lock(&self.host_actions).push_back(HostAction::OpenSettings);
+        clear_shortcut_setup_requests();
+        // 设置窗口已存在时运行时会直接返回；置前意图由已打开视图的轮询消费，避免点击无响应。
+        request_settings_window_focus();
+        self.push_host_action(HostAction::OpenSettings);
+    }
+
+    /// 从条目菜单请求独立快捷键：校验命令仍有效后把意图排给设置窗口并打开设置。
+    ///
+    /// 主窗口不直接写设置库或注册系统热键；真正的保存/事务回滚仍由 P21 设置服务与
+    /// 平台事务式 `set_item_shortcuts` 完成，失败时可从反馈条重试该入口。
+    fn request_shortcut(&self, item_id: &str) {
+        if self.shutdown_started.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(session) = self.current_host_session() else {
+            return;
+        };
+        let wake = self.current_wake();
+        let item_id = item_id.trim();
+        let fail = |title: &str, detail: &str| {
+            push_ui_updates_for_session(
+                session,
+                &wake,
+                vec![HostUiUpdate::Feedback(ActionFeedback {
+                    kind: FeedbackKind::Error,
+                    title: title.to_owned(),
+                    detail: Some(detail.to_owned()),
+                    action: Some(FeedbackAction::RetryShortcut),
+                })],
+            );
+        };
+        if item_id.is_empty() {
+            fail("无法设置独立快捷键", "该条目缺少稳定标识，请刷新后重试。");
+            return;
+        }
+        if let Some(rest) = item_id.strip_prefix("plugin:") {
+            let Some((plugin_id, command_id)) = rest.split_once(':') else {
+                fail("无法设置独立快捷键", "该插件条目标识无效，请刷新后重试。");
+                return;
+            };
+            if self.active_registered(plugin_id, command_id).is_none() {
+                fail(
+                    "无法设置独立快捷键",
+                    "该插件命令已卸载或禁用，请刷新后在设置中选择可用条目。",
+                );
+                return;
+            }
+        }
+        if self.settings_service().is_none() {
+            fail(
+                "无法设置独立快捷键",
+                "设置服务尚未就绪，请稍后重试或重新启动 Runba。",
+            );
+            return;
+        }
+        request_shortcut_setup(item_id);
+        request_settings_window_focus();
+        self.push_host_action(HostAction::OpenSettings);
+    }
+
+    /// 在用户显式选择复制菜单后异步写入剪贴板，并把成功/可重试失败反馈回主窗口。
+    ///
+    /// 复制请求按递增序号串行执行：若同一时刻连续复制多个目标，只有最新请求实际写
+    /// 系统剪贴板并回填反馈，旧响应即使迟到或失败也不会覆盖新回执。
+    fn copy_text(&self, text: &str, label: &str) {
+        if self.shutdown_started.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(session) = self.current_host_session() else {
+            return;
+        };
+        let wake = self.current_wake();
+        let label = if label.trim().is_empty() {
+            "已复制".to_owned()
+        } else {
+            label.to_owned()
+        };
+        let gate = Arc::clone(&self.copy_gate);
+        let seq = {
+            let mut guard = lock(&gate);
+            if guard.session != Some(session) {
+                guard.session = Some(session);
+                guard.next_seq = 0;
+                guard.latest_seq = 0;
+            }
+            guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
+            guard.latest_seq = guard.next_seq;
+            guard.latest_seq
+        };
+        let push_immediate = |feedback: ActionFeedback| {
+            push_ui_updates_for_session(session, &wake, vec![HostUiUpdate::Feedback(feedback)]);
+        };
+        if text.is_empty() {
+            push_immediate(copy_failure_feedback(&label, "没有可复制的文本。", false));
+            return;
+        }
+        if text.len() > MAX_LAUNCHER_CLIPBOARD_BYTES {
+            push_immediate(copy_failure_feedback(
+                &label,
+                "目标文本超过 1 MiB 上限，未写入剪贴板。",
+                false,
+            ));
+            return;
+        }
+        let backend = match self.host_clipboard_backend() {
+            Ok(backend) => backend,
+            Err(detail) => {
+                push_immediate(copy_failure_feedback(&label, &detail, true));
+                return;
+            }
+        };
+        let task = CopyTask {
+            session,
+            seq,
+            gate,
+            backend,
+            text: text.to_owned(),
+            label: label.clone(),
+            wake: wake.clone(),
+        };
+        if let Err(detail) = self.enqueue_clipboard(Box::new(move || task.run())) {
+            push_immediate(copy_failure_feedback(&label, &detail, true));
+        }
+    }
+
+    /// 仅在用户显式 Ctrl+V/点击重试后读取剪贴板文本，并回填可移除上下文或可重试反馈。
+    ///
+    /// 读取按最新请求序号串行执行：旧请求排队时直接跳过读取，已开始的旧响应在回填前
+    /// 再次核对序号，只有最新一次显式粘贴能把内容交给主窗口。
+    fn paste_requested(&self, request_token: u64) {
+        if self.shutdown_started.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(session) = self.current_host_session() else {
+            return;
+        };
+        let wake = self.current_wake();
+        let gate = Arc::clone(&self.paste_gate);
+        let seq = {
+            let mut guard = lock(&gate);
+            if guard.session != Some(session) {
+                guard.session = Some(session);
+                guard.next_seq = 0;
+                guard.latest_seq = 0;
+            }
+            guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
+            guard.latest_seq = guard.next_seq;
+            guard.latest_seq
+        };
+        let backend = match self.host_clipboard_backend() {
+            Ok(backend) => backend,
+            Err(detail) => {
+                push_ui_updates_for_session(
+                    session,
+                    &wake,
+                    vec![HostUiUpdate::PasteFailed {
+                        token: request_token,
+                        feedback: ActionFeedback {
+                            kind: FeedbackKind::Error,
+                            title: "无法读取剪贴板".to_owned(),
+                            detail: Some(detail),
+                            action: Some(FeedbackAction::RetryPaste),
+                        },
+                    }],
+                );
+                return;
+            }
+        };
+        let task = PasteTask {
+            session,
+            seq,
+            request_token,
+            gate,
+            backend,
+            wake: wake.clone(),
+        };
+        if let Err(detail) = self.enqueue_clipboard(Box::new(move || task.run())) {
+            push_ui_updates_for_session(
+                session,
+                &wake,
+                vec![HostUiUpdate::PasteFailed {
+                    token: request_token,
+                    feedback: ActionFeedback {
+                        kind: FeedbackKind::Error,
+                        title: "无法读取剪贴板".to_owned(),
+                        detail: Some(detail),
+                        action: Some(FeedbackAction::RetryPaste),
+                    },
+                }],
+            );
+        }
+    }
+
+    /// P24 手动检查更新：Production 在共享阻塞池执行并显示原生消息框；
+    /// Test/Development、未初始化或退出流程中不弹桌面、不访问网络。
+    fn check_updates(&self) {
+        if self.shutdown_started.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        let locale = self.system.system_locale();
+        let _ = self.update.check(&handle, &locale);
     }
 
     /// 排空待主线程处理的窗口/面板动作。
@@ -689,7 +1073,12 @@ impl PluginIntegration for LivePlugins {
         if lock(&self.engine).is_some() {
             return Ok(());
         }
+        if lock(&self.host_ui_session).is_none() {
+            *lock(&self.host_ui_session) = Some(begin_host_ui_session());
+        }
         self.shutdown_started.store(false, Ordering::SeqCst);
+        let update_state_dir = paths.data_dir().join("update");
+        let update_cache_dir = paths.cache_dir().join("update");
         let bindings = super::native_services::bindings(paths.environment());
         let clipboard = bindings.clipboard.clone();
         let nsh_services = Arc::new(DesktopHostServices::new(
@@ -745,6 +1134,15 @@ impl PluginIntegration for LivePlugins {
         *lock(&self.center) = Some(center);
         *lock(&self.initial_settings) = initial;
         *lock(&self.engine) = Some(engine);
+        let update_profile = lock(&self.update_profile).clone();
+        let update_portable = self.update_portable.load(Ordering::SeqCst);
+        self.update.initialize(
+            history_environment,
+            update_state_dir,
+            update_cache_dir,
+            update_profile,
+            update_portable,
+        );
         Ok(())
     }
 
@@ -764,6 +1162,263 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 主界面调用宿主剪贴板适配器时使用的内部访问身份。
+///
+/// P17k 适配器只校验身份字段非空以防空壳绕过，权限核验属于插件服务栈；主界面复制/粘贴
+/// 已由用户显式菜单/按键授权，不经过插件权限但仍复用同一平台适配器，不缓存正文。
+fn launcher_host_context(command_id: &str) -> HostAccessContext {
+    HostAccessContext {
+        plugin_id: "runba.launcher".to_owned(),
+        plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
+        command_id: command_id.to_owned(),
+        request_id: format!("launcher-{command_id}"),
+        instance_id: "main-window".to_owned(),
+        generation: 1,
+        data_dir: PathBuf::new(),
+        dark: false,
+    }
+}
+
+/// 会话仍活动时投递 UI 更新并只唤醒一次主循环；旧会话/已结束会话直接拒绝。
+fn push_ui_updates_for_session(
+    session: HostUiSession,
+    wake: &Option<Arc<dyn Fn() + Send + Sync>>,
+    updates: Vec<HostUiUpdate>,
+) {
+    if !is_host_ui_session_active(session) {
+        return;
+    }
+    let mut pushed = false;
+    for update in updates {
+        if !push_host_ui_update(session, update) {
+            return;
+        }
+        pushed = true;
+    }
+    if pushed && let Some(wake) = wake {
+        wake();
+    }
+}
+
+/// 校验剪贴板任务是否仍属于当前会话且仍是该类型最新请求。
+fn clipboard_task_is_current(
+    session: HostUiSession,
+    session_slot: &Option<HostUiSession>,
+    latest_seq: u64,
+    seq: u64,
+) -> bool {
+    *session_slot == Some(session) && latest_seq == seq && is_host_ui_session_active(session)
+}
+
+/// 一次复制写任务；由单线程工作器串行执行，旧序号在写入前和回填前各核对一次。
+struct CopyTask {
+    session: HostUiSession,
+    seq: u64,
+    gate: Arc<Mutex<CopyGate>>,
+    backend: Arc<dyn ClipboardBackend>,
+    text: String,
+    label: String,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl CopyTask {
+    /// 执行最新一次复制；若期间来了更新的复制请求或会话结束，则不写旧内容也不回填反馈。
+    fn run(self) {
+        {
+            let gate = lock(&self.gate);
+            if !clipboard_task_is_current(self.session, &gate.session, gate.latest_seq, self.seq) {
+                return;
+            }
+        }
+        let context = launcher_host_context("copy-text");
+        let result = self.backend.write_text(&context, &self.text, false);
+        {
+            let gate = lock(&self.gate);
+            if !clipboard_task_is_current(self.session, &gate.session, gate.latest_seq, self.seq) {
+                return;
+            }
+        }
+        let feedback = copy_result_feedback(&self.label, result);
+        push_ui_updates_for_session(
+            self.session,
+            &self.wake,
+            vec![HostUiUpdate::Feedback(feedback)],
+        );
+    }
+}
+
+/// 一次粘贴读任务；读取前核对最新序号以跳过排队中的旧请求，读取后再核对以防乱序。
+struct PasteTask {
+    session: HostUiSession,
+    seq: u64,
+    request_token: u64,
+    gate: Arc<Mutex<PasteGate>>,
+    backend: Arc<dyn ClipboardBackend>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl PasteTask {
+    /// 读取剪贴板并只在仍为最新请求时投递上下文或反馈。
+    fn run(self) {
+        {
+            let gate = lock(&self.gate);
+            if !clipboard_task_is_current(self.session, &gate.session, gate.latest_seq, self.seq) {
+                return;
+            }
+        }
+        let context = launcher_host_context("paste-text");
+        let result = self.backend.read_text(&context);
+        {
+            let gate = lock(&self.gate);
+            if !clipboard_task_is_current(self.session, &gate.session, gate.latest_seq, self.seq) {
+                return;
+            }
+        }
+        let update = paste_result_update(self.request_token, result);
+        push_ui_updates_for_session(self.session, &self.wake, vec![update]);
+    }
+}
+
+/// 把平台剪贴板错误翻译为不包含正文的可读原因与是否值得重试。
+fn describe_clipboard_failure(error: &HostServiceError) -> (String, bool) {
+    match error.code {
+        ErrorCode::Unsupported => (
+            "当前环境未启用系统剪贴板（隔离测试或系统不支持）；可手动选择文本，或拖入文件/图片作为替代。"
+                .to_owned(),
+            false,
+        ),
+        ErrorCode::Unavailable => {
+            let detail = if error.message.trim().is_empty() {
+                "系统剪贴板当前不可用，请稍后重试。".to_owned()
+            } else {
+                error.message.clone()
+            };
+            (detail, true)
+        }
+        ErrorCode::NotFound => (
+            "系统剪贴板中没有可用文本；文件或图片可直接拖入窗口。".to_owned(),
+            true,
+        ),
+        code => {
+            let detail = if error.message.trim().is_empty() {
+                format!("剪贴板操作失败（{}）", code.as_str())
+            } else {
+                error.message.clone()
+            };
+            (
+                detail,
+                error.retryable
+                    || matches!(code, ErrorCode::Timeout | ErrorCode::Internal),
+            )
+        }
+    }
+}
+
+/// 构造复制失败反馈；从成功回执文案反推对象名称，避免失败时仍显示“已复制”。
+fn copy_failure_feedback(label: &str, detail: &str, retryable: bool) -> ActionFeedback {
+    let title = if label.contains("插件") {
+        "无法复制插件 ID"
+    } else if label.contains("路径") {
+        "无法复制路径"
+    } else {
+        "无法复制"
+    };
+    ActionFeedback {
+        kind: FeedbackKind::Error,
+        title: title.to_owned(),
+        detail: Some(detail.to_owned()),
+        action: retryable.then_some(FeedbackAction::RetryCopy),
+    }
+}
+
+/// 将一次受控复制结果转为成功回执或带恢复动作的错误反馈。
+fn copy_result_feedback(label: &str, result: Result<(), HostServiceError>) -> ActionFeedback {
+    match result {
+        Ok(()) => ActionFeedback {
+            kind: FeedbackKind::Success,
+            title: label.to_owned(),
+            detail: None,
+            action: None,
+        },
+        Err(error) => {
+            let (detail, retryable) = describe_clipboard_failure(&error);
+            copy_failure_feedback(label, &detail, retryable)
+        }
+    }
+}
+
+/// 空剪贴板/仅空白文本的反馈；明确给出替代路径并保留重试按钮。
+fn paste_empty_feedback() -> ActionFeedback {
+    ActionFeedback {
+        kind: FeedbackKind::Warning,
+        title: "剪贴板里没有可粘贴的文本".to_owned(),
+        detail: Some("请先复制文本，或把文件/图片直接拖入窗口；不会自动读取其他内容。".to_owned()),
+        action: Some(FeedbackAction::RetryPaste),
+    }
+}
+
+/// 将一次显式粘贴读取结果转为携带请求令牌的原子 UI 更新；空/失败也保留令牌供视图核对。
+fn paste_result_update(
+    request_token: u64,
+    result: Result<Option<String>, HostServiceError>,
+) -> HostUiUpdate {
+    match result {
+        Ok(Some(text)) => {
+            if text.trim().is_empty() {
+                return HostUiUpdate::PasteFailed {
+                    token: request_token,
+                    feedback: paste_empty_feedback(),
+                };
+            }
+            if text.len() > MAX_LAUNCHER_CLIPBOARD_BYTES {
+                return HostUiUpdate::PasteFailed {
+                    token: request_token,
+                    feedback: ActionFeedback {
+                        kind: FeedbackKind::Error,
+                        title: "剪贴板文本过大".to_owned(),
+                        detail: Some(
+                            "文本超过 1 MiB 上限，未粘贴；请缩小复制范围后重试。".to_owned(),
+                        ),
+                        action: None,
+                    },
+                };
+            }
+            let chars = text.chars().count();
+            let context = LauncherContext::from_clipboard_text(text);
+            let kind_label = context.kind.label();
+            let feedback = ActionFeedback {
+                kind: FeedbackKind::Success,
+                title: "已粘贴剪贴板内容".to_owned(),
+                detail: Some(format!(
+                    "已放入可移除标签（{kind_label} · {chars} 字符），选择命令后才会交给插件；按 Esc 或点击撤销可返回原输入。"
+                )),
+                action: Some(FeedbackAction::UndoPaste),
+            };
+            HostUiUpdate::PasteSucceeded {
+                token: request_token,
+                context,
+                feedback,
+            }
+        }
+        Ok(None) => HostUiUpdate::PasteFailed {
+            token: request_token,
+            feedback: paste_empty_feedback(),
+        },
+        Err(error) => {
+            let (detail, retryable) = describe_clipboard_failure(&error);
+            HostUiUpdate::PasteFailed {
+                token: request_token,
+                feedback: ActionFeedback {
+                    kind: FeedbackKind::Error,
+                    title: "无法读取剪贴板".to_owned(),
+                    detail: Some(detail),
+                    action: retryable.then_some(FeedbackAction::RetryPaste),
+                },
+            }
+        }
+    }
 }
 
 /// 空上下文构造。
@@ -1033,5 +1688,108 @@ fn output_display_text(output: &Output) -> Option<String> {
             )
         }),
         OutputKind::None => None,
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+    use crate::launcher::integration::PluginIntegration;
+    use runba_launcher_view::take_host_ui_updates;
+    use runba_settings_view::has_pending_shortcut_setup_requests;
+
+    /// 空复制与缺失设置服务必须给出可读可重试反馈；粘贴成功序列不得泄露正文且先上下文后反馈。
+    #[test]
+    fn action_feedback_helpers_keep_privacy_and_actionable_errors() {
+        clear_host_ui_updates();
+        clear_shortcut_setup_requests();
+        let live = LivePlugins::new();
+
+        live.copy_text("", "路径已复制");
+        let empty_updates = take_host_ui_updates();
+        assert!(matches!(
+            empty_updates.as_slice(),
+            [HostUiUpdate::Feedback(ActionFeedback {
+                kind: FeedbackKind::Error,
+                title,
+                action: None,
+                ..
+            })] if title == "无法复制路径"
+        ));
+
+        live.request_shortcut("app:demo");
+        let shortcut_updates = take_host_ui_updates();
+        assert!(matches!(
+            shortcut_updates.as_slice(),
+            [HostUiUpdate::Feedback(ActionFeedback {
+                kind: FeedbackKind::Error,
+                action: Some(FeedbackAction::RetryShortcut),
+                ..
+            })]
+        ));
+        assert!(live.take_host_actions().is_empty());
+        assert!(!has_pending_shortcut_setup_requests());
+
+        let secret = "p21-secret-令牌";
+        let pasted = paste_result_update(7, Ok(Some(secret.to_owned())));
+        let (context, feedback) = match &pasted {
+            HostUiUpdate::PasteSucceeded {
+                token,
+                context,
+                feedback,
+            } if *token == 7 => (context, feedback),
+            other => panic!("粘贴成功应为携带请求令牌的原子更新：{other:?}"),
+        };
+        assert_eq!(context.input, secret);
+        assert!(!context.label.contains("p21-secret"));
+        assert!(!context.label.contains("令牌"));
+        assert_eq!(feedback.kind, FeedbackKind::Success);
+        assert_eq!(feedback.action, Some(FeedbackAction::UndoPaste));
+        assert!(!feedback.detail.as_deref().unwrap_or("").contains("令牌"));
+
+        assert!(matches!(
+            paste_result_update(8, Ok(Some(String::new()))),
+            HostUiUpdate::PasteFailed {
+                token: 8,
+                feedback: ActionFeedback {
+                    kind: FeedbackKind::Warning,
+                    action: Some(FeedbackAction::RetryPaste),
+                    ..
+                }
+            }
+        ));
+        let oversized = "x".repeat(MAX_LAUNCHER_CLIPBOARD_BYTES + 1);
+        assert!(matches!(
+            paste_result_update(9, Ok(Some(oversized))),
+            HostUiUpdate::PasteFailed {
+                token: 9,
+                feedback: ActionFeedback {
+                    kind: FeedbackKind::Error,
+                    action: None,
+                    ..
+                }
+            }
+        ));
+
+        // 退出/恢复结束旧 UI 会话：已排队反馈立即清空，旧会话令牌与旧入口都不能再投递。
+        let old_session = live
+            .current_host_session()
+            .expect("LivePlugins 应有活动 UI 会话");
+        assert!(push_host_ui_update(
+            old_session,
+            HostUiUpdate::Feedback(ActionFeedback {
+                kind: FeedbackKind::Success,
+                title: "旧会话待消费反馈".to_owned(),
+                detail: None,
+                action: None,
+            })
+        ));
+        live.release_for_restore();
+        assert!(!is_host_ui_session_active(old_session));
+        assert!(take_host_ui_updates().is_empty());
+        live.copy_text("stale-after-release", "路径已复制");
+        assert!(take_host_ui_updates().is_empty());
+        clear_host_ui_updates();
+        clear_shortcut_setup_requests();
     }
 }

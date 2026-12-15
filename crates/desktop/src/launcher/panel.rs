@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement,
-    Render, Styled, Window, div,
+    AnyElement, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _,
+    IntoElement, ParentElement, Render, Styled, Window, div,
 };
 use nsh_engine::{Bundle, StorageBackend, StorageChange};
 use nsh_platform_gpui::{App, AppError, AppOptions, AppView, Appearance};
@@ -148,10 +148,32 @@ impl PanelHost {
 
     /// 把键盘焦点交给当前 AppView；面板失败状态保持宿主返回按钮可用。
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(app) = &self.app {
-            let handle = app.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
-        }
+        let _ = self.focus_app(window, cx);
+    }
+
+    /// 尝试把焦点交给真实 AppView；返回 false 表示面板尚未就绪或已停止。
+    ///
+    /// 启动器视图在窗口失焦再激活/重新显示时通过此方法恢复内嵌面板焦点，
+    /// 而不是聚焦保留的启动器查询框；没有 AppView 时不伪造焦点目标。
+    pub(crate) fn focus_app(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(app) = &self.app else {
+            return false;
+        };
+        let handle = app.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        true
+    }
+
+    /// 读取嵌入 AppView 当前真实的 IME 组合状态。
+    ///
+    /// 面板打开后焦点在内嵌插件的输入框里，启动器保留的查询框 controller
+    /// 不会收到组合；这里直接查询 AppView 的 EntityInputHandler 标记区，
+    /// 让宿主捕获阶段据此决定 Esc 交给输入法还是关闭面板。
+    pub(crate) fn has_ime_composition(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(app) = &self.app else {
+            return false;
+        };
+        app.update(cx, |view, cx| view.marked_text_range(window, cx).is_some())
     }
 
     /// 同步宿主亮暗外观，并更新同一实例的 `theme.current` 与主题事件。

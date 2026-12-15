@@ -17,6 +17,7 @@
 
 pub mod adapter;
 pub mod controller;
+pub mod host_ui;
 pub mod icons;
 pub mod model;
 pub mod sample;
@@ -28,13 +29,19 @@ pub use controller::{
     GroupKind, KeyChord, LauncherController, LauncherLayout, LauncherOptions, MoveDirection, RectF,
     TextField,
 };
+pub use host_ui::{
+    HostUiSession, HostUiUpdate, MAX_HOST_UI_UPDATES, begin_host_ui_session, clear_host_ui_updates,
+    end_host_ui_session, is_host_ui_session_active, pending_host_ui_count, push_host_ui_update,
+    take_host_ui_updates,
+};
 pub use model::{
-    BrandMenuAction, ContextKind, IconSpec, InstantResult, ItemKind, ItemMenuAction, ItemSource,
-    LaunchError, LauncherContext, LauncherData, LauncherEvent, LauncherItem, PanelState, SearchHit,
-    SearchOutcome, TextHighlight,
+    ActionFeedback, BrandMenuAction, ContextKind, FeedbackAction, FeedbackKind, IconSpec,
+    InstantResult, ItemKind, ItemMenuAction, ItemSource, LaunchError, LauncherContext,
+    LauncherData, LauncherEvent, LauncherItem, PanelState, SearchHit, SearchOutcome, TextHighlight,
 };
 pub use theme::{LanguageKind, ThemeKind, ThemePalette};
-pub use view::LauncherView;
+pub use view::{FrameInfo, FrameObserver, LauncherView};
+pub use window::wait_for_window_frame;
 
 /// P09 视图版本号，用于验收报告与截图清单标注。
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

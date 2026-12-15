@@ -8,8 +8,10 @@
 //! GPUI 主线程直接执行。服务自身不创建或关闭 Tokio 运行时，也不直接修改系统
 //! 开机项或插件权限文件。
 
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use runba_contracts::{PermissionGrant, permission_policy};
 use runba_infrastructure::{
@@ -32,7 +34,7 @@ use crate::model::{
     ShortcutSettings, build_export_json, next_custom_entry_id, normalize_shortcut_input,
     now_unix_ms, parse_export_json, state_digest, validate_path_text, validate_state,
 };
-use crate::ports::{HostReadback, SettingsHostPort};
+use crate::ports::{HostReadback, HostSessionId, SettingsHostPort};
 
 /// 初始快照：视图打开前由后台线程一次性读取，不在 GPUI 主线程执行磁盘或插件查询。
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +68,16 @@ pub struct HistoryClearReport {
     pub removed_history_entries: usize,
     pub removed_recent_entries: usize,
     pub backup_path: Option<PathBuf>,
+}
+
+/// 设置事务成功后需要主窗口补做的后续宿主处理。
+///
+/// 设置窗口可能在 worker 返回前关闭，视图会丢弃迟到结果；这些副作用由共享服务队列
+/// 保留，宿主每帧取走，避免历史清除、权限撤销等已持久化的动作在关闭窗口后丢失。
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsHostEffect {
+    HistoryCleared(HistoryClearReport),
+    PluginPermissionsChanged(Box<PluginPermissionOutcome>),
 }
 
 /// 插件权限行视图；描述与授予时机来自 P03 契约权限目录。
@@ -183,13 +195,143 @@ pub enum SettingsEvent {
     },
 }
 
-/// 设置服务句柄；克隆共享同一个 P06 存储、P11 管理器与宿主端口。
+/// 单个设置会话的生命周期计数；窗口关闭后仅标记失效，已运行事务仍持操作锁完成/回滚。
+struct SessionLifecycleState {
+    active: bool,
+    host_session: HostSessionId,
+    active_ops: usize,
+    host_closed: bool,
+}
+
+/// 跨所有设置服务克隆共享的生命周期状态；恢复/关闭时用它拒绝新事务并等待旧任务退出。
+struct LifecycleState {
+    next_session: u64,
+    sessions: HashMap<u64, SessionLifecycleState>,
+    closing: bool,
+    active_ops: usize,
+    active_workers: usize,
+}
+
+/// 共享操作锁与会话表：事务串行化、旧会话取消和恢复等待都集中在这里。
+struct SettingsLifecycle {
+    operation: Mutex<()>,
+    state: Mutex<LifecycleState>,
+    condvar: Condvar,
+}
+
+impl SettingsLifecycle {
+    /// 为初始服务创建唯一活动会话；操作锁初始空闲。
+    fn new(host_session: HostSessionId) -> Self {
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            1,
+            SessionLifecycleState {
+                active: true,
+                host_session,
+                active_ops: 0,
+                host_closed: false,
+            },
+        );
+        Self {
+            operation: Mutex::new(()),
+            state: Mutex::new(LifecycleState {
+                next_session: 1,
+                sessions,
+                closing: false,
+                active_ops: 0,
+                active_workers: 0,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    /// 统一处理状态锁中毒；生命周期只含计数与令牌，继续运行避免服务工作永久失效。
+    fn lock_state(&self) -> MutexGuard<'_, LifecycleState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// 一次已进入共享操作锁的调用；Drop 时归还计数并在会话已关闭且无活动事务时关宿主通道。
+struct SettingsOperationGuard<'a> {
+    _operation: MutexGuard<'a, ()>,
+    lifecycle: &'a SettingsLifecycle,
+    host: &'a Arc<dyn SettingsHostPort>,
+    session_id: u64,
+}
+
+impl SettingsOperationGuard<'_> {
+    /// 在持久化/宿主应用等不可逆步骤前核对会话仍有效，旧窗口操作尽早停止。
+    fn ensure_active(&self) -> Result<(), SettingsError> {
+        let state = self.lifecycle.lock_state();
+        let intact = !state.closing
+            && state
+                .sessions
+                .get(&self.session_id)
+                .is_some_and(|session| session.active);
+        if intact {
+            Ok(())
+        } else {
+            Err(SettingsError::new(
+                SettingsErrorKind::Port,
+                "settings-session",
+                "设置窗口已关闭或正在恢复，操作已取消",
+            ))
+        }
+    }
+}
+
+impl Drop for SettingsOperationGuard<'_> {
+    /// 释放操作计数；若旧会话已关闭且最后一个事务结束，立即关闭对应宿主通道。
+    fn drop(&mut self) {
+        let close_host = {
+            let mut state = self.lifecycle.lock_state();
+            state.active_ops = state.active_ops.saturating_sub(1);
+            let mut close = None;
+            if let Some(session) = state.sessions.get_mut(&self.session_id) {
+                session.active_ops = session.active_ops.saturating_sub(1);
+                if !session.active && session.active_ops == 0 && !session.host_closed {
+                    session.host_closed = true;
+                    close = Some(session.host_session);
+                }
+            }
+            self.lifecycle.condvar.notify_all();
+            close
+        };
+        if let Some(session) = close_host {
+            self.host.close_session(session);
+        }
+    }
+}
+
+/// 后台 worker 线程租约；恢复前等待所有旧线程退出，不阻塞 GPUI 主线程。
+pub struct SettingsWorkerLease {
+    lifecycle: Arc<SettingsLifecycle>,
+}
+
+impl Drop for SettingsWorkerLease {
+    /// 线程退出时归还租约并唤醒正在等待恢复的服务线程。
+    fn drop(&mut self) {
+        let mut state = self.lifecycle.lock_state();
+        state.active_workers = state.active_workers.saturating_sub(1);
+        self.lifecycle.condvar.notify_all();
+    }
+}
+
+/// 设置服务句柄；克隆共享同一个 P06 存储、P11 管理器与宿主端口，
+/// 并通过共享生命周期串行化事务与隔离窗口/恢复会话。
 #[derive(Clone)]
 pub struct SettingsService {
     storage: StorageService,
     handle: Handle,
     manager: PluginManager,
     host: std::sync::Arc<dyn SettingsHostPort>,
+    lifecycle: Arc<SettingsLifecycle>,
+    /// 所有分叉会话共享的成功副作用队列；恢复关闭时清空，防止旧事务影响恢复后的宿主。
+    host_effects: Arc<Mutex<VecDeque<SettingsHostEffect>>>,
+    session_id: u64,
+    host_session: HostSessionId,
 }
 
 impl SettingsService {
@@ -200,12 +342,189 @@ impl SettingsService {
         manager: PluginManager,
         host: std::sync::Arc<dyn SettingsHostPort>,
     ) -> Self {
+        let host_session = host.open_session();
         Self {
             storage,
             handle,
             manager,
             host,
+            lifecycle: Arc::new(SettingsLifecycle::new(host_session)),
+            host_effects: Arc::new(Mutex::new(VecDeque::new())),
+            session_id: 1,
+            host_session,
         }
+    }
+
+    /// 记录已提交事务的宿主后续动作；只由操作锁内的成功路径调用，按完成顺序保留。
+    fn push_host_effect(&self, effect: SettingsHostEffect) {
+        self.host_effects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(effect);
+    }
+
+    /// 取出累计的宿主后续动作，供主线程下一次 tick 幂等应用，不受设置窗口存活影响。
+    pub fn take_host_effects(&self) -> Vec<SettingsHostEffect> {
+        self.host_effects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    /// 为新的设置窗口分叉独立会话：共享存储/管理器/操作锁，但拥有独立宿主会话令牌。
+    ///
+    /// 旧窗口关闭只关闭其会话，不再接受排队或后续操作；已进入操作锁的事务会先完成/回滚，
+    /// 新窗口事务在共享锁后等待，保证不会并发覆写。恢复关闭生命周期时拒绝继续分叉。
+    pub fn fork_session(&self) -> Self {
+        let mut state = self.lifecycle.lock_state();
+        if state.closing {
+            let host_session = self.host_session;
+            return Self {
+                storage: self.storage.clone(),
+                handle: self.handle.clone(),
+                manager: self.manager.clone(),
+                host: self.host.clone(),
+                lifecycle: self.lifecycle.clone(),
+                host_effects: self.host_effects.clone(),
+                session_id: self.session_id,
+                host_session,
+            };
+        }
+        let host_session = self.host.open_session();
+        state.next_session = state.next_session.wrapping_add(1).max(1);
+        let session_id = state.next_session;
+        state.sessions.insert(
+            session_id,
+            SessionLifecycleState {
+                active: true,
+                host_session,
+                active_ops: 0,
+                host_closed: false,
+            },
+        );
+        Self {
+            storage: self.storage.clone(),
+            handle: self.handle.clone(),
+            manager: self.manager.clone(),
+            host: self.host.clone(),
+            lifecycle: self.lifecycle.clone(),
+            host_effects: self.host_effects.clone(),
+            session_id,
+            host_session,
+        }
+    }
+
+    /// 关闭当前窗口会话并拒绝新请求；运行中的旧事务仍持共享锁完成或回滚后再关闭宿主通道。
+    pub fn close_session(&self) {
+        let close_host = {
+            let mut state = self.lifecycle.lock_state();
+            let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                return;
+            };
+            if !session.active && session.host_closed {
+                return;
+            }
+            session.active = false;
+            if session.active_ops == 0 && !session.host_closed {
+                session.host_closed = true;
+                Some(session.host_session)
+            } else {
+                None
+            }
+        };
+        if let Some(session) = close_host {
+            self.host.close_session(session);
+        }
+    }
+
+    /// 恢复数据库前关闭整个服务生命周期：拒绝所有新事务/会话，取消宿主请求并等待旧任务退出。
+    ///
+    /// 此方法只在后台阻塞线程调用，不占用 GPUI 主线程；返回时旧 worker 已退出且无设置写事务
+    /// 在运行，但调用方仍需丢弃自身 `SettingsService` 句柄后再替换数据库。
+    pub fn close_for_restore_and_wait(&self) {
+        // 恢复会替换数据库与宿主状态，恢复前的成功副作用不能作用到恢复后的实例。
+        self.host_effects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let host_sessions: Vec<HostSessionId> = {
+            let mut state = self.lifecycle.lock_state();
+            state.closing = true;
+            let mut sessions = Vec::new();
+            for session in state.sessions.values_mut() {
+                session.active = false;
+                if !session.host_closed {
+                    session.host_closed = true;
+                    sessions.push(session.host_session);
+                }
+            }
+            sessions
+        };
+        for session in host_sessions {
+            self.host.close_session(session);
+        }
+        let mut state = self.lifecycle.lock_state();
+        while state.active_ops > 0 || state.active_workers > 0 {
+            state = self
+                .lifecycle
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// 为后台 worker 线程建立租约；恢复关闭期间拒绝新线程，避免释放后启动旧任务。
+    pub fn worker_lease(&self) -> Option<SettingsWorkerLease> {
+        let mut state = self.lifecycle.lock_state();
+        if state.closing {
+            return None;
+        }
+        state.active_workers = state.active_workers.saturating_add(1);
+        Some(SettingsWorkerLease {
+            lifecycle: self.lifecycle.clone(),
+        })
+    }
+
+    /// 进入本次会话的串行操作：先排他锁事务/读快照，再核对会话与恢复状态并登记活动计数。
+    fn begin_operation(&self) -> Result<SettingsOperationGuard<'_>, SettingsError> {
+        let operation = self
+            .lifecycle
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let mut state = self.lifecycle.lock_state();
+            if state.closing {
+                return Err(SettingsError::new(
+                    SettingsErrorKind::Port,
+                    "settings-session",
+                    "设置服务正在恢复或关闭，操作已取消",
+                ));
+            }
+            let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                return Err(SettingsError::new(
+                    SettingsErrorKind::Port,
+                    "settings-session",
+                    "设置窗口已关闭，操作已取消",
+                ));
+            };
+            if !session.active {
+                return Err(SettingsError::new(
+                    SettingsErrorKind::Port,
+                    "settings-session",
+                    "设置窗口已关闭，操作已取消",
+                ));
+            }
+            session.active_ops = session.active_ops.saturating_add(1);
+            state.active_ops = state.active_ops.saturating_add(1);
+        }
+        Ok(SettingsOperationGuard {
+            _operation: operation,
+            lifecycle: &self.lifecycle,
+            host: &self.host,
+            session_id: self.session_id,
+        })
     }
 
     /// 阻塞打开 P06 存储（含迁移与脱敏日志）并装配服务，供 CLI、测试与后台线程使用。
@@ -249,6 +568,12 @@ impl SettingsService {
 
     /// 读取严格校验后的设置状态；损坏/非法快照返回 `StateCorrupt` 并保留原件。
     pub fn load(&self) -> Result<SettingsState, SettingsError> {
+        let _guard = self.begin_operation()?;
+        self.load_inner()
+    }
+
+    /// 在操作锁内读取设置快照，避免调用方重复加锁或读到事务中间态。
+    fn load_inner(&self) -> Result<SettingsState, SettingsError> {
         match self.read_stored_value()? {
             None => Ok(SettingsState::default()),
             Some(value) => parse_settings_value(value),
@@ -256,12 +581,26 @@ impl SettingsService {
     }
 
     /// 构造视图初始快照：设置损坏时退回默认并携带可见错误，同时读取真实插件权限与备份。
+    ///
+    /// 在同一共享操作锁内读取三部分，等待旧窗口正在进行的设置事务结束；不会与旧写入
+    /// 交错或读到持久化已改但宿主尚未回读的中间态。
     pub fn initial_snapshot(&self) -> SettingsInitial {
-        let (state, mut load_error) = match self.load() {
+        let _guard = match self.begin_operation() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return SettingsInitial {
+                    state: SettingsState::default(),
+                    load_error: Some(error),
+                    plugins: Vec::new(),
+                    backups: Vec::new(),
+                };
+            }
+        };
+        let (state, mut load_error) = match self.load_inner() {
             Ok(state) => (state, None),
             Err(error) => (SettingsState::default(), Some(error)),
         };
-        let plugins = match self.list_plugins() {
+        let plugins = match self.list_plugins_inner() {
             Ok(plugins) => plugins,
             Err(error) => {
                 if load_error.is_none() {
@@ -270,7 +609,7 @@ impl SettingsService {
                 Vec::new()
             }
         };
-        let backups = match self.list_backups() {
+        let backups = match self.list_backups_inner() {
             Ok(backups) => backups,
             Err(error) => {
                 if load_error.is_none() {
@@ -642,12 +981,15 @@ impl SettingsService {
     ///
     /// 先创建 P06 备份，写入后回读确认；失败时恢复原 JSON 原文，避免只清一半。
     pub fn clear_search_history(&self) -> Result<HistoryClearReport, SettingsError> {
+        let guard = self.begin_operation()?;
         let Some(raw) = self.read_raw_value(LAUNCHER_STATE_KEY)? else {
-            return Ok(HistoryClearReport {
+            let report = HistoryClearReport {
                 removed_history_entries: 0,
                 removed_recent_entries: 0,
                 backup_path: None,
-            });
+            };
+            self.push_host_effect(SettingsHostEffect::HistoryCleared(report.clone()));
+            return Ok(report);
         };
         let Some(object) = raw.as_object() else {
             return Err(SettingsError::new(
@@ -665,13 +1007,17 @@ impl SettingsService {
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
         if removed_history_entries == 0 && removed_recent_entries == 0 {
-            return Ok(HistoryClearReport {
+            let report = HistoryClearReport {
                 removed_history_entries: 0,
                 removed_recent_entries: 0,
                 backup_path: None,
-            });
+            };
+            self.push_host_effect(SettingsHostEffect::HistoryCleared(report.clone()));
+            return Ok(report);
         }
-        let backup = self.create_backup("before-clear-history")?;
+        guard.ensure_active()?;
+        let backup = self.create_backup_inner("before-clear-history")?;
+        guard.ensure_active()?;
         let mut updated = raw.clone();
         if let Some(map) = updated.as_object_mut() {
             map.insert("history".to_owned(), Value::Array(Vec::new()));
@@ -715,15 +1061,23 @@ impl SettingsService {
             };
             return Err(error.with_rollback(status));
         }
-        Ok(HistoryClearReport {
+        let report = HistoryClearReport {
             removed_history_entries,
             removed_recent_entries,
             backup_path: Some(backup.path),
-        })
+        };
+        self.push_host_effect(SettingsHostEffect::HistoryCleared(report.clone()));
+        Ok(report)
     }
 
     /// 读取真实 P11 插件列表及权限行，作为插件设置页与权限动作后的权威回读。
     pub fn list_plugins(&self) -> Result<Vec<PluginPermissionView>, SettingsError> {
+        let _guard = self.begin_operation()?;
+        self.list_plugins_inner()
+    }
+
+    /// 在操作锁内读取 P11 权限列表；供授权/撤销回读与 initial_snapshot 复用。
+    fn list_plugins_inner(&self) -> Result<Vec<PluginPermissionView>, SettingsError> {
         if self.manager.has_pending_transaction() {
             return Err(SettingsError::new(
                 SettingsErrorKind::Plugin,
@@ -745,6 +1099,8 @@ impl SettingsService {
         plugin_id: &str,
         permission: &str,
     ) -> Result<PluginPermissionOutcome, SettingsError> {
+        let guard = self.begin_operation()?;
+        guard.ensure_active()?;
         self.manager
             .grant_permission(plugin_id, permission)
             .map_err(|error| plugin_error("grant-permission", error))?;
@@ -766,13 +1122,17 @@ impl SettingsService {
                 "P11 授权后回读仍未生效，请刷新插件权限列表",
             ));
         }
-        let plugins = self.list_plugins()?;
-        Ok(PluginPermissionOutcome {
+        let plugins = self.list_plugins_inner()?;
+        let outcome = PluginPermissionOutcome {
             plugin_id: plugin_id.to_owned(),
             permission: permission.to_owned(),
             snapshot: readback,
             plugins,
-        })
+        };
+        self.push_host_effect(SettingsHostEffect::PluginPermissionsChanged(Box::new(
+            outcome.clone(),
+        )));
+        Ok(outcome)
     }
 
     /// 通过 P11 撤销一个已声明权限，并立刻回读确认撤销已持久化且不再生效。
@@ -781,6 +1141,8 @@ impl SettingsService {
         plugin_id: &str,
         permission: &str,
     ) -> Result<PluginPermissionOutcome, SettingsError> {
+        let guard = self.begin_operation()?;
+        guard.ensure_active()?;
         self.manager
             .revoke_permission(plugin_id, permission)
             .map_err(|error| plugin_error("revoke-permission", error))?;
@@ -799,13 +1161,17 @@ impl SettingsService {
                 "P11 撤销后回读仍显示权限生效，请刷新插件权限列表",
             ));
         }
-        let plugins = self.list_plugins()?;
-        Ok(PluginPermissionOutcome {
+        let plugins = self.list_plugins_inner()?;
+        let outcome = PluginPermissionOutcome {
             plugin_id: plugin_id.to_owned(),
             permission: permission.to_owned(),
             snapshot: readback,
             plugins,
-        })
+        };
+        self.push_host_effect(SettingsHostEffect::PluginPermissionsChanged(Box::new(
+            outcome.clone(),
+        )));
+        Ok(outcome)
     }
 
     /// 清除非活动插件的 P11 独立数据目录与 P06 两个插件命名空间，并回读确认。
@@ -813,6 +1179,8 @@ impl SettingsService {
         &self,
         plugin_id: &str,
     ) -> Result<PluginDataClearReport, SettingsError> {
+        let guard = self.begin_operation()?;
+        guard.ensure_active()?;
         let report = self
             .manager
             .clear_plugin_data(plugin_id)
@@ -841,31 +1209,45 @@ impl SettingsService {
 
     /// 返回可用 P06 数据库备份列表，供配置页展示与宿主恢复选择。
     pub fn list_backups(&self) -> Result<Vec<BackupInfo>, SettingsError> {
+        let _guard = self.begin_operation()?;
+        self.list_backups_inner()
+    }
+
+    /// 在操作锁内读取备份列表，避免与设置写入或恢复准备交错。
+    fn list_backups_inner(&self) -> Result<Vec<BackupInfo>, SettingsError> {
         self.block_on(self.storage.list_backups())
             .map_err(|error| storage_error("list-backups", error))
     }
 
     /// 手动创建一致性 P06 备份，返回校验后的备份信息。
     pub fn create_backup(&self, reason: &str) -> Result<BackupInfo, SettingsError> {
+        let _guard = self.begin_operation()?;
+        self.create_backup_inner(reason)
+    }
+
+    /// 在操作锁内创建备份；供公开入口与清除历史/导入恢复复用避免嵌套加锁。
+    fn create_backup_inner(&self, reason: &str) -> Result<BackupInfo, SettingsError> {
         self.block_on(self.storage.create_backup(reason))
             .map_err(|error| storage_error("create-backup", error))
     }
 
     /// 导出当前有效配置为带摘要的 JSON 文本；配置损坏时拒绝导出并保留原件。
     pub fn export_json(&self) -> Result<String, SettingsError> {
-        let state = self.load()?;
+        let _guard = self.begin_operation()?;
+        let state = self.load_inner()?;
         build_export_json(&state, now_unix_ms(), crate::CRATE_VERSION)
     }
 
     /// 导出配置到指定文件，返回字节数与摘要供界面展示与核对。
     pub fn export_to_file(&self, path: &Path) -> Result<ExportedFile, SettingsError> {
+        let _guard = self.begin_operation()?;
         if path.as_os_str().is_empty() {
             return Err(SettingsError::invalid(
                 "config.export.path",
                 "导出路径不能为空",
             ));
         }
-        let state = self.load()?;
+        let state = self.load_inner()?;
         let exported_at_unix_ms = now_unix_ms();
         let json = build_export_json(&state, exported_at_unix_ms, crate::CRATE_VERSION)?;
         let sha256 = state_digest(&state)?;
@@ -951,7 +1333,8 @@ impl SettingsService {
     where
         F: FnOnce(&mut SettingsState) -> Result<(), SettingsError>,
     {
-        let old = self.load()?;
+        let guard = self.begin_operation()?;
+        let old = self.load_inner()?;
         let mut candidate = old.clone();
         mutate(&mut candidate)?;
         validate_state(&candidate)?;
@@ -976,8 +1359,13 @@ impl SettingsService {
                 format!("设置快照序列化失败：{error}"),
             )
         })?;
+        guard.ensure_active()?;
         let persist_result = self.persist_and_verify(&new_value, &candidate);
         if let Err(error) = persist_result {
+            let status = self.restore_persisted_status(&old_value);
+            return Err(error.with_rollback(status));
+        }
+        if let Err(error) = guard.ensure_active() {
             let status = self.restore_persisted_status(&old_value);
             return Err(error.with_rollback(status));
         }
@@ -1000,13 +1388,16 @@ impl SettingsService {
         backup_reason: &str,
         imported: bool,
     ) -> Result<ConfigOutcome, SettingsError> {
+        let guard = self.begin_operation()?;
         validate_state(&candidate)?;
         let old_raw = self.read_raw_value(SETTINGS_KEY)?;
         let old_valid = old_raw
             .as_ref()
             .and_then(|value| parse_settings_value(value.clone()).ok());
         let host_before = self.read_host_state()?;
-        let backup = self.create_backup(backup_reason)?;
+        guard.ensure_active()?;
+        let backup = self.create_backup_inner(backup_reason)?;
+        guard.ensure_active()?;
         let new_value = serde_json::to_value(&candidate).map_err(|error| {
             SettingsError::new(
                 SettingsErrorKind::StateCorrupt,
@@ -1031,7 +1422,27 @@ impl SettingsService {
             );
             return Err(error.with_rollback(status));
         }
+        if let Err(error) = guard.ensure_active() {
+            let status = self.restore_persisted_only_with_backup(
+                &old_raw,
+                &error,
+                operation,
+                Some(&backup.path),
+            );
+            return Err(error.with_rollback(status));
+        }
         for section in &changed_sections {
+            if let Err(error) = guard.ensure_active() {
+                let rolled = self.rollback_config_transaction(
+                    operation,
+                    &error,
+                    &old_raw,
+                    &host_before,
+                    &changed_sections,
+                    Some(&backup.path),
+                );
+                return Err(rolled);
+            }
             if let Err(error) = self.apply_and_verify_host(*section, &candidate) {
                 let rolled = self.rollback_config_transaction(
                     operation,
@@ -1091,12 +1502,12 @@ impl SettingsService {
     ) -> Result<(), SettingsError> {
         let applied = self
             .host
-            .apply_section(section, state)
+            .apply_section_for(self.host_session, section, state)
             .map_err(|error| port_error("apply", section, error))?;
         validate_host_readback(section, state, applied, "apply")?;
         let readback = self
             .host
-            .read_section(section)
+            .read_section_for(self.host_session, section)
             .map_err(|error| port_error("read", section, error))?;
         validate_host_readback(section, state, readback, "read")
     }
@@ -1107,7 +1518,7 @@ impl SettingsService {
         for section in SettingsSection::ALL {
             let readback = self
                 .host
-                .read_section(section)
+                .read_section_for(self.host_session, section)
                 .map_err(|error| port_error("read", section, error))?;
             if readback.section() != section {
                 return Err(self.mismatch_error(

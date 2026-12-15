@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "sequence": 1,
+  "version": "2.0.0",
+  "notes": {
+    "zh-CN": "测试更新说明",
+    "en-US": "Test update notes"
+  },
+  "artifacts": {
+    "linux-x64": {
+      "url": "https://updates.runba.dev/Runba-2.0.0-linux-x64.deb",
+      "size": 24,
+      "sha256": "b31cfcf5796fb8c3715418cdf045209eb6aeff477fa2280b30b24af69e7fd17c"
+    },
+    "macos-arm64": {
+      "url": "https://updates.runba.dev/Runba-2.0.0-macos-arm64.dmg",
+      "size": 24,
+      "sha256": "6955bd1942b2d2ae418fff4f64a78c9c63e04edef0ba348e0952922a75bd67f8"
+    },
+    "windows-x64": {
+      "url": "https://updates.runba.dev/Runba-2.0.0-windows-x64-setup.exe",
+      "size": 32,
+      "sha256": "666e96177a688c4cad8295d4cb378da13082ee6bbd37fcd4f773347e2c628fee"
+    }
+  }
+}

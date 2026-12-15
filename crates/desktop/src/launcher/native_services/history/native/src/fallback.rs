@@ -1,10 +1,10 @@
 // @author kongweiguang
 
-//! 非 Windows 平台的明确回退。
+//! 其他未接入平台（非 Windows/Linux/macOS）的明确回退。
 //!
-//! 当前阶段只在 Windows 接入正式监听与自动粘贴。macOS 与 Linux 若仅用轮询或
-//! Shell 模拟会带来权限、Wayland 兼容和误粘贴风险，因此这里返回稳定
-//! `unsupported`，让 P20h 保持默认关闭并在 `paste` 时退回复制，而不是假装成功。
+//! Linux X11 与 macOS 已分别在独立模块接入受控历史事件；其余目标平台仍返回
+//! 稳定 `unsupported`，让 P20h 保持默认关闭并在 `paste` 时退回复制，而不是
+//! 用轮询或 Shell 模拟假装成功。
 
 use std::sync::Arc;
 
@@ -50,4 +50,9 @@ pub fn foreground_interactive_target() -> Option<InteractiveTarget> {
 /// 非 Windows 明确拒绝发送输入，让历史服务退回复制回执。
 pub fn send_paste_to(_target: InteractiveTarget) -> Result<(), NativeError> {
     Err(NativeError::unsupported("当前平台尚未接入受控自动粘贴"))
+}
+
+/// 未接入平台的自动粘贴目标校验始终为 false，禁止向不确定窗口投递。
+pub fn validate_interactive_target(_target: InteractiveTarget) -> bool {
+    false
 }

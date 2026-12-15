@@ -25,6 +25,8 @@ members = [
     "crates/plugin-host",
     "crates/settings-view",
 ]
+# P23l3 Linux Wayland 无 seat 修复的本地补丁 crate，不属于主工作区成员。
+exclude = ["tests/platform/linux/vendor/gpui-fast-linux"]
 resolver = "3"
 
 [workspace.package]
@@ -63,3 +65,8 @@ windows-sys = "0.61"
 [profile.dev]
 # 依赖很多且只验证一次；关闭增量可避免 C: 上堆积大量中间文件。
 incremental = false
+
+# P23l3: Linux 无 wl_seat 的 Weston headless 等合成器会触发 gpui-fast-linux 0.1.22
+# 的 unwrap panic；本地 vendored 副本仅把 wl_seat 改为可选，其他平台不编译该 crate。
+[patch.crates-io]
+gpui-fast-linux = { path = "tests/platform/linux/vendor/gpui-fast-linux" }

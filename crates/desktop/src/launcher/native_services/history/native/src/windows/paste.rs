@@ -13,7 +13,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, VK_CONTROL, VK_V,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible,
+    GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible,
 };
 
 use crate::types::{InteractiveTarget, NativeError};
@@ -28,33 +29,58 @@ pub fn foreground_interactive_target() -> Option<InteractiveTarget> {
     if window.is_null() {
         return None;
     }
-    // SAFETY: GetShellWindow 只返回桌面壳窗口句柄，用于排除误粘贴到桌面。
-    let shell = unsafe { GetShellWindow() };
-    if window == shell {
-        return None;
-    }
     let mut process_id = 0u32;
     // SAFETY: window 为当前有效窗口句柄，process_id 是本栈可写变量。
     let thread_id = unsafe { GetWindowThreadProcessId(window, &mut process_id) };
-    if process_id == 0 || process_id == std::process::id() {
-        return None;
-    }
-    // SAFETY: 仅查询窗口可见与启用状态，不修改窗口属性。
-    if unsafe { IsWindowVisible(window) } == 0 || unsafe { IsWindowEnabled(window) } == 0 {
-        return None;
-    }
-    if is_non_target_window_class(&window_class_name(window)) {
-        return None;
-    }
-    Some(InteractiveTarget {
+    let target = InteractiveTarget {
         window: window as isize,
         process_id,
         thread_id,
-    })
+    };
+    validate_interactive_target(target).then_some(target)
 }
 
-/// 仅当目标仍为当前前台交互窗口时发送一次 Ctrl+V；失败返回可用回执错误。
+/// 校验捕获的原前台目标仍是其他进程的可见、启用普通窗口；只读查询窗口属性，
+/// 不读取窗口正文、不改变焦点，也不调用 `SetForegroundWindow`。
+pub fn validate_interactive_target(target: InteractiveTarget) -> bool {
+    if target.window == 0
+        || target.process_id == 0
+        || target.process_id == std::process::id()
+        || target.thread_id == 0
+    {
+        return false;
+    }
+    let window = target.window as HWND;
+    // SAFETY: IsWindow 只检查句柄是否为当前会话有效窗口，不解引用指针。
+    if unsafe { IsWindow(window) } == 0 {
+        return false;
+    }
+    // SAFETY: GetShellWindow 只返回桌面壳窗口句柄，用于排除误粘贴到桌面。
+    let shell = unsafe { GetShellWindow() };
+    if window == shell {
+        return false;
+    }
+    let mut process_id = 0u32;
+    // SAFETY: window 已由 IsWindow 确认有效，process_id 是本栈可写变量。
+    let thread_id = unsafe { GetWindowThreadProcessId(window, &mut process_id) };
+    if process_id != target.process_id || thread_id != target.thread_id {
+        return false;
+    }
+    // SAFETY: 仅查询窗口可见与启用状态，不修改窗口属性。
+    if unsafe { IsWindowVisible(window) } == 0 || unsafe { IsWindowEnabled(window) } == 0 {
+        return false;
+    }
+    !is_non_target_window_class(&window_class_name(window))
+}
+
+/// 仅当目标仍是明确的当前前台交互窗口且未在检查期间切换时发送一次 Ctrl+V；
+/// 任何不确定状态都返回错误，由 P20h 退回复制而不是向未知窗口投递。
 pub fn send_paste_to(target: InteractiveTarget) -> Result<(), NativeError> {
+    if !validate_interactive_target(target) {
+        return Err(NativeError::unavailable(
+            "原自动粘贴目标已失效或不再明确，取消自动粘贴并退回复制",
+        ));
+    }
     let current = foreground_interactive_target()
         .ok_or_else(|| NativeError::unavailable("当前没有可自动粘贴的前台交互目标"))?;
     if current != target {

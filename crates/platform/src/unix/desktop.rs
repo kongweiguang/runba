@@ -4,6 +4,13 @@
 
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use objc2::MainThreadMarker;
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSEvent, NSRunningApplication, NSScreen, NSWorkspace,
+};
+
 use super::process::run_tool;
 
 /// P05 传入会话的默认窗口尺寸，仅用于没有 P09 实测尺寸时的定位计算与日志。
@@ -414,17 +421,128 @@ fn probe_x11_cursor() -> Option<(i32, i32)> {
     x.zip(y)
 }
 
-/// 通过 macOS 自带 osascript（JXA + AppKit）查询显示器列表和光标位置。
+/// 在当前线程用 AppKit 原生读取显示器几何、工作区与光标；不启动外部进程。
+///
+/// NSScreen 属于 MainThreadOnly，必须在主线程调用；坐标从 AppKit 的左下原点
+/// 转换为与其它平台一致的左上原点，并以主屏（frame 原点为 0,0 的屏幕）高度为基准。
+/// 实际的 AppKit 实现与共享 match 的编译占位分开，确保 Linux 目标也保持可编译。
 fn probe_macos_layout() -> MonitorProbe {
-    let output = run_tool(
-        "osascript",
-        &["-l", "JavaScript", "-e", MACOS_LAYOUT_SCRIPT],
-        Duration::from_millis(2500),
-    )?;
-    parse_macos_displays(&output)
+    #[cfg(target_os = "macos")]
+    {
+        probe_macos_layout_macos()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS 屏幕探测仅在 macOS 主机可用".to_owned())
+    }
 }
 
-/// 解析 JXA 输出的行式显示器清单；坐标已由脚本转换为相对主屏左上角的点坐标。
+/// macOS 主机的 NSScreen 原生探测实现；仅在 macOS 目标编译。
+#[cfg(target_os = "macos")]
+fn probe_macos_layout_macos() -> MonitorProbe {
+    let mtm = MainThreadMarker::new().ok_or_else(|| "macOS 屏幕探测必须在主线程执行".to_owned())?;
+    let screens = NSScreen::screens(mtm);
+    let count = screens.count();
+    if count == 0 {
+        return Err("macOS 系统没有返回可用显示器".to_owned());
+    }
+
+    // 主屏的全局坐标原点固定为 (0,0)；不依赖 screens 数组首项顺序，仍以主屏高度换算 Y。
+    let mut primary_height = None;
+    for index in 0..count {
+        let frame = screens.objectAtIndex(index).frame();
+        if frame.origin.x.abs() < 0.5 && frame.origin.y.abs() < 0.5 {
+            primary_height = Some(frame.size.height);
+            break;
+        }
+    }
+    let primary_height =
+        primary_height.unwrap_or_else(|| screens.objectAtIndex(0).frame().size.height);
+    if !primary_height.is_finite() || primary_height <= 0.0 {
+        return Err("macOS 主显示器高度无效".to_owned());
+    }
+
+    let mut monitors = Vec::with_capacity(count);
+    for index in 0..count {
+        let screen = screens.objectAtIndex(index);
+        let frame = screen.frame();
+        let visible = screen.visibleFrame();
+        let width = frame.size.width.round();
+        let height = frame.size.height.round();
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        let x = frame.origin.x.round() as i32;
+        let y = (primary_height - (frame.origin.y + height)).round() as i32;
+        let work_width = visible.size.width.round();
+        let work_height = visible.size.height.round();
+        let (work_x, work_y, work_width, work_height) = if work_width.is_finite()
+            && work_height.is_finite()
+            && work_width > 0.0
+            && work_height > 0.0
+        {
+            (
+                visible.origin.x.round() as i32,
+                (primary_height - (visible.origin.y + work_height)).round() as i32,
+                work_width as u32,
+                work_height as u32,
+            )
+        } else {
+            (x, y, width as u32, height as u32)
+        };
+        let scale = screen.backingScaleFactor();
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let raw_name = screen.localizedName().to_string();
+        let sanitized: String = raw_name
+            .chars()
+            .map(|character| match character {
+                '\t' | '\r' | '\n' => ' ',
+                other => other,
+            })
+            .collect();
+        let name = if sanitized.trim().is_empty() {
+            format!("display-{}", monitors.len() + 1)
+        } else {
+            sanitized.trim().to_owned()
+        };
+        let primary = frame.origin.x.abs() < 0.5 && frame.origin.y.abs() < 0.5;
+        monitors.push(MonitorInfo {
+            name,
+            x,
+            y,
+            width: width as u32,
+            height: height as u32,
+            work_x,
+            work_y,
+            work_width,
+            work_height,
+            scale,
+            primary,
+        });
+    }
+    if monitors.is_empty() {
+        return Err("macOS 没有可用的显示器几何".to_owned());
+    }
+    let cursor = NSEvent::mouseLocation();
+    let cursor_x = cursor.x;
+    let cursor_y = cursor.y;
+    let cursor = if cursor_x.is_finite() && cursor_y.is_finite() {
+        Some((
+            cursor_x.round() as i32,
+            (primary_height - cursor_y).round() as i32,
+        ))
+    } else {
+        None
+    };
+    Ok((monitors, cursor))
+}
+
+/// 解析旧版 JXA 行式显示器清单；保留为纯函数回归用例，生产路径已改用 AppKit 原生查询。
+#[cfg(test)]
 fn parse_macos_displays(output: &str) -> MonitorProbe {
     let mut monitors = Vec::new();
     let mut cursor = None;
@@ -483,6 +601,7 @@ fn parse_macos_displays(output: &str) -> MonitorProbe {
 }
 
 /// 把四个浮点字段解析为整数矩形；宽高必须为正数。
+#[cfg(test)]
 fn parse_macos_rect(fields: &[&str]) -> Option<(i32, i32, u32, u32)> {
     if fields.len() < 4 {
         return None;
@@ -529,20 +648,7 @@ pub(crate) fn restore_focus_for(
             if session != DesktopSession::MacOs {
                 return Err("焦点目标来自 macOS，与当前会话类型不一致".to_owned());
             }
-            let mut errors = Vec::new();
-            if let Some(bundle) = bundle.as_deref().filter(|value| !value.trim().is_empty()) {
-                match run_tool("open", &["-b", bundle], Duration::from_millis(1200)) {
-                    Ok(_) => return Ok(()),
-                    Err(error) => errors.push(format!("open -b：{error}")),
-                }
-            }
-            if !name.trim().is_empty() {
-                match run_tool("open", &["-a", name.as_str()], Duration::from_millis(1200)) {
-                    Ok(_) => return Ok(()),
-                    Err(error) => errors.push(format!("open -a：{error}")),
-                }
-            }
-            Err(format!("无法恢复 macOS 前台应用（{}）", errors.join("；")))
+            restore_macos_focus(bundle.as_deref(), name)
         }
         FocusTarget::X11 { window_id } => {
             if session != DesktopSession::X11 {
@@ -552,6 +658,14 @@ pub(crate) fn restore_focus_for(
                 return Err(format!("无效的 X11 窗口标识：{window_id}"));
             }
             let mut errors = Vec::new();
+            if let Some(window) = x11_window_number(window_id) {
+                match restore_x11_focus_native(window) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => errors.push(format!("x11rb：{error}")),
+                }
+            } else {
+                errors.push("X11 窗口标识超出 32 位范围".to_owned());
+            }
             match run_tool(
                 "xdotool",
                 &["windowactivate", "--sync", window_id.as_str()],
@@ -575,37 +689,119 @@ pub(crate) fn restore_focus_for(
     }
 }
 
-/// macOS 前台应用捕获：JXA 读取 NSWorkspace.frontmostApplication；前台是 Runba 本身时跳过。
+/// macOS 前台应用捕获：主线程直接读取 NSWorkspace.frontmostApplication，不启子进程。
+///
+/// 前台是 Runba 自身时返回 `Ok(None)`，避免后续隐藏时误把焦点还给自身。
 fn capture_macos_focus() -> Result<Option<FocusTarget>, String> {
-    let output = run_tool(
-        "osascript",
-        &["-l", "JavaScript", "-e", MACOS_FOCUS_SCRIPT],
-        Duration::from_millis(1500),
-    )?;
-    let line = output.trim_matches(['\r', '\n']);
-    let (bundle_text, name_text) = line.split_once('\t').unwrap_or(("", line));
-    let bundle = bundle_text.trim();
-    let name = name_text.trim();
-    if bundle.is_empty() && name.is_empty() {
+    #[cfg(target_os = "macos")]
+    {
+        capture_macos_focus_macos()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS 焦点捕获仅在 macOS 主机可用".to_owned())
+    }
+}
+
+/// macOS 主机的 NSWorkspace 前台应用捕获实现；仅在 macOS 目标编译。
+#[cfg(target_os = "macos")]
+fn capture_macos_focus_macos() -> Result<Option<FocusTarget>, String> {
+    let _mtm =
+        MainThreadMarker::new().ok_or_else(|| "macOS 焦点捕获必须在主线程执行".to_owned())?;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let Some(app) = workspace.frontmostApplication() else {
+        return Err("macOS 没有返回前台应用信息".to_owned());
+    };
+    let bundle = app.bundleIdentifier().map(|value| value.to_string());
+    let name = app.localizedName().map(|value| value.to_string());
+    let bundle_text = bundle.as_deref().unwrap_or_default().trim();
+    let name_text = name.as_deref().unwrap_or_default().trim();
+    if bundle_text.is_empty() && name_text.is_empty() {
         return Err("macOS 没有返回前台应用信息".to_owned());
     }
-    let combined = format!("{} {}", bundle, name).to_ascii_lowercase();
+    let combined = format!("{bundle_text} {name_text}").to_ascii_lowercase();
     if combined.contains("runba") {
         return Ok(None);
     }
     Ok(Some(FocusTarget::MacOs {
-        bundle: (!bundle.is_empty()).then(|| bundle.to_owned()),
-        name: if name.is_empty() {
+        bundle: (!bundle_text.is_empty()).then(|| bundle_text.to_owned()),
+        name: if name_text.is_empty() {
             "应用".to_owned()
         } else {
-            name.to_owned()
+            name_text.to_owned()
         },
     }))
 }
 
-/// X11 前台窗口捕获：优先 xprop 读取 `_NET_ACTIVE_WINDOW`，缺少属性时退回 xdotool。
+/// 通过已运行的 NSRunningApplication 恢复 macOS 前台应用。
+///
+/// 先按 bundle identifier 精确匹配，再按本地化名称回退；激活是系统异步请求，
+/// 主线程不等待外部 `open` 子进程。`IgnoringOtherApps` 在 macOS 14 已弃用，
+/// 这里使用非弃用的 `ActivateAllWindows` 选项避免严格 clippy 失败。
+/// 共享 match 需要的可编译占位与 AppKit 实现分开，Linux 目标也能通过编译。
+fn restore_macos_focus(bundle: Option<&str>, name: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        restore_macos_focus_macos(bundle, name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bundle, name);
+        Err("macOS 焦点恢复仅在 macOS 主机可用".to_owned())
+    }
+}
+
+/// macOS 主机的 NSRunningApplication 焦点恢复实现；仅在 macOS 目标编译。
+#[cfg(target_os = "macos")]
+fn restore_macos_focus_macos(bundle: Option<&str>, name: &str) -> Result<(), String> {
+    let _mtm =
+        MainThreadMarker::new().ok_or_else(|| "macOS 恢复焦点必须在主线程执行".to_owned())?;
+    let bundle = bundle.map(str::trim).filter(|value| !value.is_empty());
+    let name = name.trim();
+    if bundle.is_none() && name.is_empty() {
+        return Err("macOS 焦点目标缺少应用包标识和名称".to_owned());
+    }
+    let workspace = NSWorkspace::sharedWorkspace();
+    let apps = workspace.runningApplications();
+    let count = apps.count();
+    if let Some(target_bundle) = bundle {
+        for index in 0..count {
+            let app = apps.objectAtIndex(index);
+            let app_bundle = app.bundleIdentifier().map(|value| value.to_string());
+            if app_bundle.as_deref() == Some(target_bundle) {
+                return activate_macos_app(&app);
+            }
+        }
+    }
+    if !name.is_empty() {
+        for index in 0..count {
+            let app = apps.objectAtIndex(index);
+            let app_name = app.localizedName().map(|value| value.to_string());
+            if app_name.as_deref().map(str::trim) == Some(name) {
+                return activate_macos_app(&app);
+            }
+        }
+    }
+    Err("无法恢复 macOS 前台应用（未找到运行中的目标应用）".to_owned())
+}
+
+/// 请求激活目标 NSRunningApplication，并把系统拒绝映射为可读降级原因。
+#[cfg(target_os = "macos")]
+fn activate_macos_app(app: &NSRunningApplication) -> Result<(), String> {
+    if app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows) {
+        Ok(())
+    } else {
+        Err("无法恢复 macOS 前台应用（激活请求被系统拒绝）".to_owned())
+    }
+}
+
+/// X11 前台窗口捕获：优先用 x11rb 读取 `_NET_ACTIVE_WINDOW`，失败时退回 xprop/xdotool。
 fn capture_x11_focus() -> Result<Option<FocusTarget>, String> {
     let mut errors = Vec::new();
+    match capture_x11_focus_native() {
+        Ok(result) => return Ok(result),
+        Err(error) => errors.push(format!("x11rb：{error}")),
+    }
     match run_tool(
         "xprop",
         &["-root", "_NET_ACTIVE_WINDOW"],
@@ -637,6 +833,132 @@ fn capture_x11_focus() -> Result<Option<FocusTarget>, String> {
     }
 }
 
+/// 用 x11rb 读取 X11 根窗口的 EWMH `_NET_ACTIVE_WINDOW` 属性，替代缺失的 xprop/xdotool。
+///
+/// 不开启子进程；窗口管理器未声明该属性或连接失败时返回 Err，由外部工具回退路径处理。
+#[cfg(target_os = "linux")]
+fn capture_x11_focus_native() -> Result<Option<FocusTarget>, String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto;
+
+    let (connection, screen_num) =
+        x11rb::connect(None).map_err(|error| format!("连接 X11 DISPLAY 失败：{error}"))?;
+    let root = connection
+        .setup()
+        .roots
+        .get(screen_num)
+        .map(|screen| screen.root)
+        .ok_or_else(|| "X11 setup 中没有对应的根窗口".to_owned())?;
+    let active_atom = xproto::intern_atom(&connection, true, b"_NET_ACTIVE_WINDOW")
+        .map_err(|error| format!("查询 _NET_ACTIVE_WINDOW atom 失败：{error}"))?
+        .reply()
+        .map_err(|error| format!("解析 _NET_ACTIVE_WINDOW atom 失败：{error}"))?
+        .atom;
+    if active_atom == x11rb::NONE {
+        return Err("窗口管理器未声明 _NET_ACTIVE_WINDOW".to_owned());
+    }
+    let reply = xproto::get_property(&connection, false, root, active_atom, x11rb::NONE, 0, 1)
+        .map_err(|error| format!("读取 _NET_ACTIVE_WINDOW 属性失败：{error}"))?
+        .reply()
+        .map_err(|error| format!("解析 _NET_ACTIVE_WINDOW 属性失败：{error}"))?;
+    let Some(window) = reply.value32().and_then(|mut values| values.next()) else {
+        return Err("X11 根窗口没有可读取的 _NET_ACTIVE_WINDOW 属性".to_owned());
+    };
+    if window == 0 {
+        return Ok(None);
+    }
+    Ok(Some(FocusTarget::X11 {
+        window_id: format!("0x{window:x}"),
+    }))
+}
+
+/// 非 Linux 目标的 x11rb 占位：x11rb 仅是 Linux 目标依赖，保持共享模块可编译。
+#[cfg(not(target_os = "linux"))]
+fn capture_x11_focus_native() -> Result<Option<FocusTarget>, String> {
+    Err("x11rb 原生 X11 焦点捕获仅在 Linux 目标可用".to_owned())
+}
+
+/// 用 x11rb 发送 EWMH `_NET_ACTIVE_WINDOW` ClientMessage 激活指定窗口。
+///
+/// 先检查根窗口 `_NET_SUPPORTED` 是否声明该协议，避免无窗口管理器的 Xvfb 静默吞消息；
+/// 失败时由调用方回退已有的 xdotool/wmctrl 命令路径。请求本身只包含 32 位窗口 ID、
+/// source indication=2（pager）与 CurrentTime，不依赖或猜测焦点窗口内容。
+#[cfg(target_os = "linux")]
+fn restore_x11_focus_native(window: u32) -> Result<(), String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{self, AtomEnum, ClientMessageEvent, EventMask};
+
+    let (connection, screen_num) =
+        x11rb::connect(None).map_err(|error| format!("连接 X11 DISPLAY 失败：{error}"))?;
+    let root = connection
+        .setup()
+        .roots
+        .get(screen_num)
+        .map(|screen| screen.root)
+        .ok_or_else(|| "X11 setup 中没有对应的根窗口".to_owned())?;
+    let active_atom = xproto::intern_atom(&connection, true, b"_NET_ACTIVE_WINDOW")
+        .map_err(|error| format!("查询 _NET_ACTIVE_WINDOW atom 失败：{error}"))?
+        .reply()
+        .map_err(|error| format!("解析 _NET_ACTIVE_WINDOW atom 失败：{error}"))?
+        .atom;
+    if active_atom == x11rb::NONE {
+        return Err("窗口管理器未声明 _NET_ACTIVE_WINDOW".to_owned());
+    }
+    let supported_atom = xproto::intern_atom(&connection, true, b"_NET_SUPPORTED")
+        .map_err(|error| format!("查询 _NET_SUPPORTED atom 失败：{error}"))?
+        .reply()
+        .map_err(|error| format!("解析 _NET_SUPPORTED atom 失败：{error}"))?
+        .atom;
+    if supported_atom == x11rb::NONE {
+        return Err("窗口管理器未声明 _NET_SUPPORTED".to_owned());
+    }
+    let supported = xproto::get_property(
+        &connection,
+        false,
+        root,
+        supported_atom,
+        u32::from(AtomEnum::ATOM),
+        0,
+        1024,
+    )
+    .map_err(|error| format!("读取 _NET_SUPPORTED 属性失败：{error}"))?
+    .reply()
+    .map_err(|error| format!("解析 _NET_SUPPORTED 属性失败：{error}"))?;
+    let supports_active = supported
+        .value32()
+        .is_some_and(|mut atoms| atoms.any(|atom| atom == active_atom));
+    if !supports_active {
+        return Err("窗口管理器未声明支持 _NET_ACTIVE_WINDOW".to_owned());
+    }
+
+    let event = ClientMessageEvent::new(
+        32,
+        root,
+        active_atom,
+        [window, 2, x11rb::CURRENT_TIME, 0, 0],
+    );
+    xproto::send_event(
+        &connection,
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .map_err(|error| format!("发送 _NET_ACTIVE_WINDOW 请求失败：{error}"))?
+    .check()
+    .map_err(|error| format!("X11 _NET_ACTIVE_WINDOW 请求被拒绝：{error}"))?;
+    connection
+        .flush()
+        .map_err(|error| format!("刷新 X11 连接失败：{error}"))?;
+    Ok(())
+}
+
+/// 非 Linux 目标的 x11rb 占位：保持恢复焦点共享分支可编译。
+#[cfg(not(target_os = "linux"))]
+fn restore_x11_focus_native(_window: u32) -> Result<(), String> {
+    Err("x11rb 原生 X11 焦点恢复仅在 Linux 目标可用".to_owned())
+}
+
 /// 解析 `xprop -root _NET_ACTIVE_WINDOW` 输出中的窗口 ID；`0x0` 返回 `None`。
 pub(crate) fn parse_xprop_active_window(output: &str) -> Option<String> {
     let marker = "window id #";
@@ -666,12 +988,15 @@ pub(crate) fn normalize_x11_window_id(token: &str) -> Option<String> {
 
 /// 校验 X11 窗口标识格式，避免把异常字符串传给 xdotool/wmctrl。
 fn valid_x11_window_id(window_id: &str) -> bool {
-    let Some(hex) = window_id.strip_prefix("0x") else {
-        return false;
-    };
-    !hex.is_empty()
-        && hex.chars().all(|character| character.is_ascii_hexdigit())
-        && normalize_x11_window_id(window_id).is_some()
+    x11_window_number(window_id).is_some()
+}
+
+/// 把 `0x...` 窗口标识转换为 X11 32 位 Window 类型；0、负数或超范围返回 `None`。
+fn x11_window_number(window_id: &str) -> Option<u32> {
+    let hex = window_id.strip_prefix("0x")?;
+    u32::from_str_radix(hex, 16)
+        .ok()
+        .filter(|value| *value != 0)
 }
 
 /// 探测 Wayland 会话是否公开 `GlobalShortcuts` Portal 接口（只读，不注册快捷键）。
@@ -720,39 +1045,6 @@ pub(crate) fn probe_wayland_portal() -> Result<bool, String> {
         }
     }
 }
-
-const MACOS_LAYOUT_SCRIPT: &str = r#"
-ObjC.import('AppKit');
-var screens = $.NSScreen.screens;
-var main = $.NSScreen.mainScreen;
-var mainFrame = main.frame;
-var mainH = mainFrame.size.height;
-var cursor = $.NSEvent.mouseLocation;
-var lines = [];
-lines.push('C\t' + cursor.x + '\t' + (mainH - cursor.y));
-var count = screens.count;
-for (var i = 0; i < count; i++) {
-  var s = screens.objectAtIndex(i);
-  var f = s.frame;
-  var v = s.visibleFrame;
-  var name = '';
-  try { name = String(ObjC.unwrap(s.localizedName) || ''); } catch (e) {}
-  name = name.replace(/[\t\r\n]/g, ' ');
-  var primary = (f.origin.x === mainFrame.origin.x && f.origin.y === mainFrame.origin.y && f.size.width === mainFrame.size.width && f.size.height === mainFrame.size.height) ? '1' : '0';
-  lines.push(['M', name, f.origin.x, mainH - (f.origin.y + f.size.height), f.size.width, f.size.height, v.origin.x, mainH - (v.origin.y + v.size.height), v.size.width, v.size.height, s.backingScaleFactor, primary].join('\t'));
-}
-lines.join('\n');
-"#;
-
-const MACOS_FOCUS_SCRIPT: &str = r#"
-ObjC.import('AppKit');
-var app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
-var bid = '';
-var name = '';
-try { bid = String(ObjC.unwrap(app.bundleIdentifier) || ''); } catch (e) {}
-try { name = String(ObjC.unwrap(app.localizedName) || ''); } catch (e) {}
-bid.replace(/[\t\r\n]/g, ' ') + '\t' + name.replace(/[\t\r\n]/g, ' ');
-"#;
 
 #[cfg(test)]
 mod tests {
@@ -872,5 +1164,7 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert!(valid_x11_window_id("0x3a00007"));
         assert!(!valid_x11_window_id("3a00007"));
         assert!(!valid_x11_window_id("0x0"));
+        assert_eq!(x11_window_number("0x3a00007"), Some(0x3a0_0007));
+        assert_eq!(x11_window_number("0x100000000"), None);
     }
 }

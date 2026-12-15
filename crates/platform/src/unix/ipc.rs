@@ -102,37 +102,10 @@ pub(crate) fn bind_listener(path: &Path, uid: u32) -> Result<(UnixListener, Sock
     Ok((listener, guard))
 }
 
-/// 从客户端连接读取一行受限请求；超长、非 UTF-8 或提前关闭均返回明确错误。
-pub(crate) fn read_request(stream: &mut UnixStream, max_bytes: usize) -> Result<String, String> {
-    let mut out = Vec::new();
-    let mut buffer = [0u8; 64];
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => {
-                for byte in &buffer[..read] {
-                    if *byte == b'\n' {
-                        return decode_request(out, max_bytes);
-                    }
-                    out.push(*byte);
-                    if out.len() > max_bytes {
-                        return Err(format!("请求超过 {max_bytes} 字节上限"));
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("读取请求失败：{error}")),
-        }
-    }
-    if out.is_empty() {
-        Err("连接在发送请求前关闭".to_owned())
-    } else {
-        decode_request(out, max_bytes)
-    }
-}
-
 /// 把原始字节解码为请求文本并去掉 CR；拒绝空行和控制字符以外的意外内容。
-fn decode_request(mut bytes: Vec<u8>, max_bytes: usize) -> Result<String, String> {
+///
+/// 供非阻塞会话状态机与测试复用，避免在主线程直接阻塞读取套接字。
+pub(crate) fn decode_request(mut bytes: Vec<u8>, max_bytes: usize) -> Result<String, String> {
     if bytes.len() > max_bytes {
         return Err(format!("请求超过 {max_bytes} 字节上限"));
     }
@@ -150,8 +123,8 @@ fn decode_request(mut bytes: Vec<u8>, max_bytes: usize) -> Result<String, String
     Ok(line)
 }
 
-/// 写入一行响应并立即 flush；响应文本中的换行会被替换为空格以保持单行协议。
-pub(crate) fn write_line(stream: &mut UnixStream, line: &str) -> io::Result<()> {
+/// 构造单行响应字节；换行折叠为空格，保证非阻塞分片写入仍维持一行协议。
+pub(crate) fn response_bytes(line: &str) -> Vec<u8> {
     let sanitized: String = line
         .trim_end_matches(['\r', '\n'])
         .chars()
@@ -163,9 +136,7 @@ pub(crate) fn write_line(stream: &mut UnixStream, line: &str) -> io::Result<()> 
             }
         })
         .collect();
-    let payload = format!("{sanitized}\n").into_bytes();
-    stream.write_all(&payload)?;
-    stream.flush()
+    format!("{sanitized}\n").into_bytes()
 }
 
 /// 构造统一错误响应行，调用方直接写入连接。

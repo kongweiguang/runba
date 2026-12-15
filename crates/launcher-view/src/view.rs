@@ -10,9 +10,10 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, AnyView, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, DragMoveEvent,
+    AnyElement, AnyView, App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, DragMoveEvent,
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, HoverListenerMode, Hsla, Image,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
@@ -29,8 +30,8 @@ use crate::icons::{
     BRAND_LOGO_SVG, cached_empty_art, cached_icon_image, custom_png_image, mono_svg,
 };
 use crate::model::{
-    BrandMenuAction, ItemMenuAction, LauncherContext, LauncherData, LauncherEvent, LauncherItem,
-    PanelState, SearchOutcome,
+    ActionFeedback, BrandMenuAction, FeedbackAction, FeedbackKind, ItemMenuAction, LauncherContext,
+    LauncherData, LauncherEvent, LauncherItem, PanelCompositionProbe, PanelState, SearchOutcome,
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, FIRST_NOTE_HEIGHT, GROUP_GAP,
@@ -62,14 +63,40 @@ pub const PANEL_TOPBAR_HEIGHT: f32 = 48.0;
 /// 嵌入式插件面板默认逻辑高度，受工作区最大高度约束。
 pub const PANEL_WINDOW_HEIGHT: f32 = 600.0;
 
+/// 真实绘制帧内容快照：在 GPUI 绘制阶段、D3D 帧提交前由视图回报。
+///
+/// P22 性能基准与真实帧可见性验收需要区分“后端状态已变”和“包含该内容的
+/// 帧已完成绘制”，同时不能把后台耗时冒充首帧。快照只带查询与计数，供隔离
+/// 测试匹配目标帧；观察器默认关闭，正常产品不安装也不增加绘制元素。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameInfo {
+    pub query: String,
+    pub result_count: usize,
+    pub match_count: usize,
+    pub instant: bool,
+    pub visible_items: usize,
+    pub groups: usize,
+    pub panel: bool,
+}
+
+/// 帧观察回调类型：由宿主显式安装，在绘制线程同步调用，不能阻塞或访问系统能力。
+pub type FrameObserver = Arc<dyn Fn(FrameInfo) + Send + Sync>;
+
+/// 嵌入面板焦点恢复回调类型；返回是否找到了可聚焦的真实面板 AppView。
+type PanelFocusRestorer = Arc<dyn Fn(&mut Window, &mut App) -> bool + 'static>;
+
 /// 启动器视图实体；宿主通过公开方法喂入真实数据，并订阅 `LauncherEvent` 执行动作。
 pub struct LauncherView {
     controller: LauncherController,
     focus_handle: FocusHandle,
     field_metrics: Rc<RefCell<FieldMetrics>>,
     drag_generation: u64,
+    feedback_generation: u64,
     panel: Option<PanelState>,
+    panel_focus_restorer: Option<PanelFocusRestorer>,
+    frame_observer: Option<FrameObserver>,
     _activation_subscription: Option<gpui_kit::Subscription>,
+    _focus_redirect_subscription: Option<gpui_kit::Subscription>,
 }
 
 impl EventEmitter<LauncherEvent> for LauncherView {}
@@ -82,25 +109,83 @@ impl LauncherView {
             focus_handle: cx.focus_handle(),
             field_metrics: Rc::new(RefCell::new(FieldMetrics::default())),
             drag_generation: 0,
+            feedback_generation: 0,
             panel: None,
+            panel_focus_restorer: None,
+            frame_observer: None,
             _activation_subscription: None,
+            _focus_redirect_subscription: None,
         }
     }
 
-    /// 附着窗口：把键盘焦点交给启动器输入框，并在窗口重新激活时恢复输入焦点。
+    /// 安装或移除真实绘制帧观察器。
     ///
-    /// 视图内部只有一个焦点句柄，菜单高亮通过状态绘制，不创建独立焦点句柄；
-    /// 因此关闭菜单或从宿主返回时不需要额外找回焦点，输入法上下文也不会被切换打断。
+    /// 仅在显式启用时向根节点追加无交互画布探针，在 GPUI 完成布局与绘制时
+    /// 同步回报当前帧的查询/结果计数；关闭时完全不创建该元素，保证生产窗口
+    /// 的布局、焦点与性能路径不变。
+    pub fn set_frame_observer(&mut self, observer: Option<FrameObserver>, cx: &mut Context<Self>) {
+        self.frame_observer = observer;
+        cx.notify();
+    }
+
+    /// 附着窗口：按当前模式把键盘焦点交给面板 AppView 或启动器输入框，并监听激活与焦点回落。
+    ///
+    /// 面板模式下适配器仍可能按 `focus_handle()` 把焦点还给启动器隐藏查询框；视图在
+    /// 该句柄收到焦点时立即通过面板恢复回调转交真实 AppView，并在重新激活/重新显示时
+    /// 只恢复当前输入目标。菜单高亮仍由状态绘制，不创建独立焦点句柄。
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
+        let _ = self.focus_active_target(window, cx);
         self._activation_subscription =
             Some(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    window.focus(&this.focus_handle, cx);
+                    let _ = this.focus_active_target(window, cx);
                     cx.notify();
                 }
             }));
+        let focus_handle = self.focus_handle.clone();
+        // 面板根节点也注册了同一个焦点句柄作为焦点路径锚点；AppView 聚焦时它已在
+        // focus path 中，必须用 on_focus 监听“该句柄自身成为最后焦点”，不能用
+        // on_focus_in（否则重显示后适配器重新聚焦启动器句柄会被误判为已在焦点内）。
+        self._focus_redirect_subscription =
+            Some(cx.on_focus(&focus_handle, window, |this, window, cx| {
+                if this.panel.is_some() {
+                    let _ = this.focus_active_target(window, cx);
+                }
+            }));
         cx.notify();
+    }
+
+    /// 为当前嵌入式面板绑定真实焦点恢复回调。
+    ///
+    /// 回调由宿主绑定到当前 PanelHost 的 AppView；窗口失焦再激活或隐藏后重新显示时，
+    /// 视图优先把焦点交回该目标，而不是写回隐藏的启动器查询框。hide_panel 时释放
+    /// 回调，避免旧面板实例在后续窗口激活中被误引用。
+    pub fn set_panel_focus_restorer(
+        &mut self,
+        restorer: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) {
+        self.panel_focus_restorer = Some(Arc::new(restorer));
+    }
+
+    /// 把焦点交给当前真实输入目标：面板模式恢复真实 AppView，否则聚焦启动器查询框。
+    ///
+    /// 返回 false 表示面板当前没有可聚焦的 AppView（加载/错误态）；此时不把焦点
+    /// 落回启动器查询句柄，也不允许启动器输入处理器修改保留的 query。供宿主与适配器
+    /// 在显示/重新激活窗口后统一调用。
+    pub fn focus_active_input(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.focus_active_target(window, cx)
+    }
+
+    /// 内部焦点分流：面板存在时只尝试恢复面板 AppView，绝不把输入交给隐藏查询框。
+    fn focus_active_target(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.panel.is_some() {
+            return self
+                .panel_focus_restorer
+                .as_ref()
+                .is_some_and(|restorer| restorer(window, cx));
+        }
+        window.focus(&self.focus_handle, cx);
+        true
     }
 
     /// 焦点句柄，供主窗口与 P05 适配器在显示窗口后重新聚焦输入框。
@@ -231,6 +316,94 @@ impl LauncherView {
         self.finish(cx);
     }
 
+    /// 应用宿主回填的动作反馈；成功/信息提示定时消退，错误保留到用户重试、关闭或下次输入。
+    pub fn apply_feedback(&mut self, feedback: ActionFeedback, cx: &mut Context<Self>) {
+        let timer_feedback = feedback.clone();
+        self.controller.show_feedback(feedback);
+        self.schedule_feedback_dismiss(&timer_feedback, cx);
+        self.finish(cx);
+    }
+
+    /// 应用粘贴成功结果：上下文与撤销反馈由状态机原子校验，过期/隐藏/重新键入后的响应整组丢弃。
+    pub fn apply_paste_success(
+        &mut self,
+        token: u64,
+        context: LauncherContext,
+        feedback: ActionFeedback,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let timer_feedback = feedback.clone();
+        let applied = self
+            .controller
+            .accept_paste_success(token, context, feedback);
+        if applied {
+            self.schedule_feedback_dismiss(&timer_feedback, cx);
+            self.finish(cx);
+        }
+        applied
+    }
+
+    /// 应用粘贴失败/空剪贴板反馈；仅在令牌匹配当前请求时显示，避免迟到错误遮住新输入。
+    pub fn apply_paste_failure(
+        &mut self,
+        token: u64,
+        feedback: ActionFeedback,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let applied = self.controller.accept_paste_failure(token, feedback);
+        if applied {
+            self.finish(cx);
+        }
+        applied
+    }
+
+    /// 窗口隐藏/失焦时取消待处理粘贴；已显示的上下文与查询保持不变，下一次显式粘贴重新建立请求。
+    pub fn cancel_pending_host_ui_actions(&mut self) {
+        self.controller.invalidate_pending_paste();
+    }
+
+    /// 为成功/信息反馈安排定时消退；调用方负责先把反馈写入状态机并递增代次。
+    fn schedule_feedback_dismiss(&mut self, feedback: &ActionFeedback, cx: &mut Context<Self>) {
+        let auto_dismiss = matches!(feedback.kind, FeedbackKind::Success | FeedbackKind::Info);
+        let delay_ms = if feedback.action.is_some() {
+            5000
+        } else {
+            3200
+        };
+        self.feedback_generation = self.feedback_generation.wrapping_add(1);
+        let generation = self.feedback_generation;
+        if !auto_dismiss {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(delay_ms))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.feedback_generation == generation && this.controller.feedback().is_some() {
+                    this.controller.dismiss_feedback();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 触发反馈条上的恢复动作（重试/撤销）；实际系统动作仍由控制器事件交回宿主执行。
+    pub fn activate_feedback_action(&mut self, cx: &mut Context<Self>) -> bool {
+        let activated = self.controller.activate_feedback_action();
+        self.feedback_generation = self.feedback_generation.wrapping_add(1);
+        self.finish(cx);
+        activated
+    }
+
+    /// 关闭当前反馈条并取消其定时消退代次。
+    pub fn dismiss_feedback(&mut self, cx: &mut Context<Self>) {
+        self.controller.dismiss_feedback();
+        self.feedback_generation = self.feedback_generation.wrapping_add(1);
+        self.finish(cx);
+    }
+
     /// 同步“有可用更新”提示点，显示在品牌按钮和菜单中。
     pub fn set_update_available(&mut self, available: bool, cx: &mut Context<Self>) {
         self.controller.set_update_available(available);
@@ -258,12 +431,26 @@ impl LauncherView {
             title: title.into(),
             subtitle,
             view,
+            composition_probe: None,
         });
+        // 新面板尚未绑定真实焦点回调；避免沿用上一个面板的实体引用。
+        self.panel_focus_restorer = None;
         cx.notify();
+    }
+
+    /// 为当前嵌入面板绑定真实输入法组合状态探针。
+    ///
+    /// 宿主在打开 NSH 面板后直接查询真实 AppView 的标记区；探针随 PanelState
+    /// 在 hide_panel 时释放，避免旧面板实例被后续 Esc 判断错误引用。
+    pub fn set_panel_composition_probe(&mut self, probe: PanelCompositionProbe) {
+        if let Some(panel) = &mut self.panel {
+            panel.composition_probe = Some(probe);
+        }
     }
 
     /// 关闭嵌入式面板，回到启动器原有查询/选中/展开/滚动状态。
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        self.panel_focus_restorer = None;
         if self.panel.take().is_some() {
             cx.notify();
         }
@@ -370,21 +557,63 @@ impl LauncherView {
         }
     }
 
-    /// 键盘事件入口：面板模式下只截获 Esc 返回，其余按键留给面板内嵌视图处理，
-    /// 避免插件输入被启动器查询状态机误消费。
+    /// 判断当前按键是否应作为面板返回键处理。
+    ///
+    /// 只接受无修饰键的普通 Esc；`prefer_character_input` 或宿主探针报告真实
+    /// 嵌入式 AppView 正处于 IME 组合态时放行给平台输入法与内嵌视图处理，避免
+    /// 用启动器查询框 controller 的状态代替面板输入上下文而误关面板。
+    fn panel_escape_requested(
+        &self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(panel) = &self.panel else {
+            return false;
+        };
+        let modifiers = event.keystroke.modifiers;
+        let plain_escape = event.keystroke.key == "escape"
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.platform;
+        if !plain_escape || event.prefer_character_input {
+            return false;
+        }
+        if let Some(probe) = &panel.composition_probe
+            && probe(window, cx)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// 面板捕获阶段统一处理 Esc 返回。
+    ///
+    /// 内嵌 NSH AppView 聚焦时会在冒泡阶段消费 Escape 并停止传播或令输入框失焦，
+    /// 启动器根节点收不到事件；在宿主根节点捕获阶段先收口为唯一的面板返回事件，
+    /// 随后由宿主关闭面板并恢复启动器焦点。输入法优先由真实 AppView 组合态探针
+    /// 守卫保证：组合输入中的 Esc 放行给内嵌视图与输入法，不由宿主拦截。
+    fn on_panel_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.panel_escape_requested(event, window, cx) {
+            return;
+        }
+        cx.emit(LauncherEvent::PanelBackRequested);
+        cx.stop_propagation();
+        window.prevent_default();
+        window.invalidate_character_coordinates();
+    }
+
+    /// 键盘事件入口：面板模式下不消费任何按键，避免插件输入被启动器查询状态机
+    /// 误消费；面板 Esc 只由根节点捕获阶段处理，组合态放行后即使冒泡到根节点也
+    /// 不会在这里二次关闭面板。
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.panel.is_some() {
-            let modifiers = event.keystroke.modifiers;
-            if event.keystroke.key == "escape"
-                && !modifiers.control
-                && !modifiers.alt
-                && !modifiers.shift
-                && !modifiers.platform
-            {
-                cx.emit(LauncherEvent::PanelBackRequested);
-                cx.stop_propagation();
-                window.invalidate_character_coordinates();
-            }
             return;
         }
         let modifiers = event.keystroke.modifiers;
@@ -507,6 +736,9 @@ impl LauncherView {
 
 impl EntityInputHandler for LauncherView {
     /// 读取 UTF-16 范围文本并回填实际范围；平台用它同步输入法上下文。
+    ///
+    /// 面板模式下真实输入上下文属于内嵌 AppView，启动器不再向平台暴露查询框文本，
+    /// 避免焦点过渡帧把隐藏的启动器查询重新注册为 IME 客户端。
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -514,6 +746,9 @@ impl EntityInputHandler for LauncherView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.panel.is_some() {
+            return None;
+        }
         let (text, adjusted) = self.controller.ime_text_for_range(range_utf16);
         *adjusted_range = Some(adjusted);
         Some(text)
@@ -526,23 +761,32 @@ impl EntityInputHandler for LauncherView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.panel.is_some() {
+            return None;
+        }
         Some(UTF16Selection {
             range: self.controller.ime_selected_range(),
             reversed: false,
         })
     }
 
-    /// 当前输入法组合区（UTF-16）；无组合时为 None。
+    /// 当前输入法组合区（UTF-16）；无组合或面板模式下为 None。
     fn marked_text_range(
         &self,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.panel.is_some() {
+            return None;
+        }
         self.controller.ime_marked_range()
     }
 
     /// 结束组合并保留现有文本；若原来处于组合中则按最终文本通知宿主搜索。
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            return;
+        }
         if self.controller.ime_unmark() {
             window.invalidate_character_coordinates();
             self.finish(cx);
@@ -552,10 +796,10 @@ impl EntityInputHandler for LauncherView {
     /// 提交文本：真实 Windows 的 WM_CHAR、输入法 GCS_RESULTSTR 与合成按键都汇聚到这里。
     ///
     /// 视图从不读取系统剪贴板，因此覆盖默认 `paste` 实现为空操作；粘贴内容由宿主在收到
-    /// `PasteRequested` 后通过受控通道读取并调用 `set_context` 提供。
+    /// `PasteRequested` 后通过受控通道读取，并由主线程驱动投递到 `set_context`。
     fn paste(&mut self, _item: ClipboardItem, _window: &mut Window, _cx: &mut Context<Self>) {}
 
-    /// 提交文本到当前组合区/选区，并触发查询变更事件。
+    /// 提交文本到当前组合区/选区，并触发查询变更事件；面板模式下拒绝写入保留查询。
     fn replace_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -563,6 +807,9 @@ impl EntityInputHandler for LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.panel.is_some() {
+            return;
+        }
         if self.controller.ime_replace_text(range_utf16, new_text) {
             window.invalidate_character_coordinates();
             self.finish(cx);
@@ -570,6 +817,7 @@ impl EntityInputHandler for LauncherView {
     }
 
     /// 更新输入法预编辑文本；组合期间不发送查询事件，提交或取消后再统一触发。
+    /// 面板模式下真实组合属于内嵌 AppView，启动器忽略平台误投递的预编辑事件。
     fn replace_and_mark_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -578,6 +826,9 @@ impl EntityInputHandler for LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.panel.is_some() {
+            return;
+        }
         if self
             .controller
             .ime_replace_and_mark(range_utf16, new_text, new_selected_range_utf16)
@@ -597,6 +848,9 @@ impl EntityInputHandler for LauncherView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.panel.is_some() {
+            return None;
+        }
         let metrics = self.field_metrics.borrow();
         if metrics.height <= 0.0 {
             return Some(Bounds::new(element_bounds.origin, size(px(1.0), px(24.0))));
@@ -617,23 +871,31 @@ impl EntityInputHandler for LauncherView {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.panel.is_some() {
+            return None;
+        }
         let byte = self.byte_for_window_x(window, point.x.as_f32())?;
         Some(utf16_from_byte(self.controller.query(), byte))
     }
 
-    /// 只有输入框真正持有焦点且没有弹出菜单时才接受文本输入，避免菜单期间的 WM_CHAR 改写查询。
+    /// 只有未打开面板、输入框真正持有焦点且没有弹出菜单时才接受文本输入，
+    /// 避免面板失焦再激活/重显示过渡期间 WM_CHAR 写入启动器保留查询。
     fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.focus_handle.is_focused(window)
+        self.panel.is_none()
+            && self.focus_handle.is_focused(window)
             && self.controller.brand_menu().is_none()
             && self.controller.action_menu().is_none()
     }
 
-    /// 报告文档长度，供部分平台判断输入焦点是否具有可编辑文本。
+    /// 报告文档长度，供部分平台判断输入焦点是否具有可编辑文本；面板模式返回 None。
     fn text_length_utf16(
         &mut self,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.panel.is_some() {
+            return None;
+        }
         Some(self.controller.ime_text_length())
     }
 }
@@ -668,10 +930,30 @@ impl Render for LauncherView {
                 window.resize(target);
             }
         }
+        // 帧快照与 build_groups 使用同一查询和结果；只有安装观察器的基准/验收
+        // 才计算，避免正常路径多复制字符串。
+        let frame_info = self.frame_observer.as_ref().map(|_| {
+            let query = self.controller.query().trim();
+            let search = self
+                .controller
+                .data()
+                .search
+                .as_ref()
+                .filter(|outcome| outcome.query == query);
+            FrameInfo {
+                query: query.to_owned(),
+                result_count: search.map_or(0, |outcome| outcome.results.len()),
+                match_count: search.map_or(0, |outcome| outcome.matches.len()),
+                instant: search.is_some_and(|outcome| outcome.instant.is_some()),
+                visible_items: groups.iter().map(|group| group.items.len()).sum(),
+                groups: groups.len(),
+                panel: self.panel.is_some(),
+            }
+        });
         if self.panel.is_some() {
-            self.build_panel_root(theme, cx)
+            self.build_panel_root(theme, frame_info, cx)
         } else {
-            self.build_root(layout, groups, theme, cx)
+            self.build_root(layout, groups, theme, frame_info, cx)
         }
     }
 }
@@ -687,6 +969,7 @@ impl LauncherView {
         layout: LauncherLayout,
         groups: Vec<GroupRender>,
         theme: ThemePalette,
+        frame_info: Option<FrameInfo>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut children: Vec<AnyElement> = Vec::new();
@@ -702,7 +985,12 @@ impl LauncherView {
         // 3. 内容视口：固定高度、裁剪与自绘滚动条；内部内容按滚动偏移上移。
         children.push(self.build_content_viewport(&layout, &groups, theme, cx));
 
-        // 4. 拖入悬停提示层。
+        // 4. 动作反馈浮层：固定底部绘制，不改变内容区高度与网格坐标。
+        if let Some(feedback) = self.controller.feedback() {
+            children.push(self.build_feedback_toast(feedback, theme, cx));
+        }
+
+        // 5. 拖入悬停提示层。
         if self.controller.is_drag_hover() {
             children.push(
                 div()
@@ -731,7 +1019,7 @@ impl LauncherView {
             );
         }
 
-        // 5. 菜单浮层：先铺全窗透明遮罩关闭菜单，再绘制菜单本体（后绘制者接收命中）。
+        // 6. 菜单浮层：先铺全窗透明遮罩关闭菜单，再绘制菜单本体（后绘制者接收命中）。
         if let Some(menu) = self.controller.brand_menu() {
             let entries = self.controller.brand_menu_entries();
             let placement = self.controller.brand_menu_placement();
@@ -758,6 +1046,10 @@ impl LauncherView {
                 theme,
                 cx,
             ));
+        }
+
+        if let (Some(observer), Some(info)) = (&self.frame_observer, frame_info) {
+            children.push(self.build_frame_probe(observer.clone(), info));
         }
 
         div()
@@ -799,11 +1091,33 @@ impl LauncherView {
             .into_any_element()
     }
 
+    /// 构造无交互帧探针：绘制阶段（present 之前）同步通知观察器并携带帧内容快照。
+    ///
+    /// 使用覆盖全窗的绝对定位层但不注册鼠标/键盘监听，因此不参与命中测试；
+    /// 画布自身不绘制像素，只把真实 GPUI 帧完成信号回传给隔离基准。
+    fn build_frame_probe(&self, observer: FrameObserver, info: FrameInfo) -> AnyElement {
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .child(canvas(
+                |_bounds, _window, _cx| {},
+                move |_bounds, _state, _window, _cx| observer(info.clone()),
+            ))
+            .into_any_element()
+    }
+
     /// 面板外壳：顶栏提供返回、插件标题与关闭，下方嵌入真实插件视图。
     ///
     /// 根节点不在面板模式下抢占鼠标/键盘焦点，避免内嵌 NSH AppView 输入被启动器
     /// 输入框偷走；返回动作统一交给宿主清理实例并恢复启动器焦点。
-    fn build_panel_root(&self, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn build_panel_root(
+        &self,
+        theme: ThemePalette,
+        frame_info: Option<FrameInfo>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(panel) = &self.panel else {
             return div().into_any_element();
         };
@@ -857,7 +1171,7 @@ impl LauncherView {
             );
         }
         let panel_view = panel.view.clone();
-        div()
+        let mut root = div()
             .id("runba-panel-root")
             .size_full()
             .relative()
@@ -870,6 +1184,11 @@ impl LauncherView {
             .bg(theme.win_bottom)
             .font(ui_font(450.0))
             .text_color(theme.text)
+            // 根节点不主动夺取焦点；注册启动器焦点句柄作为面板模式焦点回落锚点，
+            // 保证适配器短暂聚焦或面板加载态下 Esc 捕获仍可达，输入处理器由面板
+            // 模式守卫拒绝改写查询。
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::on_panel_capture_key_down))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 div()
@@ -893,8 +1212,11 @@ impl LauncherView {
                     .w_full()
                     .overflow_hidden()
                     .child(panel_view),
-            )
-            .into_any_element()
+            );
+        if let (Some(observer), Some(info)) = (&self.frame_observer, frame_info) {
+            root = root.child(self.build_frame_probe(observer.clone(), info));
+        }
+        root.into_any_element()
     }
 
     /// 顶部输入区：输入画布、清除按钮与圆形品牌入口，左右内距与原型一致。
@@ -1723,6 +2045,131 @@ impl LauncherView {
             }),
         )
         .into_any_element()
+    }
+
+    /// 动作反馈浮层：显示复制/粘贴/快捷键入口的结果、原因与可点击恢复动作。
+    fn build_feedback_toast(
+        &self,
+        feedback: &ActionFeedback,
+        theme: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scale = self.controller.font_scale();
+        let (icon, accent, border) = match feedback.kind {
+            FeedbackKind::Info => ("info", theme.accent, theme.accent_line),
+            FeedbackKind::Success => ("check", theme.success, theme.line_strong),
+            FeedbackKind::Warning => ("warning", theme.warning, theme.danger_border),
+            FeedbackKind::Error => ("warning", theme.danger, theme.danger_border),
+        };
+        let action_label = feedback.action.map(|action| match action {
+            FeedbackAction::RetryCopy
+            | FeedbackAction::RetryPaste
+            | FeedbackAction::RetryShortcut => "重试",
+            FeedbackAction::UndoPaste => "撤销",
+        });
+        let mut card = div()
+            .id("runba-feedback")
+            .occlude()
+            .max_w(px(620.0))
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(11.0))
+            .border_1()
+            .border_color(border)
+            .bg(theme.toast_bg)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(10.0), rgba(0x00000040).into())
+                    .blur_radius(px(28.0))
+                    .spread_radius(px(-10.0)),
+            ])
+            .child(mono_icon(icon, 16.0, accent));
+        let mut body = div()
+            .min_w(px(0.0))
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .font(ui_font(590.0))
+                    .text_size(px(12.0 * scale))
+                    .text_color(theme.text)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(feedback.title.clone()),
+            );
+        if let Some(detail) = feedback
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+        {
+            body = body.child(
+                div()
+                    .font(ui_font(430.0))
+                    .text_size(px(11.0 * scale))
+                    .text_color(theme.muted)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(detail.to_owned()),
+            );
+        }
+        card = card.child(body);
+        if let Some(label) = action_label {
+            card = card.child(
+                div()
+                    .id("feedback-action")
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .bg(theme.card_strong)
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .font(ui_font(560.0))
+                    .text_size(px(11.0 * scale))
+                    .text_color(theme.text)
+                    .hover(move |style| style.bg(theme.hover))
+                    .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                        this.activate_feedback_action(cx);
+                    }))
+                    .child(label),
+            );
+        }
+        card = card.child(
+            div()
+                .id("feedback-close")
+                .flex_none()
+                .size(px(24.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.hover))
+                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                    this.dismiss_feedback(cx);
+                }))
+                .child(mono_icon("close", 11.0, theme.muted)),
+        );
+        div()
+            .absolute()
+            .left(px(12.0))
+            .right(px(12.0))
+            .bottom(px(12.0))
+            .flex()
+            .justify_center()
+            .child(card)
+            .into_any_element()
     }
 
     /// 启动失败提示卡：原因、实际失败项、重试、重新扫描与查看诊断就地呈现。
