@@ -23,12 +23,12 @@
   },
   "fixtureArtifacts": {
     "v1_0_0": {
-      "appimageSha256": "8f0af4d1bb2b034ca007e9c35bd522c333d5abb0a79000e2b2d1051d328690a0",
-      "debSha256": "33a032110007a700091ed810ca849dd69581564f8475942e6dc91c7d7421b9ba"
+      "appimageSha256": "4c3a53bfdd304c91b644caa48bc263110bdde2dd13421dba7ff7cb3540599749",
+      "debSha256": "05d0db5cfc57e3e5f59c035b4c27770935b986599120a8101e582d8b84746634"
     },
     "v1_0_1": {
-      "appimageSha256": "de0ec0880098b3f6de3175c839488d79666000abbe2e15f2dc8a195c2c91d71a",
-      "debSha256": "e6fa0e2910384678c0b858fbe78216a77ec12357f453b35f03f4d6fcb5c1f9fe"
+      "appimageSha256": "3238e9f269dc4b176283499232091d5e77246b6dc795fccf8a85ab7548adbbbe",
+      "debSha256": "630ee504bfcc06b1d65758272dba136dae93733c43688e668a95e339267f2930"
     }
   },
   "checks": [
@@ -40,7 +40,7 @@
     {
       "id": "fixture_v100",
       "status": "PASS",
-      "detail": "合成 C ELF 夹具 x86-64： runba=b41c382c6e4f66d328329184cfb0598cfcf554ff3c166c6c99c10e01841bcf6c runba-plugin-host=a93b91d13e19d813fc9d4d13b57c13f4ed9ae484f24512653a15fa95243748ff runba-script-worker=a93b91d13e19d813fc9d4d13b57c13f4ed9ae484f24512653a15fa95243748ff"
+      "detail": "合成 C ELF 夹具 x86-64： runba=0001f48158304b037bae30a6a357ffd4b66b158e01e6321ec17c6678c7c4b0cf runba-plugin-host=e73eeef222b51609b7712aab3a89fde763debcc843d2b00452541c780ca71d90 runba-script-worker=e73eeef222b51609b7712aab3a89fde763debcc843d2b00452541c780ca71d90"
     },
     {
       "id": "tool_cache",
@@ -65,12 +65,12 @@
     {
       "id": "package_v1_ok",
       "status": "PASS",
-      "detail": "Exit 0，日志 /tmp/runba-p24g-test-M11EWY/logs/package_v1_ok.log，打包临时目录已清理"
+      "detail": "Exit 0，日志 /tmp/runba-p24g-test-QpmIo7/logs/package_v1_ok.log，打包临时目录已清理"
     },
     {
       "id": "artifacts_v1",
       "status": "PASS",
-      "detail": "5 个文件齐全且 sha256sum -c 通过：AppImage=8f0af4d1bb2b034ca007e9c35bd522c333d5abb0a79000e2b2d1051d328690a0 DEB=33a032110007a700091ed810ca849dd69581564f8475942e6dc91c7d7421b9ba"
+      "detail": "5 个文件齐全且 sha256sum -c 通过：AppImage=4c3a53bfdd304c91b644caa48bc263110bdde2dd13421dba7ff7cb3540599749 DEB=05d0db5cfc57e3e5f59c035b4c27770935b986599120a8101e582d8b84746634"
     },
     {
       "id": "appimage_v1",
@@ -85,7 +85,7 @@
     {
       "id": "maintainer_scripts",
       "status": "PASS",
-      "detail": "postinst configure / postrm remove 在 DPKG_ROOT=/tmp/runba-p24g-test-M11EWY/deb-v1-root 下退出 0，隔离 HOME 无文件写入"
+      "detail": "postinst configure / postrm remove 在 DPKG_ROOT=/tmp/runba-p24g-test-QpmIo7/deb-v1-root 下退出 0，隔离 HOME 无文件写入"
     },
     {
       "id": "publish_cleanup",
@@ -95,12 +95,12 @@
     {
       "id": "package_v2_ok",
       "status": "PASS",
-      "detail": "Exit 0，日志 /tmp/runba-p24g-test-M11EWY/logs/package_v2_ok.log，打包临时目录已清理"
+      "detail": "Exit 0，日志 /tmp/runba-p24g-test-QpmIo7/logs/package_v2_ok.log，打包临时目录已清理"
     },
     {
       "id": "artifacts_v2",
       "status": "PASS",
-      "detail": "5 个文件齐全且 sha256sum -c 通过：AppImage=de0ec0880098b3f6de3175c839488d79666000abbe2e15f2dc8a195c2c91d71a DEB=e6fa0e2910384678c0b858fbe78216a77ec12357f453b35f03f4d6fcb5c1f9fe"
+      "detail": "5 个文件齐全且 sha256sum -c 通过：AppImage=3238e9f269dc4b176283499232091d5e77246b6dc795fccf8a85ab7548adbbbe DEB=630ee504bfcc06b1d65758272dba136dae93733c43688e668a95e339267f2930"
     },
     {
       "id": "appimage_v2",

@@ -1,11 +1,13 @@
 {
-  "task": "P24g3 Linux real package verification (WSL Ubuntu-22.04 x64)",
+  "task": "P25g4 Linux real package verification (P25l5 artifacts, WSL Ubuntu-22.04 x64)",
   "rework": [
+    "P25g4 repack P25l5 artifacts",
+    "P25a Linux .runba MIME association",
     "P24r-6 grouped publish rollback",
     "P24r-7 strict tool digest validation",
     "P24r-8 mid-upgrade failure and recovery"
   ],
-  "baselineWarning": "Built from P23l2 baseline Release binaries; repackage from final validated binaries before release.",
+  "baselineWarning": "Built from P25l5 artifacts snapshot in /var/tmp/runba-p25g4-stage; local unsigned packages; rebuild and reverify if artifacts change.",
   "fixtureOnly": false,
   "realReleasePackaged": true,
   "publishTransaction": "packaging/linux/publish-release.sh backs up old five files, verifies manifest hashes, rolls back on mid-publish failure, and recovers interrupted uncommitted transactions on next run; SIGKILL/power-loss consistency is only restored on next invocation, not filesystem-atomic.",
@@ -16,30 +18,30 @@
   "artifacts": [
     {
       "name": "Runba-1.0.0-linux-x64.AppImage",
-      "sha256": "c85b89392d41fd9081adb9f71ae2ba7bfd6a718a84e260e6062887f2a9acea6a",
-      "bytes": 49531384
+      "sha256": "22b8f81cdfac19d92465049892ed5fbb03450f8fc358048587625fe3f4149d97",
+      "bytes": 50612728
     },
     {
       "name": "Runba-1.0.0-linux-x64.deb",
-      "sha256": "d76d5b456ff552eaa7620886bffe0412c1523f8be545c80c30c7cf0362ced9bd",
-      "bytes": 40316882
+      "sha256": "20871af1cdbfcde71fcdf98a64bbd2cbe50d34f9ccce1f243bcd5dd26f8a75f7",
+      "bytes": 40892418
     }
   ],
   "baselineBinaries": [
     {
       "name": "runba",
-      "sha256": "579e086f728b7bb83066ced071b02e7cd499aa40f35f9daa5d74b7f2e610936a",
-      "bytes": 140010768
+      "sha256": "1b8f60714e9fd7698a1d9a9e7a04a2a2b8b34e791eac2b1a11be79730265a9ad",
+      "bytes": 143566920
     },
     {
       "name": "runba-plugin-host",
-      "sha256": "19239c2aa2bdbcf054293e06908a0cd9b80cd0dad34cfdb220e9c98e82f37ab5",
-      "bytes": 17904056
+      "sha256": "10d9973ab56d3e8d794e4c6c143bf02614923d13ee74cd1ce9a5a95a9abead22",
+      "bytes": 17910944
     },
     {
       "name": "runba-script-worker",
-      "sha256": "c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed",
-      "bytes": 2460632
+      "sha256": "80ab4764375ede35858b90b6916b88e144a8ce15f26fec03a301c2eaa520428b",
+      "bytes": 2460672
     }
   ],
   "debMetadata": {
@@ -47,12 +49,12 @@
     "Version": "1.0.0",
     "Architecture": "amd64",
     "Depends": "libc6 (>= 2.35), libgcc-s1 (>= 4.2), libxcb1 (>= 1.12), libxkbcommon-x11-0 (>= 0.5.0), libxkbcommon0 (>= 0.5.0)",
-    "Recommends": "libgl1, libegl1, libwayland-client0, libx11-6, xdg-utils, fonts-noto-cjk"
+    "Recommends": "libgl1, libegl1, libwayland-client0, libx11-6, xdg-utils, shared-mime-info, fonts-noto-cjk"
   },
   "dynamicDeps": {
     "deb": {
       "runba": {
-        "sha256": "579e086f728b7bb83066ced071b02e7cd499aa40f35f9daa5d74b7f2e610936a",
+        "sha256": "1b8f60714e9fd7698a1d9a9e7a04a2a2b8b34e791eac2b1a11be79730265a9ad",
         "libs": [
           "libXau.so.6",
           "libXdmcp.so.6",
@@ -68,14 +70,14 @@
         ]
       },
       "runba-plugin-host": {
-        "sha256": "19239c2aa2bdbcf054293e06908a0cd9b80cd0dad34cfdb220e9c98e82f37ab5",
+        "sha256": "10d9973ab56d3e8d794e4c6c143bf02614923d13ee74cd1ce9a5a95a9abead22",
         "libs": [
           "libc.so.6",
           "libgcc_s.so.1"
         ]
       },
       "runba-script-worker": {
-        "sha256": "c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed",
+        "sha256": "80ab4764375ede35858b90b6916b88e144a8ce15f26fec03a301c2eaa520428b",
         "libs": [
           "libc.so.6",
           "libgcc_s.so.1",
@@ -85,7 +87,7 @@
     },
     "appimage": {
       "runba": {
-        "sha256": "579e086f728b7bb83066ced071b02e7cd499aa40f35f9daa5d74b7f2e610936a",
+        "sha256": "1b8f60714e9fd7698a1d9a9e7a04a2a2b8b34e791eac2b1a11be79730265a9ad",
         "libs": [
           "libXau.so.6",
           "libXdmcp.so.6",
@@ -101,14 +103,14 @@
         ]
       },
       "runba-plugin-host": {
-        "sha256": "19239c2aa2bdbcf054293e06908a0cd9b80cd0dad34cfdb220e9c98e82f37ab5",
+        "sha256": "10d9973ab56d3e8d794e4c6c143bf02614923d13ee74cd1ce9a5a95a9abead22",
         "libs": [
           "libc.so.6",
           "libgcc_s.so.1"
         ]
       },
       "runba-script-worker": {
-        "sha256": "c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed",
+        "sha256": "80ab4764375ede35858b90b6916b88e144a8ce15f26fec03a301c2eaa520428b",
         "libs": [
           "libc.so.6",
           "libgcc_s.so.1",
@@ -709,19 +711,19 @@
   },
   "freshInstallZeroPlugins": {
     "appimage": {
-      "env": "/tmp/runba-p24g2-verify-sQtCL8/fresh-appimage",
-      "binary": "/tmp/runba-p24g2-verify-sQtCL8/appimage-extract/squashfs-root/AppRun",
+      "env": "/tmp/runba-p24g2-verify-SwSiTP/fresh-appimage",
+      "binary": "/tmp/runba-p24g2-verify-SwSiTP/appimage-extract/squashfs-root/AppRun",
       "profile": "p24g2-appimage",
-      "log_exit": "Runba 1.0.0 会话已有序退出（profile=p24g2-appimage，pid=2569，平台=linux，清理=true）。",
+      "log_exit": "Runba 1.0.0 会话已有序退出（profile=p24g2-appimage，pid=6006，平台=linux，清理=true）。",
       "plugin_dir_entries": "0",
       "plugin_packages": "0",
       "db_namespaces": "namespaces=app"
     },
     "deb-installed": {
-      "env": "/tmp/runba-p24g2-verify-sQtCL8/fresh-deb",
-      "binary": "/tmp/runba-p24g2-verify-sQtCL8/dpkg-root/usr/bin/runba",
+      "env": "/tmp/runba-p24g2-verify-SwSiTP/fresh-deb",
+      "binary": "/tmp/runba-p24g2-verify-SwSiTP/dpkg-root/usr/bin/runba",
       "profile": "p24g2-deb-installed",
-      "log_exit": "Runba 1.0.0 会话已有序退出（profile=p24g2-deb-installed，pid=2712，平台=linux，清理=true）。",
+      "log_exit": "Runba 1.0.0 会话已有序退出（profile=p24g2-deb-installed，pid=6173，平台=linux，清理=true）。",
       "plugin_dir_entries": "0",
       "plugin_packages": "0",
       "db_namespaces": "namespaces=app"
@@ -767,33 +769,36 @@
     },
     "userDataFiles": 9,
     "userDataSnapshotSha256": {
-      "before": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
-      "afterUpgrade": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
-      "afterPartialUnpackReject": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
-      "afterMidUpgradeFault": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
-      "afterRecovery": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
-      "afterTruncatedReject": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c",
-      "afterPurge": "ce524a0118675c20c35345079eb21139ea08753053c86c049305875aa792b91c"
+      "before": "9c304ed84007bddc8f8763b96aaccb2f9e10a41c7cc0ea6794c554e59f66b07e",
+      "afterUpgrade": "9c304ed84007bddc8f8763b96aaccb2f9e10a41c7cc0ea6794c554e59f66b07e",
+      "afterPartialUnpackReject": "9c304ed84007bddc8f8763b96aaccb2f9e10a41c7cc0ea6794c554e59f66b07e",
+      "afterMidUpgradeFault": "9c304ed84007bddc8f8763b96aaccb2f9e10a41c7cc0ea6794c554e59f66b07e",
+      "afterRecovery": "9c304ed84007bddc8f8763b96aaccb2f9e10a41c7cc0ea6794c554e59f66b07e",
+      "afterTruncatedReject": "9c304ed84007bddc8f8763b96aaccb2f9e10a41c7cc0ea6794c554e59f66b07e",
+      "afterPurge": "9c304ed84007bddc8f8763b96aaccb2f9e10a41c7cc0ea6794c554e59f66b07e"
     },
     "shimAudit": {
-      "lines": "10",
+      "lines": "13",
       "update-desktop-database": "5",
       "gtk-update-icon-cache": "5",
-      "shimLines": "10"
+      "update-mime-database": "3",
+      "shimLines": "13"
     },
-    "shimLogLines": 10,
+    "shimLogLines": 13,
     "systemTouchpointsUnchanged": true,
     "systemBefore": [
-      "/var/lib/dpkg/status|present|1796521251|1274411|bb5f7f864545a0fc88244af74f45c79f20b1508338b451894a35e61b44a87ced",
-      "/var/log/dpkg.log|present|1796521251|61183|a865173e92fa3f28a30cb9cf85c9c2b50411509a49db7e53ff5fe0a1f17250d6",
-      "/usr/share/applications/mimeinfo.cache|present|1795937940|497|de4d2e22d58a81ae5959f047c395379a87d4c0a12ab24ced2fa18ecb4076db36",
-      "/usr/share/icons/hicolor/icon-theme.cache|present|1795937940|624|eeaafaa9903c3f9be86adab48b48b285806cb0eae65c4d35a877793ca3eb4a5e"
+      "/var/lib/dpkg/status|present|1797297470|1274527|366fdb0c9193a27eb6c1efd7641e3b5f673368874f890187fd6ae0450f3a2968",
+      "/var/log/dpkg.log|present|1797297470|141242|b4bbce7ddce1b62e95efee804d0aa46c0be7711501d5d6047f7fb8998b663ecc",
+      "/usr/share/applications/mimeinfo.cache|present|1797297394|497|de4d2e22d58a81ae5959f047c395379a87d4c0a12ab24ced2fa18ecb4076db36",
+      "/usr/share/icons/hicolor/icon-theme.cache|present|1795937940|624|eeaafaa9903c3f9be86adab48b48b285806cb0eae65c4d35a877793ca3eb4a5e",
+      "/usr/share/mime/mime.cache|present|1785745726|139720|0b16778d541a0bcdf135f9b8a8348d4b83cd7fcced8b280d0aeb8035b78006e5"
     ],
     "systemAfter": [
-      "/var/lib/dpkg/status|present|1796521251|1274411|bb5f7f864545a0fc88244af74f45c79f20b1508338b451894a35e61b44a87ced",
-      "/var/log/dpkg.log|present|1796521251|61183|a865173e92fa3f28a30cb9cf85c9c2b50411509a49db7e53ff5fe0a1f17250d6",
-      "/usr/share/applications/mimeinfo.cache|present|1795937940|497|de4d2e22d58a81ae5959f047c395379a87d4c0a12ab24ced2fa18ecb4076db36",
-      "/usr/share/icons/hicolor/icon-theme.cache|present|1795937940|624|eeaafaa9903c3f9be86adab48b48b285806cb0eae65c4d35a877793ca3eb4a5e"
+      "/var/lib/dpkg/status|present|1797297470|1274527|366fdb0c9193a27eb6c1efd7641e3b5f673368874f890187fd6ae0450f3a2968",
+      "/var/log/dpkg.log|present|1797297470|141242|b4bbce7ddce1b62e95efee804d0aa46c0be7711501d5d6047f7fb8998b663ecc",
+      "/usr/share/applications/mimeinfo.cache|present|1797297394|497|de4d2e22d58a81ae5959f047c395379a87d4c0a12ab24ced2fa18ecb4076db36",
+      "/usr/share/icons/hicolor/icon-theme.cache|present|1795937940|624|eeaafaa9903c3f9be86adab48b48b285806cb0eae65c4d35a877793ca3eb4a5e",
+      "/usr/share/mime/mime.cache|present|1785745726|139720|0b16778d541a0bcdf135f9b8a8348d4b83cd7fcced8b280d0aeb8035b78006e5"
     ],
     "systemRunbaBefore": [
       "real_system_runba=not-installed-before"
@@ -812,12 +817,12 @@
     {
       "id": "artifacts_sha256",
       "status": "PASS",
-      "detail": "DistDir 5 文件集合正确，sha256sum -c 全部通过：AppImage=c85b89392d41fd9081adb9f71ae2ba7bfd6a718a84e260e6062887f2a9acea6a (49531384B) DEB=d76d5b456ff552eaa7620886bffe0412c1523f8be545c80c30c7cf0362ced9bd (40316882B)"
+      "detail": "DistDir 5 文件集合正确，sha256sum -c 全部通过：AppImage=22b8f81cdfac19d92465049892ed5fbb03450f8fc358048587625fe3f4149d97 (50612728B) DEB=20871af1cdbfcde71fcdf98a64bbd2cbe50d34f9ccce1f243bcd5dd26f8a75f7 (40892418B)"
     },
     {
       "id": "baseline_binaries",
       "status": "PASS",
-      "detail": "只读输入三件摘要已记录：runba 579e086f728b7bb83066ced071b02e7cd499aa40f35f9daa5d74b7f2e610936a runba-plugin-host 19239c2aa2bdbcf054293e06908a0cd9b80cd0dad34cfdb220e9c98e82f37ab5 runba-script-worker c296fcecb8e586737be46cbbb2da81056c6982fa8c6d303ef1ce4456c9fe47ed "
+      "detail": "只读输入三件摘要已记录：runba 1b8f60714e9fd7698a1d9a9e7a04a2a2b8b34e791eac2b1a11be79730265a9ad runba-plugin-host 10d9973ab56d3e8d794e4c6c143bf02614923d13ee74cd1ce9a5a95a9abead22 runba-script-worker 80ab4764375ede35858b90b6916b88e144a8ce15f26fec03a301c2eaa520428b "
     },
     {
       "id": "checksum_tamper",
@@ -837,12 +842,22 @@
     {
       "id": "deb_metadata",
       "status": "PASS",
-      "detail": "DEB 元数据/软链/desktop/7 尺寸图标通过；Depends='libc6 (>= 2.35), libgcc-s1 (>= 4.2), libxcb1 (>= 1.12), libxkbcommon-x11-0 (>= 0.5.0), libxkbcommon0 (>= 0.5.0)'"
+      "detail": "DEB 元数据/软链/desktop/7 尺寸图标通过；Depends='libc6 (>= 2.35), libgcc-s1 (>= 4.2), libxcb1 (>= 1.12), libxkbcommon-x11-0 (>= 0.5.0), libxkbcommon0 (>= 0.5.0)'，Recommends 含 shared-mime-info"
     },
     {
       "id": "deb_no_plugins",
       "status": "PASS",
       "detail": "DEB 解包载荷不含 .runba 或 plugins 目录"
+    },
+    {
+      "id": "deb_file_association",
+      "status": "PASS",
+      "detail": "DEB desktop Exec=runba %f、MimeType=application/x-runba、runba.xml 与维护脚本 DPKG_ROOT MIME 刷新通过"
+    },
+    {
+      "id": "appimage_file_association",
+      "status": "PASS",
+      "detail": "AppImage desktop Exec=runba %f、MimeType=application/x-runba 与 runba.xml 关联资源通过"
     },
     {
       "id": "appimage_layout",
@@ -857,7 +872,7 @@
     {
       "id": "appimage_runtime",
       "status": "PASS",
-      "detail": "AppImage runtime 除 appimagetool 写入的 16 字节 .digest_md5=7e845cac1f05a7f5bb1f55165850ac2e 外与固定摘要 type2-runtime 逐字节一致（runtime sha256=617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 size=944632）"
+      "detail": "AppImage runtime 除 appimagetool 写入的 16 字节 .digest_md5=b9d01b2f7e3b941e54bf9fec3b3b08d4 外与固定摘要 type2-runtime 逐字节一致（runtime sha256=617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 size=944632）"
     },
     {
       "id": "deps_deb",
@@ -902,7 +917,7 @@
     {
       "id": "dpkg_setup",
       "status": "PASS",
-      "detail": "隔离 dpkg 根=/tmp/runba-p24g2-verify-sQtCL8/dpkg-root 初始化完成；系统 dpkg 未安装 runba，缓存工具 PATH shim 已就绪"
+      "detail": "隔离 dpkg 根=/tmp/runba-p24g2-verify-SwSiTP/dpkg-root 初始化完成；系统 dpkg 未安装 runba，缓存工具 PATH shim 已就绪"
     },
     {
       "id": "dpkg_install",
@@ -967,7 +982,7 @@
     {
       "id": "dpkg_script_audit",
       "status": "PASS",
-      "detail": "维护脚本缓存调用全部指向隔离 DPKG_ROOT（lines=10 update-desktop-database=5 gtk-update-icon-cache=5 ）"
+      "detail": "维护脚本缓存调用全部指向隔离 DPKG_ROOT（lines=13 update-desktop-database=5 gtk-update-icon-cache=5 update-mime-database=3 ）"
     },
     {
       "id": "dpkg_system_unchanged",
@@ -980,6 +995,6 @@
       "detail": "已回收自有 Openbox/Xvfb（:100）"
     }
   ],
-  "passed": 34,
+  "passed": 36,
   "failed": 0
 }

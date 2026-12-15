@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # @author kongweiguang
-# P24g3 Linux 实包验收：对 dist 中真实 AppImage/DEB 分别解包，隔离运行 --smoke，
-# 核对动态依赖、runtime 内嵌摘要、首装零插件、校验和/整组发布回滚失败保护，以及
-# 隔离 dpkg 的解包中断、postinst configure 失败与重试恢复、卸载数据保留。只在
-# 独立 /tmp 目录运行 Xvfb/Openbox 与隔离 dpkg 根，不安装到真实系统、不触碰真实用户
-# 目录/桌面/凭据/target/soak，不编译 Rust、不联网。
+# P25g4 Linux 实包验收：对 dist 中真实 P25l5 产物 AppImage/DEB 分别解包，隔离
+# 运行 --smoke，核对动态依赖、runtime 内嵌摘要、P25a .runba MIME/desktop 单文件入口、
+# 首装零插件、校验和/整组发布回滚失败保护，以及隔离 dpkg 的解包中断、postinst
+# configure 失败与重试恢复、卸载数据保留。只在独立 /tmp 目录运行 Xvfb/Openbox 与
+# 隔离 dpkg 根，不安装到真实系统、不触碰真实用户目录/桌面/凭据/target/soak，不编译 Rust。
 # 用法：
 #   bash packaging/linux/tests/verify-release.sh <DistDir绝对路径> <version> <x64> [<BinDir绝对路径>]
 set -euo pipefail
@@ -287,6 +287,7 @@ extract_and_check_deb() {
   for dep in 'libc6 (>= ' 'libgcc-s1 (>= ' 'libxcb1 (>= ' 'libxkbcommon-x11-0 (>= ' 'libxkbcommon0 (>= '; do
     grep -Fq "$dep" <<<"$depends" || fail deb_metadata "Depends 缺少 $dep：$depends"
   done
+  grep -Fq 'shared-mime-info' <<<"$recommends" || fail deb_metadata "Recommends 缺少 shared-mime-info：$recommends"
   printf 'Package=runba\nVersion=%s\nArchitecture=amd64\nDepends=%s\nRecommends=%s\n' "$VERSION" "$depends" "$recommends" >"$WORK/evidence/deb-meta.txt"
   dpkg-deb -x "$DEB_FILE" "$root" || fail deb_extract "dpkg-deb -x 失败"
   dpkg-deb -e "$DEB_FILE" "$control" || fail deb_extract "dpkg-deb -e 失败"
@@ -315,8 +316,16 @@ PY
   local plugin_hit
   plugin_hit="$(find "$root" \( -name '*.runba' -o \( -type d -name 'plugins' \) \) -print -quit)"
   [ -z "$plugin_hit" ] || fail deb_payload "DEB 含插件载荷：$plugin_hit"
-  pass deb_metadata "DEB 元数据/软链/desktop/7 尺寸图标通过；Depends='$depends'"
+  validate_file_association_assets "$root/usr/share/applications/runba.desktop" "$root/usr/share/mime/packages/runba.xml" || \
+    fail deb_file_association "DEB desktop/MIME 关联资源校验失败"
+  grep -Fq 'update-mime-database "${root}/usr/share/mime"' "$control/postinst" || fail deb_file_association "DEB postinst 缺少 DPKG_ROOT 下 MIME 刷新"
+  grep -Fq 'update-mime-database "${root}/usr/share/mime"' "$control/postrm" || fail deb_file_association "DEB postrm 缺少 DPKG_ROOT 下 MIME 刷新"
+  if grep -Eq 'update-mime-database[[:space:]]+/usr/share/mime' "$control/postinst" "$control/postrm"; then
+    fail deb_file_association "DEB maintainer scripts 存在绕过 DPKG_ROOT 的 MIME 刷新"
+  fi
+  pass deb_metadata "DEB 元数据/软链/desktop/7 尺寸图标通过；Depends='$depends'，Recommends 含 shared-mime-info"
   pass deb_no_plugins "DEB 解包载荷不含 .runba 或 plugins 目录"
+  pass deb_file_association "DEB desktop Exec=runba %f、MimeType=application/x-runba、runba.xml 与维护脚本 DPKG_ROOT MIME 刷新通过"
 }
 
 # 从 dist AppImage 自解包到独立目录，校验 AppRun、desktop、根/各尺寸图标、
@@ -351,6 +360,9 @@ PY
   local plugin_hit
   plugin_hit="$(find "$root" \( -name '*.runba' -o \( -type d -name 'plugins' \) \) -print -quit)"
   [ -z "$plugin_hit" ] || fail appimage_payload "AppImage 含插件载荷：$plugin_hit"
+  validate_file_association_assets "$root/runba.desktop" "$root/usr/share/mime/packages/runba.xml" || \
+    fail appimage_file_association "AppImage desktop/MIME 关联资源校验失败"
+  pass appimage_file_association "AppImage desktop Exec=runba %f、MimeType=application/x-runba 与 runba.xml 关联资源通过"
   local runtime="$TOOL_CACHE/type2-runtime-x86_64"
   [ -f "$runtime" ] || fail appimage_runtime "缺少固定摘要 type2-runtime 缓存：$runtime"
   local runtime_sha runtime_size
@@ -380,6 +392,33 @@ PY
   pass appimage_layout "AppImage 自解包 AppRun/desktop/根图标/7 尺寸图标/三件同目录布局通过"
   pass appimage_no_plugins "AppImage 解包载荷不含 .runba 或 plugins 目录"
   pass appimage_runtime "AppImage runtime 除 appimagetool 写入的 16 字节 .digest_md5=$digest_field 外与固定摘要 type2-runtime 逐字节一致（runtime sha256=$runtime_sha size=$(stat -c %s "$runtime")）"
+}
+
+# 校验 desktop 的单文件 %f 入口（拒绝多文件/Shell 占位符）与共享 MIME XML 的
+# application/x-runba、*.runba glob 和 zip 子类声明；供 DEB/AppImage 实包复用。
+validate_file_association_assets() {
+  local desktop="$1"
+  local xml="$2"
+  [ -f "$desktop" ] && [ -f "$xml" ] || return 1
+  grep -Fq 'Exec=runba %f' "$desktop" || return 1
+  grep -Fq 'MimeType=application/x-runba;' "$desktop" || return 1
+  if grep -Eq '^Exec=.*(%F|%U|%D|%N|%\*|sh -c|bash -c)' "$desktop"; then
+    return 1
+  fi
+  if grep -Eq '^MimeType=.*application/x-runba.*application/x-runba' "$desktop"; then
+    return 1
+  fi
+  python3 - "$xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+ns = '{http://www.freedesktop.org/standards/shared-mime-info}'
+assert root.tag == ns + 'mime-info'
+types = root.findall(ns + 'mime-type')
+assert len(types) == 1 and types[0].attrib.get('type') == 'application/x-runba'
+m = types[0]
+assert any(g.attrib.get('pattern') == '*.runba' for g in m.findall(ns + 'glob'))
+assert any(c.attrib.get('type') == 'application/zip' for c in m.findall(ns + 'sub-class-of'))
+PY
 }
 
 # 对给定解包根目录的三件真实二进制逐一核对 ELF64 x86-64、ldd 无缺失、关键动态
@@ -660,7 +699,7 @@ snapshot_system_touchpoints() {
   local out="$1"
   : >"$out"
   local path
-  for path in /var/lib/dpkg/status /var/log/dpkg.log /usr/share/applications/mimeinfo.cache /usr/share/icons/hicolor/icon-theme.cache; do
+  for path in /var/lib/dpkg/status /var/log/dpkg.log /usr/share/applications/mimeinfo.cache /usr/share/icons/hicolor/icon-theme.cache /usr/share/mime/mime.cache; do
     if [ -e "$path" ]; then
       printf '%s|present|%s|%s|%s\n' "$path" "$(stat -c '%Y' "$path")" "$(stat -c '%s' "$path")" "$(sha256sum "$path" | awk '{print $1}')" >>"$out"
     else
@@ -682,7 +721,7 @@ setup_isolated_dpkg() {
   mkdir -p "$DPKG_SHIM_DIR"
   : >"$DPKG_SHIM_LOG"
   local tool
-  for tool in update-desktop-database gtk-update-icon-cache; do
+  for tool in update-desktop-database gtk-update-icon-cache update-mime-database; do
     cat >"$DPKG_SHIM_DIR/$tool" <<EOF
 #!/bin/sh
 { printf '%s' '$tool'; for arg in "\$@"; do printf ' %s' "\$arg"; done; printf '\\n'; } >> '$DPKG_SHIM_LOG'
@@ -1022,9 +1061,11 @@ for line in lines:
             raise SystemExit(f'cache tool touched outside root: {line}')
 assert tools.get('update-desktop-database', 0) >= 3, tools
 assert tools.get('gtk-update-icon-cache', 0) >= 3, tools
+assert tools.get('update-mime-database', 0) >= 3, tools
 print('lines=' + str(len(lines)))
 print('update-desktop-database=' + str(tools.get('update-desktop-database', 0)))
 print('gtk-update-icon-cache=' + str(tools.get('gtk-update-icon-cache', 0)))
+print('update-mime-database=' + str(tools.get('update-mime-database', 0)))
 PY
 )" || fail dpkg_script_audit "维护脚本刷新路径越出隔离 root 或调用次数不足"
   {
@@ -1115,9 +1156,9 @@ evd = lambda name: os.path.join(work, 'evidence', name)
 system_before = read_lines(evd('system-before.txt'))
 system_after = read_lines(evd('system-after.txt'))
 out = {
-    'task': 'P24g3 Linux real package verification (WSL Ubuntu-22.04 x64)',
-    'rework': ['P24r-6 grouped publish rollback', 'P24r-7 strict tool digest validation', 'P24r-8 mid-upgrade failure and recovery'],
-    'baselineWarning': 'Built from P23l2 baseline Release binaries; repackage from final validated binaries before release.',
+    'task': 'P25g4 Linux real package verification (P25l5 artifacts, WSL Ubuntu-22.04 x64)',
+    'rework': ['P25g4 repack P25l5 artifacts', 'P25a Linux .runba MIME association', 'P24r-6 grouped publish rollback', 'P24r-7 strict tool digest validation', 'P24r-8 mid-upgrade failure and recovery'],
+    'baselineWarning': 'Built from P25l5 artifacts snapshot in /var/tmp/runba-p25g4-stage; local unsigned packages; rebuild and reverify if artifacts change.',
     'fixtureOnly': False,
     'realReleasePackaged': True,
     'publishTransaction': 'packaging/linux/publish-release.sh backs up old five files, verifies manifest hashes, rolls back on mid-publish failure, and recovers interrupted uncommitted transactions on next run; SIGKILL/power-loss consistency is only restored on next invocation, not filesystem-atomic.',
