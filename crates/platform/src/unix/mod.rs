@@ -44,6 +44,26 @@ pub use menu::{MenuAction, MenuEntry, menu_entries};
 pub use session::{SessionOptions, SessionUi, UnixSession, UnixSessionPoll, UnixSessionStart};
 pub use shortcut::{PortalStatus, ShortcutStatus, shortcut_status};
 
+/// 安装系统文件打开事件入口（macOS Finder `odoc` Apple Event）；其他 Unix 为空操作。
+pub fn prepare_open_file_events() -> Result<(), String> {
+    native::prepare_open_file_events()
+}
+
+/// 向已有 Unix 实例转发单个绝对 `.runba` 路径；无实例时返回可识别的未运行错误。
+pub fn request_open_file(profile: &str, path: &std::path::Path) -> Result<(), String> {
+    session::forward_open_file(profile, path)
+}
+
+/// 查询 Unix 运行实例状态快照，复用与 Windows 相同的 JSON 字段。
+pub fn request_status(profile: &str) -> Result<crate::SessionStatus, String> {
+    session::request_status(profile)
+}
+
+/// 请求 Unix 运行实例事务式改绑全局快捷键并返回状态快照。
+pub fn request_rebind(profile: &str, shortcut: &str) -> Result<crate::SessionStatus, String> {
+    session::request_rebind(profile, shortcut)
+}
+
 /// Unix 会话统一入口：`start` 启动单实例会话，`toggle` 切换显隐，`quit` 结束会话。
 ///
 /// 这里固定走无窗口的 [`session::HeadlessUi`]，只验证并维护会话可见状态、

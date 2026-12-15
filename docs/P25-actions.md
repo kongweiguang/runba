@@ -64,9 +64,29 @@ P25v 修复主界面条目菜单和输入区三个空接线点：
 - `crates/desktop/examples/p21_acceptance.rs`
 - `docs/P25-actions.md`（本文件）
 
-P25v2 前 `settings_host.rs` 与 `runtime.rs`/`backend.rs` 均未改；P25v3 在 P22c `result.json` 出现后按授权修改了 `settings_host.rs`、`runtime.rs`（仅已有设置窗口激活调用点/签名）与 `backend.rs`（仅 `PasteRequested { token }` 转发），保留 P22c 原有优化。P25v4 继续仅在上述允许范围内修改：`settings-view/src/{service,lib}.rs`、`settings-view/tests/session_lifecycle.rs`、`desktop/src/launcher/{backend,runtime}.rs` 和本文件；未改 `settings-view/src/view.rs`，未改清单/锁文件、共享文档、用户数据、注册表或系统设置；未触碰 `target/soak`；未提交、推送或发布。
+P25v2 前 `settings_host.rs` 与 `runtime.rs`/`backend.rs` 均未改；P25v3 在 P22c `result.json` 出现后按授权修改了 `settings_host.rs`、`runtime.rs`（仅已有设置窗口激活调用点/签名）与 `backend.rs`（仅 `PasteRequested { token }` 转发），保留 P22c 原有优化。P25v4 继续仅在上述允许范围内修改：`settings-view/src/{service,lib}.rs`、`settings-view/tests/session_lifecycle.rs`、`desktop/src/launcher/{backend,runtime}.rs` 和本文件。P25v5 仅在授权范围内修改：`settings-view/src/service.rs`、`settings-view/tests/session_lifecycle.rs`、`desktop/src/launcher/{backend,runtime,plugins}.rs`、`desktop/examples/p21_acceptance.rs` 和本文件；未改 `settings-view/src/view.rs`，未改清单/锁文件、共享文档、用户数据、注册表或系统设置；未触碰 `target/soak`；未提交、推送或发布。
 
 ## 四、验证证据
+
+### P25v5 复审与别名事务收敛（2026-12-15）
+
+按 P25r4 第 1/2/3/5 项与 P25g 别名并发风险修复：
+
+1. **关闭设置窗口后副作用唤醒主循环**：`SettingsLifecycle` 保存共享唤醒回调，`SettingsService::set_wake_notifier` 由 `LivePlugins` 在启动/恢复重建服务时注入；`push_host_effect` 入队后在锁外调用回调。清窗后历史清除/撤权提交仍立即唤醒 `LauncherRuntime` 的 `Notify`，不再延迟到 300 秒兜底；回调无锁调用避免重入死锁。
+2. **退出时历史清除不被旧快照覆盖**：`SettingsService` 新增 `persist_launcher_state`，在共享操作锁内统一写 `app/launcher.state.v1` 与 `app/settings.v1` 别名，并维护已提交历史清除代次；旧代次启动器快照只剥离 `recentIds`/`history` 而保留别名/固定项，写后回读，失败恢复旧原文。`LauncherBackend` 的持久化任务携带代次，真实桌面组合根统一走设置服务事务（无插件隔离测试保留直接写入回退）。`LauncherRuntime::shutdown` 先关闭窗口/宿主通道，在阻塞池等待设置 worker/事务收尾，消费全部已提交副作用（历史清除/撤权）后再 `flush_persistence`，确保退出不会恢复已清除历史或丢撤权后的宿主同步；等待期间不占 GPUI 主线程、不跨队列持有操作锁。
+3. **启动/恢复异步目录重载不被过滤保存取消**：`LauncherBackend` 记录在途重载最新候选搜索；`handle_settings_requests` 对同目录过滤保存调用 `apply_search_filters_keeping_matching_reload`，保留匹配目录的重载并更新过滤规则；`finish_index_reload` 从槽位取回最新候选配置后应用。目录不匹配的超时回滚/新请求仍使旧重载失效，保留 P25v4 过期结果拦截。
+4. **撤权已持久化但停止实例失败仍同步宿主**：`SettingsService::revoke_permission` 在 P11 返回 `StopFailed` 后仍回读授权快照；若撤销已落盘则投递 `PluginPermissionsChanged` 副作用并保留原错误返回，使关窗/退出后显式资源、插件命令与活动面板仍收敛到已撤销状态。
+5. **别名持久化与设置事务统一**：P25g 的主窗口别名写入不再由后端直接读改写 `settings.v1`；`persist_launcher_state` 在同一操作锁内按最新设置快照合并 `custom.aliases` 并校验写回，保留并发保存的主题/搜索等其他分组，消除互相覆盖。
+
+P25v5 验证证据：
+
+- `cargo test -p runba-settings-view --offline --locked`：lib **17/17**、`input` **5/5**、`p21_service` **18/18**、`session_lifecycle` **6/6** 通过（新增 `history_clear_wake_and_generation_reject_stale_launcher_state`、`alias_persistence_and_settings_transaction_serialize_without_lost_update`、`revoke_stop_failure_still_emits_permission_effect_after_session_close`）。
+- `cargo test -p runba-desktop --lib --offline --locked`：**123/123** 通过（新增 `matching_pending_index_reload_keeps_directory_load_and_updates_filters`；保留 P25v4 取消/失效回归与 P25g 别名同步回归）。
+- `cargo clippy -p runba-settings-view -p runba-desktop --all-targets --offline --locked -- -D warnings`：通过，0 警告。
+- `cargo run -p runba-desktop --example p21_acceptance --offline --locked -- --report target/p25v5-run-c.json`：私有桌面 **PASS（46/46 checks）**；新增 `history_clear_updates_persisted_and_launcher_state` 与 `alias_persist_and_settings_update_merge_in_live_host`，并保留 P25o/g/c2 双击、拖动、文件/多文件/图片显式粘贴与恢复重建全部断言。
+- `cargo run -p runba-desktop --example p10_acceptance --offline --locked -- --report target/p25v5-p10.json`：私有桌面 **PASS（30/30 checks）**，复核 P25g 原场景内联别名冲突恢复、拖拽/键盘/管理栏重排、设置同步与重启恢复。
+- `rustfmt --edition 2024 --check --config skip_children=true`（本轮改动/新增文件）：通过。
+- 仍仅使用隔离临时目录、内存宿主端口与私有桌面，未触碰真实剪贴板、真实输入、用户数据、系统设置、凭据或 `target/soak`；未改清单/锁文件，未提交、推送或发布。
 
 ### P25v4 三项复审修复（2026-12-15）
 

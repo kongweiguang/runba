@@ -13,18 +13,21 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, AnyView, App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, DragMoveEvent,
-    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, HoverListenerMode, Hsla, Image,
-    ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px,
-    rgba, size, svg,
+    AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, ClickEvent, ClipboardItem,
+    Context, DragMoveEvent, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle,
+    HoverListenerMode, Hsla, Image, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, img, linear_color_stop,
+    linear_gradient, point, px, rgba, size, svg,
 };
 
 use crate::controller::{
-    EmptyKind, GroupKind, GroupRender, KeyChord, LauncherController, LauncherLayout,
-    LauncherOptions, MenuEntryView, RectF, RenderedItem, utf16_from_byte,
+    AliasEditorState, EmptyKind, GroupKind, GroupRender, KeyChord, LauncherController,
+    LauncherLayout, LauncherOptions, MenuEntryView, PINNED_ALIAS_BUTTON_WIDTH, PINNED_BUTTON_GAP,
+    PINNED_COLLAPSE_BUTTON_WIDTH, PINNED_MOVE_BUTTON_WIDTH, PINNED_SHORTCUT_BUTTON_WIDTH,
+    PINNED_UNPIN_BUTTON_WIDTH, PinnedDragPayload, PinnedManageAction, PinnedManageButton, RectF,
+    RenderedItem, utf16_from_byte,
 };
 use crate::icons::{
     BRAND_LOGO_SVG, cached_empty_art, cached_icon_image, custom_png_image, mono_svg,
@@ -56,6 +59,31 @@ struct FieldMetrics {
     height: f32,
     origin_x: f32,
     available: f32,
+}
+
+/// 固定项拖动预视图：仅显示条目名称的小卡片，不拦截真实拖拽/落点事件。
+struct PinnedDragPreview {
+    title: String,
+    theme: ThemePalette,
+}
+
+impl Render for PinnedDragPreview {
+    /// 绘制轻量拖动预览，提示正在移动的条目且不读取或修改启动器状态。
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .h(px(30.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(self.theme.line_strong)
+            .bg(self.theme.popover)
+            .flex()
+            .items_center()
+            .font(ui_font(550.0))
+            .text_size(px(11.5))
+            .text_color(self.theme.text)
+            .child(self.title.clone())
+    }
 }
 
 /// 面板顶栏高度；返回按钮、名称与关闭按钮共用同一几何，验收点击坐标可直接复用。
@@ -1019,7 +1047,13 @@ impl LauncherView {
             );
         }
 
-        // 6. 菜单浮层：先铺全窗透明遮罩关闭菜单，再绘制菜单本体（后绘制者接收命中）。
+        // 6. 内联别名编辑浮层：位于内容之上、菜单之下；遮罩点击只取消草稿，保留查询与焦点。
+        if let Some(editor) = self.controller.alias_editor() {
+            children.push(self.build_alias_backdrop(theme, cx));
+            children.push(self.build_alias_editor(editor, theme, cx));
+        }
+
+        // 7. 菜单浮层：先铺全窗透明遮罩关闭菜单，再绘制菜单本体（后绘制者接收命中）。
         if let Some(menu) = self.controller.brand_menu() {
             let entries = self.controller.brand_menu_entries();
             let placement = self.controller.brand_menu_placement();
@@ -1075,6 +1109,9 @@ impl LauncherView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                    if this.controller.set_pinned_drag_target(None) {
+                        cx.notify();
+                    }
                     window.focus(&this.focus_handle, cx);
                 }),
             )
@@ -1714,30 +1751,56 @@ impl LauncherView {
                                 .into_any_element()
                         })),
                 );
+            let pinned_manage =
+                if group.kind == GroupKind::Pinned && self.controller.expanded_pinned() {
+                    self.controller.pinned_manage_buttons()
+                } else {
+                    Vec::new()
+                };
+            let pinned_expanded =
+                group.kind == GroupKind::Pinned && self.controller.expanded_pinned();
             let action = group.action.clone().map(|action| {
                 let kind = group.kind;
                 let label = action.label.clone();
-                div()
+                let mut el = div()
                     .id(SharedString::from(format!("group-action-{}", kind.key())))
+                    .flex_none()
                     .h(px(24.0))
-                    .px(px(7.0))
                     .rounded(px(6.0))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .font(ui_font(500.0))
                     .text_size(px(12.0 * scale))
                     .text_color(theme.muted)
-                    .hover(move |style| style.bg(theme.hover).text_color(theme.text))
-                    .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
-                        window.focus(&this.focus_handle, cx);
-                        this.controller.toggle_group(kind);
-                        this.finish(cx);
-                    }))
-                    .child(label)
-                    .into_any_element()
+                    .hover(move |style| style.bg(theme.hover).text_color(theme.text));
+                if pinned_expanded {
+                    el = el.w(px(PINNED_COLLAPSE_BUTTON_WIDTH));
+                } else {
+                    el = el.px(px(7.0));
+                }
+                el.on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.controller.toggle_group(kind);
+                    this.finish(cx);
+                }))
+                .child(label)
+                .into_any_element()
             });
-            content.push(head.children(action).into_any_element());
+            let mut right_controls = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(PINNED_BUTTON_GAP));
+            for button in pinned_manage {
+                right_controls =
+                    right_controls.child(self.build_pinned_manage_button(button, theme, cx));
+            }
+            if let Some(action) = action {
+                right_controls = right_controls.child(action);
+            }
+            content.push(head.child(right_controls).into_any_element());
 
             // 分组主体：即时结果整行，其余按固定列数的行布局，避免小数列宽触发换行误差。
             if group.kind == GroupKind::Instant {
@@ -1786,6 +1849,8 @@ impl LauncherView {
                             item,
                             rect,
                             selected.as_deref() == Some(item.key.as_str()),
+                            group.kind == GroupKind::Pinned,
+                            group.kind == GroupKind::Pinned && self.controller.expanded_pinned(),
                             theme,
                             cx,
                         ));
@@ -1839,15 +1904,19 @@ impl LauncherView {
         viewport.into_any_element()
     }
 
-    /// 构建单个图标网格单元：图标图片、至多两行居中标题与命中高亮。
+    /// 构建单个图标网格单元：图标、标题/别名高亮，并在固定组启用拖动与全部管理选择。
     ///
-    /// 选中底色使用完整圆角块（原型 `--sel` + 细边），悬停只在真实指针位于该格时出现，
-    /// 键盘移动选择不会触发悬停样式。点击选中并执行，右键选中并打开操作菜单。
+    /// 选中底色使用完整圆角块（原型 `--sel` + 细边），悬停只在真实指针位于该格时出现；
+    /// 已固定组支持拖动重排，“全部”展开态点击只选中不启动，避免管理时误执行。
+    /// 参数虽多但调用点固定且两组布尔标志直接对应固定组权限，拆结构反而增加噪声。
+    #[allow(clippy::too_many_arguments)]
     fn build_cell(
         &self,
         rendered: &RenderedItem,
         rect: RectF,
         selected: bool,
+        pinned_drag: bool,
+        pinned_manage_mode: bool,
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1859,6 +1928,10 @@ impl LauncherView {
         let key_right = rendered.key.clone();
         let hover_key = rendered.key.clone();
         let hovered = self.controller.hovered_key() == Some(rendered.key.as_str());
+        let drag_target = self
+            .controller
+            .pinned_drag_target()
+            .is_some_and(|target| target == rendered.item.id);
         let icon_el = render_item_icon(&rendered.item.icon);
         let mut cell = div()
             .id(SharedString::from(format!("cell-{}", rendered.key)))
@@ -1873,7 +1946,9 @@ impl LauncherView {
             .px(px(4.0))
             .rounded(px(RADIUS_TILE))
             .border_1()
-            .border_color(if selected {
+            .border_color(if drag_target {
+                theme.accent_line
+            } else if selected {
                 theme.sel_border
             } else {
                 clear_color()
@@ -1882,7 +1957,7 @@ impl LauncherView {
             .child(
                 div()
                     .w_full()
-                    .line_clamp(2)
+                    .line_clamp(if rendered.alias.is_some() { 1 } else { 2 })
                     .text_align(TextAlign::Center)
                     .font(ui_font(450.0))
                     .text_size(px(13.0 * scale))
@@ -1890,13 +1965,67 @@ impl LauncherView {
                     .text_color(name_color)
                     .child(StyledText::new(title).with_runs(runs)),
             );
-        cell = if selected {
+        if let Some(alias) = rendered.alias.clone() {
+            let alias_runs = cell_alias_runs(&alias, &rendered.alias_highlights, theme, selected);
+            cell = cell.child(
+                div()
+                    .w_full()
+                    .text_align(TextAlign::Center)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font(ui_font(500.0))
+                    .text_size(px(10.5 * scale))
+                    .line_height(px(13.0 * scale))
+                    .text_color(if selected { theme.text2 } else { theme.muted })
+                    .child(StyledText::new(alias).with_runs(alias_runs)),
+            );
+        }
+        cell = if drag_target {
+            cell.bg(theme.accent_soft)
+        } else if selected {
             cell.bg(theme.sel)
         } else if hovered {
             cell.bg(theme.hover)
         } else {
             cell
         };
+        if pinned_drag {
+            let payload = PinnedDragPayload {
+                item_id: rendered.item.id.clone(),
+                title: rendered.item.title.clone(),
+            };
+            let drag_theme = theme;
+            let move_target = rendered.item.id.clone();
+            let drop_target = rendered.item.id.clone();
+            cell = cell
+                .on_drag(payload, move |drag, _, _, cx| {
+                    let title = drag.title.clone();
+                    cx.new(move |_| PinnedDragPreview {
+                        title,
+                        theme: drag_theme,
+                    })
+                })
+                .on_drag_move::<PinnedDragPayload>(cx.listener(
+                    move |this, _event: &DragMoveEvent<PinnedDragPayload>, _window, cx| {
+                        if this
+                            .controller
+                            .set_pinned_drag_target(Some(move_target.clone()))
+                        {
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop::<PinnedDragPayload>(cx.listener(
+                    move |this, drag: &PinnedDragPayload, _window, cx| {
+                        let _ = this
+                            .controller
+                            .reorder_pinned_drag(&drag.item_id, &drop_target);
+                        this.controller.set_pinned_drag_target(None);
+                        this.finish(cx);
+                    },
+                ));
+        }
         cell.hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                 if *hovered {
@@ -1908,7 +2037,7 @@ impl LauncherView {
             }))
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                 window.focus(&this.focus_handle, cx);
-                if this.controller.click_select(&key) {
+                if this.controller.click_select(&key) && !pinned_manage_mode {
                     this.controller.execute_selected();
                 }
                 this.finish(cx);
@@ -1935,7 +2064,7 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(instant) = &rendered.instant else {
-            return self.build_cell(rendered, rect, selected, theme, cx);
+            return self.build_cell(rendered, rect, selected, false, false, theme, cx);
         };
         let scale = self.controller.font_scale();
         let expression = instant.expression.clone();
@@ -2663,6 +2792,383 @@ impl LauncherView {
             .children(items)
             .into_any_element()
     }
+
+    /// 绘制“全部”管理栏的紧凑按钮；尺寸与管理栏几何常量一致，禁用项保留位置。
+    fn build_pinned_manage_button(
+        &self,
+        button: PinnedManageButton,
+        theme: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scale = self.controller.font_scale();
+        let width = match button.action {
+            PinnedManageAction::MoveUp
+            | PinnedManageAction::MoveDown
+            | PinnedManageAction::MoveLeft
+            | PinnedManageAction::MoveRight => PINNED_MOVE_BUTTON_WIDTH,
+            PinnedManageAction::SetAlias => PINNED_ALIAS_BUTTON_WIDTH,
+            PinnedManageAction::SetShortcut => PINNED_SHORTCUT_BUTTON_WIDTH,
+            PinnedManageAction::Unpin => PINNED_UNPIN_BUTTON_WIDTH,
+        };
+        let action_key = match button.action {
+            PinnedManageAction::MoveUp => "move-up",
+            PinnedManageAction::MoveDown => "move-down",
+            PinnedManageAction::MoveLeft => "move-left",
+            PinnedManageAction::MoveRight => "move-right",
+            PinnedManageAction::SetAlias => "alias",
+            PinnedManageAction::SetShortcut => "shortcut",
+            PinnedManageAction::Unpin => "unpin",
+        };
+        let is_move = matches!(
+            button.action,
+            PinnedManageAction::MoveUp
+                | PinnedManageAction::MoveDown
+                | PinnedManageAction::MoveLeft
+                | PinnedManageAction::MoveRight
+        );
+        let action = button.action;
+        let enabled = button.enabled;
+        let mut el = div()
+            .id(SharedString::from(format!("pinned-manage-{action_key}")))
+            .flex_none()
+            .w(px(width))
+            .h(px(24.0))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font(ui_font(if is_move { 560.0 } else { 500.0 }))
+            .text_size(px(if is_move { 12.5 } else { 10.5 } * scale))
+            .text_color(if enabled { theme.muted } else { theme.faint })
+            .child(button.label);
+        if enabled {
+            el = el
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.hover).text_color(theme.text))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.controller.activate_pinned_manage(action);
+                    this.finish(cx);
+                }));
+        } else {
+            el = el.opacity(0.38);
+        }
+        el.into_any_element()
+    }
+
+    /// 内联别名编辑浮层遮罩：点击外部只取消草稿并把焦点留在启动器窗口。
+    fn build_alias_backdrop(&self, _theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("runba-alias-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                    this.controller.cancel_alias_editor();
+                    window.focus(&this.focus_handle, cx);
+                    this.finish(cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 内联别名编辑浮层：标题、单行输入、就地错误/提示与保存/取消入口。
+    fn build_alias_editor(
+        &self,
+        editor: &AliasEditorState,
+        theme: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scale = self.controller.font_scale();
+        let placement = editor.placement;
+        let title = format!("设置别名 · {}", editor.item_title);
+        let hint = if let Some(error) = editor.error.clone() {
+            error
+        } else if let Some(original) = editor.original_alias.clone() {
+            format!("原别名：{original} · 回车保存 · Esc 取消")
+        } else {
+            "回车保存 · Esc 取消 · 留空清除".to_owned()
+        };
+        let is_error = editor.error.is_some();
+        let save_button = div()
+            .id("alias-editor-save")
+            .h(px(22.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .bg(theme.accent_soft)
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .font(ui_font(550.0))
+            .text_size(px(10.5 * scale))
+            .text_color(theme.accent)
+            .hover(move |style| style.bg(theme.hover))
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.controller.submit_alias_editor();
+                this.finish(cx);
+            }))
+            .child("保存");
+        let cancel_button = div()
+            .id("alias-editor-cancel")
+            .size(px(22.0))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.hover))
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                this.controller.cancel_alias_editor();
+                window.focus(&this.focus_handle, cx);
+                this.finish(cx);
+            }))
+            .child(mono_icon("close", 10.0, theme.muted));
+        div()
+            .id("runba-alias-editor")
+            .occlude()
+            .absolute()
+            .left(px(placement.left))
+            .top(px(placement.top))
+            .w(px(placement.width))
+            .h(px(placement.height))
+            .p(px(10.0))
+            .rounded(px(11.0))
+            .border_1()
+            .border_color(if is_error {
+                theme.danger_border
+            } else {
+                theme.line_strong
+            })
+            .bg(theme.popover)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(18.0), rgba(0x000000CC).into())
+                    .blur_radius(px(48.0))
+                    .spread_radius(px(-16.0)),
+                BoxShadow::new(px(0.0), px(2.0), rgba(0x00000059).into()).blur_radius(px(8.0)),
+            ])
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font(ui_font(600.0))
+                            .text_size(px(12.0 * scale))
+                            .text_color(theme.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(save_button)
+                            .child(cancel_button),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(34.0))
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if is_error {
+                        theme.danger_border
+                    } else {
+                        theme.accent_line
+                    })
+                    .bg(theme.card)
+                    .px(px(10.0))
+                    .child(self.build_alias_input_canvas(editor, theme, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .font(ui_font(450.0))
+                    .text_size(px(10.5 * scale))
+                    .text_color(if is_error { theme.danger } else { theme.faint })
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(if is_error {
+                        mono_icon("warning", 13.0, theme.danger)
+                    } else {
+                        mono_icon("tag", 13.0, theme.muted)
+                    })
+                    .child(hint),
+            )
+            .into_any_element()
+    }
+
+    /// 内联别名输入画布：独立绘制选区/组合区/光标，并与主查询共用主题字体风格。
+    fn build_alias_input_canvas(
+        &self,
+        editor: &AliasEditorState,
+        theme: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let focus = self.focus_handle.clone();
+        let metrics = self.field_metrics.clone();
+        let scale = self.controller.font_scale();
+        let text = editor.input.text().to_owned();
+        let selection = editor.input.selection();
+        let marked = editor.input.marked();
+        canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, _prepaint, window, cx| {
+                window.handle_input(
+                    &focus,
+                    gpui_kit::ElementInputHandler::new(bounds, entity.clone()),
+                    cx,
+                );
+                let focused = focus.is_focused(window);
+                let font_size = px(13.0 * scale);
+                let line_height = px(18.0 * scale);
+                let available = bounds.size.width.as_f32().max(24.0);
+                let text_top = ((bounds.size.height.as_f32() - 18.0) / 2.0).max(0.0);
+                if text.is_empty() {
+                    let placeholder = "输入别名，留空清除…";
+                    let runs = [TextRun {
+                        len: placeholder.len(),
+                        font: ui_font(450.0),
+                        color: theme.placeholder,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let line = window.text_system().shape_line(
+                        SharedString::from(placeholder),
+                        font_size,
+                        &runs,
+                        None,
+                    );
+                    let origin = point(bounds.origin.x, bounds.origin.y + px(text_top));
+                    line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                    *metrics.borrow_mut() = FieldMetrics {
+                        caret_x: 0.0,
+                        y: text_top + 2.0 * scale,
+                        height: 18.0 * scale,
+                        origin_x: bounds.origin.x.as_f32(),
+                        available,
+                    };
+                    return;
+                }
+                let safe_len = text.len();
+                let sel_start = selection.start.min(safe_len);
+                let sel_end = selection.end.min(safe_len);
+                let marked_range = marked
+                    .as_ref()
+                    .map(|range| range.start.min(safe_len)..range.end.min(safe_len));
+                let mut boundaries = vec![0usize, safe_len];
+                if !selection.is_empty() {
+                    boundaries.push(sel_start);
+                    boundaries.push(sel_end);
+                }
+                if let Some(range) = &marked_range {
+                    boundaries.push(range.start);
+                    boundaries.push(range.end);
+                }
+                boundaries.retain(|index| text.is_char_boundary(*index));
+                boundaries.sort_unstable();
+                boundaries.dedup();
+                let mut runs = Vec::new();
+                for pair in boundaries.windows(2) {
+                    let start = pair[0];
+                    let end = pair[1];
+                    if start >= end {
+                        continue;
+                    }
+                    let in_selection =
+                        !selection.is_empty() && start >= sel_start && end <= sel_end;
+                    let in_marked = marked_range
+                        .as_ref()
+                        .is_some_and(|range| start >= range.start && end <= range.end);
+                    runs.push(TextRun {
+                        len: end - start,
+                        font: ui_font(450.0),
+                        color: theme.text,
+                        background_color: in_selection.then_some(theme.accent_soft),
+                        underline: in_marked.then_some(UnderlineStyle {
+                            thickness: px(1.5),
+                            color: Some(theme.accent),
+                            wavy: false,
+                        }),
+                        strikethrough: None,
+                    });
+                }
+                if runs.is_empty() {
+                    runs.push(TextRun {
+                        len: safe_len,
+                        font: ui_font(450.0),
+                        color: theme.text,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    });
+                }
+                let line = window.text_system().shape_line(
+                    SharedString::from(text.clone()),
+                    font_size,
+                    &runs,
+                    None,
+                );
+                let caret_byte = floor_char_boundary(&text, sel_end.min(safe_len));
+                let caret_raw = line.x_for_index(caret_byte).as_f32();
+                let total_width = line.width().as_f32();
+                let max_scroll = (total_width - (available - 6.0)).max(0.0);
+                let scroll_x = (caret_raw - (available - 10.0)).clamp(0.0, max_scroll);
+                let origin_x = bounds.origin.x - px(scroll_x);
+                let origin = point(origin_x, bounds.origin.y + px(text_top));
+                let clip = Bounds::new(
+                    point(bounds.origin.x, bounds.origin.y),
+                    size(px(available), bounds.size.height),
+                );
+                window.paint_layer(clip, |window| {
+                    line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                });
+                if focused && selection.is_empty() {
+                    let caret_x = bounds.origin.x + px(caret_raw - scroll_x);
+                    let caret_bounds = Bounds::new(
+                        point(caret_x, bounds.origin.y + px(text_top + 2.0 * scale)),
+                        size(px(2.0), px(18.0 * scale)),
+                    );
+                    window.paint_quad(fill(caret_bounds, theme.accent).corner_radii(px(1.0)));
+                }
+                *metrics.borrow_mut() = FieldMetrics {
+                    caret_x: caret_raw - scroll_x,
+                    y: text_top + 2.0 * scale,
+                    height: 18.0 * scale,
+                    origin_x: bounds.origin.x.as_f32(),
+                    available,
+                };
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
 }
 
 /// 空态按钮动作；点击后由视图或事件交给宿主。
@@ -2820,6 +3326,58 @@ fn cell_title_runs(
         runs.push(TextRun {
             len: title.len().saturating_sub(cursor),
             font: ui_font(450.0),
+            color: base_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+
+/// 生成别名行的文本 run：别名命中用暖橙，其余用低对比度辅助色，保持紧凑层级。
+fn cell_alias_runs(
+    alias: &str,
+    highlights: &[crate::model::TextHighlight],
+    theme: ThemePalette,
+    selected: bool,
+) -> Vec<TextRun> {
+    let base_color = if selected { theme.text2 } else { theme.muted };
+    let mut byte_ranges: Vec<Range<usize>> = highlights
+        .iter()
+        .filter_map(|highlight| highlight.byte_range(alias))
+        .collect();
+    byte_ranges.sort_by_key(|range| range.start);
+    let mut runs = Vec::new();
+    let mut cursor = 0usize;
+    for range in byte_ranges {
+        if range.start < cursor || range.end > alias.len() {
+            continue;
+        }
+        if range.start > cursor {
+            runs.push(TextRun {
+                len: range.start - cursor,
+                font: ui_font(500.0),
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        runs.push(TextRun {
+            len: range.end - range.start,
+            font: ui_font(600.0),
+            color: theme.match_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        cursor = range.end;
+    }
+    if cursor < alias.len() || runs.is_empty() {
+        runs.push(TextRun {
+            len: alias.len().saturating_sub(cursor),
+            font: ui_font(500.0),
             color: base_color,
             background_color: None,
             underline: None,

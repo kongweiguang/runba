@@ -8,12 +8,15 @@
 //! Carbon `RegisterEventHotKey` 不依赖辅助功能授权，退出时显式反注册并移除处理器。
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::Mutex;
 
-use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2::runtime::NSObject;
+use objc2::{DefinedClass, MainThreadMarker, class, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSString};
 use tray_icon::menu::accelerator::Accelerator;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -24,6 +27,7 @@ use super::native::{
     HotkeyReport, NativeEvent, NativeReport, NativeSender, TrayReport, tray_icon_rgba,
 };
 use super::shortcut::{Modifiers, ShortcutSpec, suggestions_for};
+use crate::open_file::{MAX_PENDING_OPEN_FILES, validate_open_file_path};
 
 /// macOS 原生资源集合；主线程检查失败时保持空集合并给出降级原因。
 pub(crate) struct MacNative {
@@ -738,6 +742,147 @@ const CARBON_OPTION_KEY: u32 = 0x0800;
 const CARBON_CONTROL_KEY: u32 = 0x1000;
 
 static MAC_EVENT_SINK: Mutex<Option<NativeSender>> = Mutex::new(None);
+
+/// 暂存在会话建立前收到的 Finder 文件打开路径，等待 NativeRuntime 或 UnixSession 消费。
+static MAC_PENDING_OPEN_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// 进程级 Apple Event 处理器对象指针；只泄漏一次并在进程生命周期内保持有效。
+static MAC_OPEN_FILE_HANDLER: Mutex<Option<usize>> = Mutex::new(None);
+
+// Finder 双击 .runba 时通过 kAEOpenDocuments ('odoc') 事件把文件列表送达已运行或
+// 新启动的 AppKit 应用，不能依赖 argv。这里动态定义 ObjC 处理器并注册到
+// NSAppleEventManager，避免修改 GPUI 的 NSApplication delegate。
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RunbaOpenFileHandler"]
+    struct MacOpenFileHandler;
+
+    impl MacOpenFileHandler {
+        #[unsafe(method(handleEvent:withReplyEvent:))]
+        fn handle_event(&self, event: &NSObject, _reply: &NSObject) {
+            let paths = unsafe { parse_open_documents_event(event) };
+            for path in paths {
+                deliver_open_file(path);
+            }
+        }
+    }
+);
+
+/// 安装一次 Finder 文档打开事件处理器；重复调用直接成功。
+///
+/// NSAppleEventManager 不保证持有 handler 对象，因此把处理器泄漏到进程结束并在
+/// 全局保存指针，保证后续所有打开事件都回调到同一入口且重复启动会话不重复注册。
+pub(crate) fn install_open_file_handler() -> Result<(), String> {
+    let mut guard = MAC_OPEN_FILE_HANDLER
+        .lock()
+        .map_err(|_| "macOS 打开文件处理器锁已损坏".to_owned())?;
+    if guard.is_some() {
+        return Ok(());
+    }
+    let handler: Retained<MacOpenFileHandler> =
+        unsafe { msg_send![MacOpenFileHandler::class(), new] };
+    let manager: Option<Retained<NSObject>> =
+        unsafe { msg_send![class!(NSAppleEventManager), sharedAppleEventManager] };
+    let manager = manager.ok_or_else(|| "macOS NSAppleEventManager 不可用".to_owned())?;
+    unsafe {
+        let _: () = msg_send![
+            &*manager,
+            setEventHandler: &*handler,
+            andSelector: sel!(handleEvent:withReplyEvent:),
+            forEventClass: 0x6165_7674u32,
+            andEventID: 0x6f64_6f63u32
+        ];
+    }
+    let pointer = &*handler as *const MacOpenFileHandler as usize;
+    std::mem::forget(handler);
+    *guard = Some(pointer);
+    Ok(())
+}
+
+/// 取出会话建立前暂存的 Finder 打开路径；不触碰已运行会话 sink 的路径。
+pub(crate) fn take_pending_open_files() -> Vec<PathBuf> {
+    std::mem::take(
+        &mut *MAC_PENDING_OPEN_FILES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+/// 把 Apple Event 解析出的路径送入当前会话 sink，或暂存到进程级队列等待会话接管。
+fn deliver_open_file(path: PathBuf) {
+    let path = match validate_open_file_path(&path) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Runba：忽略无效的 Finder 文件打开请求：{error}");
+            return;
+        }
+    };
+    let sink = MAC_EVENT_SINK.lock().ok().and_then(|guard| guard.clone());
+    if let Some(sink) = sink {
+        sink.send(NativeEvent::OpenFile(path));
+        return;
+    }
+    let mut pending = MAC_PENDING_OPEN_FILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pending.len() < MAX_PENDING_OPEN_FILES && !pending.contains(&path) {
+        pending.push(path);
+    }
+}
+
+/// 解析 kAEOpenDocuments Apple Event 的 direct object 列表，兼容 file URL 与 alias。
+///
+/// # Safety
+/// `event` 必须来自 AppKit/NSAppleEventManager 传入的有效 AppleEvent，且消息只在
+/// 主线程回调中发送；返回路径仍会在 `deliver_open_file` 统一校验存在性与后缀。
+unsafe fn parse_open_documents_event(event: &NSObject) -> Vec<PathBuf> {
+    let direct: Option<Retained<NSObject>> =
+        unsafe { msg_send![event, paramDescriptorForKeyword: 0x2d2d_2d2du32] };
+    let Some(direct) = direct else {
+        return Vec::new();
+    };
+    let descriptor_type: u32 = unsafe { msg_send![&*direct, descriptorType] };
+    let mut paths = Vec::new();
+    if descriptor_type == 0x6c69_7374u32 {
+        // 'list': kAEOpenDocuments 的 direct object 是 1 基索引的 alias/file URL 列表。
+        let count: isize = unsafe { msg_send![&*direct, numberOfItems] };
+        for index in 1..=count.max(0) {
+            let item: Option<Retained<NSObject>> =
+                unsafe { msg_send![&*direct, descriptorAtIndex: index] };
+            if let Some(item) = item
+                && let Some(path) = unsafe { descriptor_file_path(&item) }
+            {
+                paths.push(path);
+            }
+        }
+    } else if let Some(path) = unsafe { descriptor_file_path(&direct) } {
+        paths.push(path);
+    }
+    paths
+}
+
+/// 把单个 Finder descriptor 转为文件路径：优先 fileURLValue，alias 先强制为 'furl'。
+unsafe fn descriptor_file_path(descriptor: &NSObject) -> Option<PathBuf> {
+    let url: Option<Retained<NSObject>> = unsafe { msg_send![descriptor, fileURLValue] };
+    let url = url.or_else(|| unsafe {
+        let coerced: Option<Retained<NSObject>> =
+            msg_send![descriptor, coerceToDescriptorType: 0x6675_726cu32];
+        match coerced {
+            Some(coerced) => msg_send![&*coerced, fileURLValue],
+            None => None,
+        }
+    });
+    if let Some(url) = url {
+        let is_file_url: bool = unsafe { msg_send![&*url, isFileURL] };
+        if is_file_url {
+            let path: Option<Retained<NSString>> = unsafe { msg_send![&*url, path] };
+            if let Some(path) = path {
+                return Some(PathBuf::from(path.to_string()));
+            }
+        }
+    }
+    let text: Option<Retained<NSString>> = unsafe { msg_send![descriptor, stringValue] };
+    text.map(|text| PathBuf::from(text.to_string()))
+}
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {

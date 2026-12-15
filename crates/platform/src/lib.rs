@@ -9,6 +9,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod open_file;
 pub mod placement;
 pub mod session;
 pub mod shortcut;
@@ -22,6 +23,10 @@ pub mod windows;
 
 use runba_application::{HostError, PlatformDescriptor, PlatformInfo};
 
+pub use open_file::{
+    MAX_OPEN_FILE_PATH_BYTES, MAX_PENDING_OPEN_FILES, MAX_SESSION_REQUEST_BYTES,
+    validate_open_file_path, validate_open_file_path_text,
+};
 pub use placement::{
     DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH, DisplayInfo, Rect, WindowPlacement,
     clamp_rect_to_work_area, compute_placement, ensure_visible_on_work_area,

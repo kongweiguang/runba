@@ -21,7 +21,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     ReleaseDC,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW, OpenClipboard,
+    CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
+    GetClipboardSequenceNumber, OpenClipboard,
 };
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
@@ -74,28 +75,73 @@ impl Drop for ClipboardGuard {
     }
 }
 
+/// 读取当前剪贴板序号；0 表示系统查询失败或当前窗口站不可访问，按保守失败
+/// 处理，不能作为有效快照版本。
+fn clipboard_sequence() -> Option<u32> {
+    // SAFETY: GetClipboardSequenceNumber 无指针参数，只读取当前窗口站序号。
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    (sequence != 0).then_some(sequence)
+}
+
+/// 判断前后剪贴板序号是否仍属同一有效快照；任一侧为 0 或序号变化均丢弃。
+fn sequence_is_stable(before: u32, after: u32) -> bool {
+    before != 0 && before == after
+}
+
 /// 读取当前剪贴板快照；仅在事件源消息循环收到剪贴板更新后调用。
 ///
-/// 返回 None 表示没有可记录内容或内容超限应跳过；敏感格式返回 `sensitive=true`
-/// 且 `content=None`，调用方不得再读取其他格式补全正文。
+/// 读取前后以 `GetClipboardSequenceNumber` 核对同一系统剪贴板版本：打开冲突、
+/// 敏感格式检查与正文读取之间发生同所有者更新或其他程序改写时序号变化，整体
+/// 丢弃本次快照，把新状态留给后续 `WM_CLIPBOARDUPDATE` 事件，避免敏感判定与正文
+/// 跨版本。返回 None 表示无内容、超限、读取失败或版本已变化。
 pub(super) fn capture_clipboard(
     owner: HWND,
     config: &MonitorConfig,
 ) -> Option<NativeClipboardEvent> {
+    let sequence = clipboard_sequence()?;
     open_clipboard(owner)?;
     let _guard = ClipboardGuard;
+    if !sequence_is_stable(sequence, clipboard_sequence()?) {
+        return None;
+    }
     let formats = enumerate_formats();
-    if is_clipboard_sensitive(&formats) {
+    if !sequence_is_stable(sequence, clipboard_sequence()?) {
+        return None;
+    }
+    let event = capture_open_clipboard(&formats, config, sequence)?;
+    if !sequence_is_stable(sequence, clipboard_sequence()?) {
+        return None;
+    }
+    Some(event)
+}
+
+/// 在已打开且序号未变化的剪贴板上执行敏感格式检查与一次正文读取；敏感检查后
+/// 再核对序号才读取正文，防止读取到与元数据不同版本的敏感内容。
+fn capture_open_clipboard(
+    formats: &[ClipboardFormatEntry],
+    config: &MonitorConfig,
+    expected_sequence: u32,
+) -> Option<NativeClipboardEvent> {
+    if is_clipboard_sensitive(formats) {
+        if !sequence_is_stable(expected_sequence, clipboard_sequence()?) {
+            return None;
+        }
         return Some(NativeClipboardEvent {
             content: None,
             source_app: None,
             sensitive: true,
         });
     }
+    if !sequence_is_stable(expected_sequence, clipboard_sequence()?) {
+        return None;
+    }
     let has_format = |format: u32| formats.iter().any(|entry| entry.id == format);
 
     if has_format(u32::from(CF_HDROP)) {
         let content = read_files(config)?;
+        if !sequence_is_stable(expected_sequence, clipboard_sequence()?) {
+            return None;
+        }
         return Some(NativeClipboardEvent {
             content: Some(content),
             source_app: foreground_source_app(),
@@ -106,9 +152,16 @@ pub(super) fn capture_clipboard(
     if has_format(u32::from(CF_UNICODETEXT)) {
         match read_text(config) {
             TextRead::Text(text) => {
+                if !sequence_is_stable(expected_sequence, clipboard_sequence()?) {
+                    return None;
+                }
+                let source_app = foreground_source_app();
+                if !sequence_is_stable(expected_sequence, clipboard_sequence()?) {
+                    return None;
+                }
                 return Some(NativeClipboardEvent {
                     content: Some(CapturedContent::Text(text)),
-                    source_app: foreground_source_app(),
+                    source_app,
                     sensitive: false,
                 });
             }
@@ -117,10 +170,17 @@ pub(super) fn capture_clipboard(
         }
     }
 
-    let image = read_image(&formats, config)?;
+    let image = read_image(formats, config)?;
+    if !sequence_is_stable(expected_sequence, clipboard_sequence()?) {
+        return None;
+    }
+    let source_app = foreground_source_app();
+    if !sequence_is_stable(expected_sequence, clipboard_sequence()?) {
+        return None;
+    }
     Some(NativeClipboardEvent {
         content: Some(image),
-        source_app: foreground_source_app(),
+        source_app,
         sensitive: false,
     })
 }
@@ -603,6 +663,16 @@ mod tests {
         assert!(is_kde_secret_bytes(b"secret\0"));
         assert!(is_kde_secret_bytes(b""));
         assert!(!is_kde_secret_bytes(b"persistent\0"));
+    }
+
+    /// Windows 剪贴板序号守卫只接受同一非零快照；读前读后变化或查询失败
+    /// 都必须丢弃，不能把跨版本敏感判定与正文拼接成事件。
+    #[test]
+    fn clipboard_sequence_guard_rejects_changes_and_zero() {
+        assert!(sequence_is_stable(7, 7));
+        assert!(!sequence_is_stable(7, 8));
+        assert!(!sequence_is_stable(0, 0));
+        assert!(!sequence_is_stable(7, 0));
     }
 
     /// PNG 头解析必须拒绝截断、非 IHDR 与非法魔数，不把随机数据当图片。

@@ -26,6 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use crate::open_file::{MAX_PENDING_OPEN_FILES, validate_open_file_path};
 use crate::placement::WindowPlacement;
 use crate::session::{
     CleanupReport, FocusRestoreRecord, HotkeyState, HotkeyStatus, LauncherUi, RequestError,
@@ -454,6 +455,7 @@ pub struct PlatformRuntime {
     item_hotkeys: Vec<ItemHotkeyBinding>,
     next_item_hotkey_id: i32,
     triggered_items: VecDeque<String>,
+    pending_open_files: VecDeque<std::path::PathBuf>,
     quit_requested: bool,
     shutdown_report: Option<CleanupReport>,
 }
@@ -469,9 +471,24 @@ impl PlatformRuntime {
     /// 必须在与 GPUI 窗口相同的线程调用，且同 profile 已有实例时返回明确错误；
     /// 需要转发已有实例的独立 CLI 使用 `start_with_config` 路径。
     pub fn start(config: SessionConfig, ui: Box<dyn LauncherUi>) -> Result<Self, String> {
+        Self::start_with_open_file(config, ui, None)
+    }
+
+    /// 启动平台会话并可附带一个已校验的本地 `.runba` 路径，供首次启动直接进入预检。
+    ///
+    /// 路径在获取单实例锁前复核，失效或错误后缀不会创建半启动会话；已运行实例的
+    /// 文件打开请求由 IPC 队列转交，本入口不会直接安装或修改插件注册表。
+    pub fn start_with_open_file(
+        config: SessionConfig,
+        ui: Box<dyn LauncherUi>,
+        initial_open_file: Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
         config.validate()?;
+        let initial_open_file = initial_open_file
+            .map(|path| validate_open_file_path(&path))
+            .transpose()?;
         match try_acquire_instance_lock(&config.profile)? {
-            Some(lock) => Self::start_with_lock(config, ui, lock),
+            Some(lock) => Self::start_with_lock_and_open_file(config, ui, lock, initial_open_file),
             None => Err(format!(
                 "已有运行中的 Runba 实例（profile={}）",
                 config.profile
@@ -486,6 +503,16 @@ impl PlatformRuntime {
         config: SessionConfig,
         ui: Box<dyn LauncherUi>,
         lock: InstanceLock,
+    ) -> Result<Self, String> {
+        Self::start_with_lock_and_open_file(config, ui, lock, None)
+    }
+
+    /// 在已取得单实例锁后创建窗口、IPC 服务并预置首个打开插件包请求。
+    fn start_with_lock_and_open_file(
+        config: SessionConfig,
+        ui: Box<dyn LauncherUi>,
+        lock: InstanceLock,
+        initial_open_file: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let signals = Box::new(WindowSignals::default());
         let host_hwnd = create_host_window(&config.profile, &signals)?;
@@ -508,6 +535,7 @@ impl PlatformRuntime {
             item_hotkeys: Vec::new(),
             next_item_hotkey_id: 100,
             triggered_items: VecDeque::new(),
+            pending_open_files: initial_open_file.into_iter().collect(),
             quit_requested: false,
             shutdown_report: None,
         };
@@ -921,6 +949,11 @@ impl PlatformRuntime {
         self.triggered_items.drain(..).collect()
     }
 
+    /// 取出已受理的本地插件包打开请求，交由桌面运行时进入预检/确认流程。
+    pub fn take_open_files(&mut self) -> Vec<std::path::PathBuf> {
+        self.pending_open_files.drain(..).collect()
+    }
+
     /// 处理隐藏宿主窗口过程入队的低层事件。
     fn handle_raw_event(&mut self, event: RawEvent) -> Result<(), String> {
         match event {
@@ -989,6 +1022,15 @@ impl PlatformRuntime {
             SessionRequest::Hide => self.do_hide().map(|()| self.status()),
             SessionRequest::Toggle => self.do_toggle().map(|()| self.status()),
             SessionRequest::Rebind(shortcut) => self.do_rebind(&shortcut).map(|()| self.status()),
+            SessionRequest::OpenFile(path) => validate_open_file_path(&path).and_then(|path| {
+                if self.pending_open_files.len() >= MAX_PENDING_OPEN_FILES {
+                    return Err(format!(
+                        "待处理的插件包过多（上限 {MAX_PENDING_OPEN_FILES} 个），请先完成当前操作"
+                    ));
+                }
+                self.pending_open_files.push_back(path);
+                Ok(self.status())
+            }),
             SessionRequest::Quit => {
                 // 先回复确认再退出循环；客户端会等待本进程真正结束，避免假清理。
                 self.quit_requested = true;

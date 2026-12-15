@@ -7,6 +7,7 @@
 //! tick 调用非阻塞的 `poll()`，`SessionUi` 回调只把显示/隐藏/关闭请求送入
 //! `LauncherUiBridge`，不直接触碰窗口或阻塞事件循环。
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use runba_launcher_view::adapter::LauncherUiBridge;
@@ -15,8 +16,8 @@ use runba_platform::unix::{
     WindowPlacement as UnixPlacement,
 };
 use runba_platform::{
-    CleanupReport, HotkeyState, HotkeyStatus, LauncherUi as _, Rect, SessionConfig, SessionStatus,
-    TrayStatus, WindowPlacement as SharedPlacement,
+    CleanupReport, LauncherUi as _, Rect, SessionConfig, SessionStatus,
+    WindowPlacement as SharedPlacement,
 };
 
 use super::backend::HostShell;
@@ -171,61 +172,21 @@ impl HostShell for UnixHostShell {
     /// 写法，避免 macOS 的 Option/Command 或 Linux 的 Super 与设置回读不一致；冲突时
     /// 给出共享候选列表，真正不可用（Wayland Portal 受限等）保持 Inactive 并保留降级文案。
     fn status(&self) -> SessionStatus {
-        let shortcut = self.session.shortcut_status();
-        let (requested, active_label) = self.session.shared_shortcut_labels();
-        let hotkey = if shortcut.native_registration {
-            let active = active_label.unwrap_or_else(|| requested.clone());
-            HotkeyStatus {
-                requested,
-                active: Some(active),
-                state: HotkeyState::Active,
-                reason: None,
-                suggestions: Vec::new(),
-            }
-        } else if let Some(conflict) = &shortcut.conflict {
-            let suggestions = runba_platform::Shortcut::parse(&requested)
-                .map(|parsed| runba_platform::conflict_suggestions(&parsed))
-                .unwrap_or_default();
-            HotkeyStatus {
-                requested,
-                active: None,
-                state: HotkeyState::Conflict,
-                reason: Some(conflict.clone()),
-                suggestions,
-            }
-        } else {
-            HotkeyStatus::inactive(requested)
-        };
-        let visible = self.session.visible();
+        let mut status = self.session.status_snapshot();
         let latest_placement = *self
             .shared
             .latest_placement
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        SessionStatus {
-            running: true,
-            pid: std::process::id(),
-            profile: self.profile.clone(),
-            version: self.version.clone(),
-            visible,
-            shortcut: hotkey,
-            tray: TrayStatus {
-                available: shortcut.tray_available,
-                reason: shortcut.tray_reason.clone(),
-            },
-            fallback_entries: vec![
-                "托盘菜单".to_owned(),
-                "runba toggle".to_owned(),
-                "runba quit".to_owned(),
-            ],
-            last_placement: latest_placement,
-            visible_rect: if visible {
-                self.bridge.visible_rect()
-            } else {
-                None
-            },
-            last_focus_restore: None,
-        }
+        status.profile = self.profile.clone();
+        status.version = self.version.clone();
+        status.last_placement = latest_placement;
+        status.visible_rect = if status.visible {
+            self.bridge.visible_rect()
+        } else {
+            None
+        };
+        status
     }
 
     /// 事务式改绑全局快捷键；失败时平台保持旧注册，由会话返回可读原因与备用入口。
@@ -242,6 +203,11 @@ impl HostShell for UnixHostShell {
     /// 取出独立快捷键触发的条目 ID，交由后端执行同一打开/预检链路。
     fn take_item_triggers(&mut self) -> Vec<String> {
         self.session.take_item_triggers()
+    }
+
+    /// 取出 Unix 会话从 argv、IPC 或 Finder Apple Event 收到的插件包路径。
+    fn take_open_files(&mut self) -> Vec<PathBuf> {
+        self.session.take_open_files()
     }
 }
 
@@ -279,10 +245,11 @@ impl RuntimeHost for UnixHostShell {
     }
 }
 
-/// 在 GPUI 主线程创建 Unix 平台会话；Forwarded 时返回与 Windows 一致的提示错误。
+/// 在 GPUI 主线程创建 Unix 平台会话；Forwarded 时区分显示请求与打开插件包请求。
 pub(super) fn start_platform(
     bridge: LauncherUiBridge,
     config: &SessionConfig,
+    initial_open_file: Option<&Path>,
 ) -> Result<Box<dyn RuntimeHost>, String> {
     let shared = Arc::new(UnixUiShared::default());
     let proxy = UnixUiProxy {
@@ -293,10 +260,23 @@ pub(super) fn start_platform(
         show_on_start: false,
         embed_in_gpui: true,
     };
-    match UnixSession::start(&config.profile, &config.shortcut, options, Box::new(proxy))? {
+    let has_open_file = initial_open_file.is_some();
+    match UnixSession::start_with_open_file(
+        &config.profile,
+        &config.shortcut,
+        options,
+        Box::new(proxy),
+        initial_open_file.map(Path::to_path_buf),
+        config.product_version.clone(),
+    )? {
         UnixSessionStart::Forwarded => Err(format!(
-            "已有运行中的 Runba 实例（profile={}），已转发显示请求",
-            config.profile
+            "已有运行中的 Runba 实例（profile={}），{}",
+            config.profile,
+            if has_open_file {
+                "已转发打开插件包请求"
+            } else {
+                "已转发显示请求"
+            }
         )),
         UnixSessionStart::Started(session) => Ok(Box::new(UnixHostShell::new(
             *session,

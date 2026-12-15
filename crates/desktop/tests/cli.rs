@@ -129,9 +129,76 @@ fn help_lists_commands() {
         "--test-market",
         "Runba.portable",
         "--profile isolated",
+        "<插件包路径>",
     ] {
         assert!(stdout.contains(needle), "帮助缺少 {needle}");
     }
+}
+
+/// `runba <path>` 在平台初始化前拒绝相对路径、错误后缀、失效文件、过长和多路径参数。
+#[test]
+fn open_package_cli_rejects_invalid_paths_before_platform() {
+    let dir = TestDir::new("cli-open-invalid");
+    let isolated_root = dir.path().join("isolated-root");
+    let wrong = dir.path().join("错误后缀.zip");
+    fs::write(&wrong, b"zip").expect("写入错误后缀文件");
+    let missing = dir.path().join("不存在的包.runba");
+    let valid_shape = dir.path().join("占位.runba");
+    fs::write(&valid_shape, b"zip").expect("写入占位包");
+    let too_long = format!("{}{}", valid_shape.to_string_lossy(), "a".repeat(4200));
+    let iso = isolated_root.to_string_lossy().into_owned();
+    let wrong_text = wrong.to_string_lossy().into_owned();
+    let missing_text = missing.to_string_lossy().into_owned();
+    let valid_text = valid_shape.to_string_lossy().into_owned();
+    let cases: Vec<(Vec<&str>, u32, &str)> = vec![
+        (vec!["relative.runba"], 2, "绝对路径"),
+        (
+            vec![wrong_text.as_str(), "--isolated-root", iso.as_str()],
+            2,
+            ".runba",
+        ),
+        (
+            vec![
+                missing_text.as_str(),
+                "--isolated-root",
+                iso.as_str(),
+                "--profile",
+                "open-missing",
+            ],
+            1,
+            "失效",
+        ),
+        (
+            vec![
+                valid_text.as_str(),
+                valid_text.as_str(),
+                "--isolated-root",
+                iso.as_str(),
+            ],
+            2,
+            "未知参数",
+        ),
+        (
+            vec![too_long.as_str(), "--isolated-root", iso.as_str()],
+            2,
+            "过长",
+        ),
+    ];
+    for (args, expected_code, needle) in cases {
+        let output = run_runba(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code as i32),
+            "参数 {args:?} 退出码不符：stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).expect("错误输出应为 UTF-8");
+        assert!(stderr.contains(needle), "缺少 {needle}: {stderr}");
+    }
+    assert!(
+        !isolated_root.exists(),
+        "非法打开路径不得在平台初始化前创建隔离目录"
+    );
 }
 
 /// 未知参数必须返回用法错误码 2，不能落入默认启动路径假装成功。

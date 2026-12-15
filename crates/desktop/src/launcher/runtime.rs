@@ -5,6 +5,7 @@
 //! 共享 Tokio 运行时，通过后端消息队列回到主线程，避免跨线程触碰窗口/实体。
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -100,6 +101,11 @@ pub(super) trait RuntimeHost: HostShell {
     fn host_window_raw(&self) -> Option<isize> {
         None
     }
+
+    /// 取走平台 IPC/文件关联转交的本地 `.runba` 路径，由主线程送入预检确认。
+    fn take_open_files(&mut self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
@@ -127,6 +133,11 @@ impl RuntimeHost for PlatformRuntime {
     /// 暴露真实隐藏宿主窗口句柄供私有桌面验收投递 WM_HOTKEY，验证独立快捷键链路。
     fn host_window_raw(&self) -> Option<isize> {
         Some(PlatformRuntime::host_window_raw(self))
+    }
+
+    /// 取走 Windows IPC 队列中已校验的本地插件包路径。
+    fn take_open_files(&mut self) -> Vec<PathBuf> {
+        PlatformRuntime::take_open_files(self)
     }
 }
 
@@ -188,6 +199,8 @@ pub struct LauncherRuntime {
     pending_settings: bool,
     active_panel: Option<ActivePanel>,
     pending_panel: Option<PendingPanelRequest>,
+    /// 平台事件或冷启动 argv 转交的插件包路径；等待后端/插件中心就绪后消费。
+    pending_open_files: VecDeque<PathBuf>,
     applied_settings: SettingsState,
     startup_settings_applied: bool,
     initial_shortcut: String,
@@ -213,6 +226,15 @@ pub struct LauncherRuntime {
 }
 
 impl LauncherRuntime {
+    /// 以全局会话入口启动并携带首个 `.runba` 路径；复用 `LauncherRuntime` 已导出接口。
+    pub fn run_gui_session_with_open_file(
+        options: LauncherStartOptions,
+        shortcut_explicit: bool,
+        initial_open_file: Option<PathBuf>,
+    ) -> Result<LauncherRunOutcome, String> {
+        run_gui_session_with_open_file(options, shortcut_explicit, initial_open_file)
+    }
+
     /// 主循环无外部事件时的兜底等待超时。
     ///
     /// 热键、IPC、托盘、视图、后台搜索/索引/插件与设置端口都已通过 Notify 唤醒，
@@ -236,6 +258,25 @@ impl LauncherRuntime {
         options: LauncherStartOptions,
         initial_shortcut_explicit: bool,
     ) -> Result<Self, String> {
+        Self::start_with_shortcut_priority_and_open_file(
+            app,
+            options,
+            initial_shortcut_explicit,
+            None,
+        )
+    }
+
+    /// 启动会话并可选携带首个本地 `.runba` 路径；路径在创建宿主前复核，失效即失败。
+    pub fn start_with_shortcut_priority_and_open_file(
+        app: &mut App,
+        options: LauncherStartOptions,
+        initial_shortcut_explicit: bool,
+        initial_open_file: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let initial_open_file = initial_open_file
+            .map(|path| runba_platform::validate_open_file_path(&path))
+            .transpose()
+            .map_err(|error| format!("无法打开插件包：{error}"))?;
         let mut host = DesktopHost::boot(BootOptions::default())
             .map_err(|error| format!("启动共享运行时宿主失败：{error}"))?;
         let handle = host
@@ -276,7 +317,7 @@ impl LauncherRuntime {
         let window_closed_subscription = app.on_window_closed(move |_app, _window_id| {
             window_closed_wake();
         });
-        let mut platform = match start_platform(bridge, &options) {
+        let mut platform = match start_platform(bridge, &options, initial_open_file.as_deref()) {
             Ok(platform) => platform,
             Err(error) => {
                 let _ = host.shutdown();
@@ -338,6 +379,7 @@ impl LauncherRuntime {
             pending_settings: false,
             active_panel: None,
             pending_panel: None,
+            pending_open_files: initial_open_file.into_iter().collect(),
             applied_settings: SettingsState::default(),
             startup_settings_applied: false,
             initial_shortcut: options.session.shortcut.clone(),
@@ -529,6 +571,10 @@ impl LauncherRuntime {
         if self.platform.poll_events()? {
             self.quit_requested = true;
         }
+        let incoming_open_files = self.platform.take_open_files();
+        for path in incoming_open_files {
+            self.enqueue_open_file(path);
+        }
         let triggers = self.platform.as_shell().take_item_triggers();
         for item_id in triggers {
             let shell = self.platform.as_shell();
@@ -582,6 +628,7 @@ impl LauncherRuntime {
                 self.handle_host_action(cx, action);
             }
         }
+        self.try_process_pending_open_files(cx);
         let updates = self.backend.take_view_updates();
         self.apply_view_updates(cx, updates);
         self.sync_settings_targets(cx);
@@ -728,7 +775,11 @@ impl LauncherRuntime {
                         if candidate.search.index_directories
                             == self.applied_settings.search.index_directories
                         {
-                            self.backend.apply_search_filters(&candidate.search);
+                            // 启动/恢复的自定义目录重载仍在进行时，同目录过滤保存只能
+                            // 更新其候选过滤规则，不能取消目录加载导致自定义目录丢失。
+                            let _ = self
+                                .backend
+                                .apply_search_filters_keeping_matching_reload(&candidate.search);
                             self.applied_settings.search = candidate.search.clone();
                             let _ = reply.send(Ok(HostReadback::Search(candidate.search)));
                         } else {
@@ -903,7 +954,9 @@ impl LauncherRuntime {
                         "索引目录变更需要异步重载，未同步应用",
                     ));
                 }
-                self.backend.apply_search_filters(&state.search);
+                let _ = self
+                    .backend
+                    .apply_search_filters_keeping_matching_reload(&state.search);
                 self.applied_settings.search = state.search.clone();
                 Ok(HostReadback::Search(self.applied_settings.search.clone()))
             }
@@ -1181,17 +1234,22 @@ impl LauncherRuntime {
             None
         };
         let from_settings = expects_reply;
+        // 同目录过滤保存可能已更新在途重载候选规则；完成时应用最新快照并清掉登记。
+        let effective_search = self
+            .backend
+            .take_pending_index_reload(generation)
+            .unwrap_or_else(|| search.clone());
         match result {
             Ok(index) => {
-                let readback = HostReadback::Search(search.clone());
+                let readback = HostReadback::Search(effective_search.clone());
                 let should_apply = match reply {
                     Some(reply) => reply.send(Ok(readback)).is_ok(),
                     None => true,
                 };
                 if should_apply {
-                    self.backend.apply_reloaded_index(index, search);
+                    self.backend.apply_reloaded_index(index, &effective_search);
                     if from_settings {
-                        self.applied_settings.search = search.clone();
+                        self.applied_settings.search = effective_search;
                     }
                 }
             }
@@ -1551,8 +1609,8 @@ impl LauncherRuntime {
             .unwrap_or_default();
         for effect in effects {
             match effect {
-                SettingsHostEffect::HistoryCleared(_) => {
-                    self.backend.clear_history_in_memory();
+                SettingsHostEffect::HistoryCleared { generation, .. } => {
+                    self.backend.clear_history_in_memory(generation);
                 }
                 SettingsHostEffect::PluginPermissionsChanged(outcome) => {
                     self.apply_plugin_permissions_changed(cx, &outcome);
@@ -1829,6 +1887,54 @@ impl LauncherRuntime {
         }
     }
 
+    /// 把平台/冷启动转交的打开路径加入有界主线程队列，避免异常频率占满内存。
+    fn enqueue_open_file(&mut self, path: PathBuf) {
+        if self.pending_open_files.len() >= runba_platform::MAX_PENDING_OPEN_FILES {
+            self.backend.report_host_error(
+                "host:open-file",
+                "打开插件包",
+                format!(
+                    "待处理的插件包过多（上限 {} 个），已忽略新的打开请求",
+                    runba_platform::MAX_PENDING_OPEN_FILES
+                ),
+            );
+            return;
+        }
+        if !self.pending_open_files.contains(&path) {
+            self.pending_open_files.push_back(path);
+        }
+    }
+
+    /// 在初始化完成且插件中心可用后消费一个打开路径并进入现有预检/确认弹层。
+    ///
+    /// 确认弹层由插件中心状态机保护：已有确认时再次调用导入会被拒绝而不覆盖当前
+    /// 待确认包，用户取消后可重新打开同一路径；这里不直接调用任何安装方法。
+    fn try_process_pending_open_files(&mut self, cx: &mut AsyncApp) {
+        if self.pending_open_files.is_empty() || !self.backend.ready() || self.pending_center {
+            return;
+        }
+        let Some(live) = self.integration.as_live_plugins() else {
+            return;
+        };
+        if live.center_backend().is_none() {
+            return;
+        }
+        let Some(path) = self.pending_open_files.pop_front() else {
+            return;
+        };
+        match runba_platform::validate_open_file_path(&path) {
+            Ok(path) => self.request_plugin_center(cx, None, Some(path)),
+            Err(error) => {
+                self.backend.report_host_error(
+                    "host:open-file",
+                    "打开插件包",
+                    format!("无法打开插件包：{error}"),
+                );
+                self.show_launcher();
+            }
+        }
+    }
+
     /// 在真实启动器窗口内创建并嵌入 NSH 面板；成功返回实体，失败保留错误文本。
     fn open_panel_now(
         &mut self,
@@ -1979,7 +2085,6 @@ impl LauncherRuntime {
         }
         let status = self.platform.status();
         self.backend.cancel_work();
-        self.backend.flush_persistence();
         self.integration.cancel_instant();
         self.close_panel(cx);
         self.close_center_window(cx);
@@ -1987,6 +2092,23 @@ impl LauncherRuntime {
         if let Some(host) = self.settings_host.clone() {
             host.close();
         }
+        // 先关闭宿主通道并等待在途设置事务/worker 收尾，确保清除历史等已提交副作用
+        // 全部入队；随后在主线程消费副作用再 flush，避免退出写回旧历史覆盖清除结果。
+        if let Some(service) = self
+            .integration
+            .as_live_plugins()
+            .and_then(|live| live.settings_service())
+        {
+            if let Some(handle) = self.host.runtime_handle() {
+                let _ = handle
+                    .spawn_blocking(move || service.wait_for_workers_idle())
+                    .await;
+            } else {
+                service.wait_for_workers_idle();
+            }
+        }
+        self.handle_settings_service_effects(cx);
+        self.backend.flush_persistence();
         let integration = Arc::clone(&self.integration);
         if let Some(handle) = self.host.runtime_handle() {
             let _ = handle.spawn_blocking(move || integration.shutdown()).await;
@@ -2053,10 +2175,15 @@ fn readback_for(section: SettingsSection, state: &SettingsState) -> HostReadback
 fn start_platform(
     bridge: LauncherUiBridge,
     options: &LauncherStartOptions,
+    initial_open_file: Option<&Path>,
 ) -> Result<Box<dyn RuntimeHost>, String> {
     let mut platform_config = options.session.clone();
     platform_config.show_on_start = false;
-    let runtime = PlatformRuntime::start(platform_config, Box::new(bridge))?;
+    let runtime = PlatformRuntime::start_with_open_file(
+        platform_config,
+        Box::new(bridge),
+        initial_open_file.map(Path::to_path_buf),
+    )?;
     Ok(Box::new(runtime))
 }
 
@@ -2065,8 +2192,9 @@ fn start_platform(
 fn start_platform(
     bridge: LauncherUiBridge,
     options: &LauncherStartOptions,
+    initial_open_file: Option<&Path>,
 ) -> Result<Box<dyn RuntimeHost>, String> {
-    super::unix_platform::start_platform(bridge, &options.session)
+    super::unix_platform::start_platform(bridge, &options.session, initial_open_file)
 }
 
 /// 其他未实现平台明确报告不支持，不创建半启动会话。
@@ -2074,6 +2202,7 @@ fn start_platform(
 fn start_platform(
     _bridge: LauncherUiBridge,
     _options: &LauncherStartOptions,
+    _initial_open_file: Option<&Path>,
 ) -> Result<Box<dyn RuntimeHost>, String> {
     Err("当前目标平台尚未实现真实桌面启动器会话".to_owned())
 }
@@ -2091,6 +2220,15 @@ pub fn run_gui_session_with_shortcut_priority(
     options: LauncherStartOptions,
     shortcut_explicit: bool,
 ) -> Result<LauncherRunOutcome, String> {
+    run_gui_session_with_open_file(options, shortcut_explicit, None)
+}
+
+/// 启动真实 GUI 会话并可携带首个 `.runba` 路径，供 `runba <路径>` 冷启动使用。
+pub fn run_gui_session_with_open_file(
+    options: LauncherStartOptions,
+    shortcut_explicit: bool,
+    initial_open_file: Option<PathBuf>,
+) -> Result<LauncherRunOutcome, String> {
     let outcome: Arc<Mutex<Option<Result<LauncherRunOutcome, String>>>> =
         Arc::new(Mutex::new(None));
     let outcome_for_run = Arc::clone(&outcome);
@@ -2104,7 +2242,8 @@ pub fn run_gui_session_with_shortcut_priority(
     application.run(move |cx: &mut App| {
         let outcome = Arc::clone(&outcome_for_run);
         cx.spawn(async move |cx: &mut AsyncApp| {
-            let result = run_session_foreground(cx, options, shortcut_explicit).await;
+            let result =
+                run_session_foreground(cx, options, shortcut_explicit, initial_open_file).await;
             *outcome
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
@@ -2124,9 +2263,15 @@ async fn run_session_foreground(
     cx: &mut AsyncApp,
     options: LauncherStartOptions,
     shortcut_explicit: bool,
+    initial_open_file: Option<PathBuf>,
 ) -> Result<LauncherRunOutcome, String> {
     let mut session = cx.update(|app| {
-        LauncherRuntime::start_with_shortcut_priority(app, options, shortcut_explicit)
+        LauncherRuntime::start_with_shortcut_priority_and_open_file(
+            app,
+            options,
+            shortcut_explicit,
+            initial_open_file,
+        )
     })?;
     let mut fatal_error = None;
     loop {

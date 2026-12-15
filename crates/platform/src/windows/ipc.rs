@@ -33,7 +33,7 @@ use crate::session::{
 use crate::windows::tray::WM_APP_IPC;
 use crate::windows::win32;
 
-const MAX_LINE_BYTES: usize = 4096;
+const MAX_LINE_BYTES: usize = crate::open_file::MAX_SESSION_REQUEST_BYTES;
 const CLIENT_READ_LIMIT: usize = 64 * 1024;
 
 /// IPC 线程与平台会话共享的唤醒槽；发送请求后直接 Notify 主循环，
@@ -86,8 +86,8 @@ impl IpcServer {
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
-                4096,
-                4096,
+                MAX_LINE_BYTES as u32,
+                MAX_LINE_BYTES as u32,
                 0,
                 ptr::null(),
             )

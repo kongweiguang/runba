@@ -574,6 +574,7 @@ fn item_menu_actions_and_disabled_entries() {
             "打开",
             "复制路径",
             "固定到首页",
+            "设置别名…",
             "设置独立快捷键…",
             "在文件夹中显示",
             "从最近使用中移除"
@@ -599,17 +600,18 @@ fn item_menu_actions_and_disabled_entries() {
     controller.select_key("pinned:builtin:downloads");
     assert!(controller.open_item_menu_for_selected());
     let entries = controller.item_menu_entries();
-    assert!(!entries[5].enabled, "不在最近使用应禁用移除");
+    assert_eq!(entries.len(), 7);
+    assert!(!entries[6].enabled, "不在最近使用应禁用移除");
     assert!(controller.item_menu_move(-1));
     assert_eq!(
         controller.action_menu().map(|menu| menu.active),
-        Some(4),
+        Some(5),
         "应跳过禁用的最后一项"
     );
     // 向下循环回首项。
     assert!(controller.item_menu_move(1));
     assert_eq!(controller.action_menu().map(|menu| menu.active), Some(0));
-    assert!(!controller.item_menu_click(5));
+    assert!(!controller.item_menu_click(6));
     controller.close_item_menu();
 
     // 插件命令：复制插件 ID、隐藏“在文件夹中显示”禁用；执行 TogglePin 并裁剪效果。
@@ -621,7 +623,8 @@ fn item_menu_actions_and_disabled_entries() {
     let entries = controller.item_menu_entries();
     assert_eq!(entries[1].label, "复制插件 ID");
     assert!(entries[1].enabled);
-    assert!(!entries[4].enabled);
+    assert_eq!(entries[3].label, "设置别名…");
+    assert!(!entries[5].enabled);
     assert!(controller.item_menu_click(1));
     let events = controller.take_events();
     assert!(events.iter().any(|event| matches!(
@@ -646,7 +649,7 @@ fn item_menu_actions_and_disabled_entries() {
     controller.select_key(&format!("recent:{}", custom.id));
     assert!(controller.open_item_menu_for_selected());
     let entries = controller.item_menu_entries();
-    assert!(!entries[1].enabled && !entries[4].enabled);
+    assert!(!entries[1].enabled && !entries[5].enabled);
     assert!(controller.item_menu_move(1));
     assert_eq!(controller.action_menu().map(|menu| menu.active), Some(2));
     assert!(controller.item_menu_click(2));
@@ -885,7 +888,7 @@ fn item_menu_placement_is_clamped_within_window() {
     assert!(menu.placement.left + menu.placement.width <= 800.0 - 12.0 + 0.01);
     assert!(menu.placement.top + menu.placement.height <= 440.0 - 12.0 + 0.01);
     assert_eq!(menu.placement.width, 248.0);
-    assert_eq!(menu.placement.height, 6.0 * 2.0 + 24.0 + 6.0 * 33.0);
+    assert_eq!(menu.placement.height, 6.0 * 2.0 + 24.0 + 7.0 * 33.0);
     controller.close_item_menu();
     // 最右列固定组条目：右边夹紧，纵向按需翻转/夹紧。
     controller.toggle_group(GroupKind::Pinned);

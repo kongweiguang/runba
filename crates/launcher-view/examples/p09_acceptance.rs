@@ -1383,13 +1383,14 @@ async fn run_all(
             "ctrl_k_opens_item_menu_for_selection",
             menu.as_ref()
                 .is_some_and(|menu| menu.target_key == "recent:app:zed" && menu.active == 0)
-                && labels.len() == 6
+                && labels.len() == 7
                 && labels[0] == "打开"
                 && labels[1] == "复制路径"
                 && labels[2] == "固定到首页"
-                && labels[3] == "设置独立快捷键…"
-                && labels[4] == "在文件夹中显示"
-                && labels[5] == "从最近使用中移除"
+                && labels[3] == "设置别名…"
+                && labels[4] == "设置独立快捷键…"
+                && labels[5] == "在文件夹中显示"
+                && labels[6] == "从最近使用中移除"
                 && entries.iter().all(|entry| entry.enabled),
             format!(
                 "labels={labels:?} menu={:?}",

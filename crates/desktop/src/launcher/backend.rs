@@ -25,13 +25,14 @@ use runba_infrastructure::{
 };
 use runba_launcher_view::{
     IconSpec, InstantResult, ItemKind, ItemSource, LauncherContext, LauncherData, LauncherEvent,
-    LauncherItem, SearchOutcome,
+    LauncherItem, SearchOutcome, normalize_alias_input,
 };
 use runba_platform::{HotkeyState, SessionStatus};
 use runba_search::{CommandItem, QuerySession, SearchEngine, SearchError};
 use runba_settings_view::{
-    CommandTarget, CustomAction, CustomEntry, CustomSettings, HostReadback, PortError,
-    SearchSettings, expand_command_args, expand_text_template, web_search_url,
+    AliasBinding, CommandTarget, CustomAction, CustomEntry, CustomSettings, HostReadback,
+    PortError, SETTINGS_KEY, SETTINGS_NAMESPACE, SearchSettings, SettingsState,
+    expand_command_args, expand_text_template, validate_state, web_search_url,
 };
 use tokio::runtime::Handle;
 
@@ -140,8 +141,13 @@ pub(super) enum UiMessage {
 type IndexReplySender = std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>;
 
 /// 持久化写队列命令；带 ack 的命令用于退出前 flush，写入任务按到达顺序串行落盘。
+/// `settings_aliases` 非空时同一次落盘先把别名合并进 P21 `app/settings.v1`，确保设置页
+/// 与重启后的别名权威源一致，避免只在启动器状态中留下列名。
 struct PersistCommand {
     state: LauncherPersistedState,
+    settings_aliases: Option<Vec<AliasBinding>>,
+    /// 状态生成时宿主已观察到的历史清除代次；旧代次写入不得恢复已清除历史。
+    history_generation: u64,
     ack: Option<oneshot::Sender<Result<(), String>>>,
 }
 
@@ -456,6 +462,69 @@ fn storage_error_text(error: &StorageError) -> String {
     )
 }
 
+/// 把启动器别名列表合并进设置快照 `app/settings.v1` 并回读验证。
+///
+/// 只修改 `custom.aliases`，保留设置页其他分组与别名显示顺序；使用完整
+/// `SettingsState` 解析与 `validate_state` 校验，拒绝在损坏/不兼容设置上静默覆盖。
+async fn sync_settings_aliases(
+    storage: &StorageService,
+    desired: Vec<AliasBinding>,
+) -> Result<(), String> {
+    let raw = storage
+        .settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY)
+        .await
+        .map_err(|error| storage_error_text(&error))?;
+    let mut settings: SettingsState = match raw {
+        Some(value) => serde_json::from_value(value)
+            .map_err(|error| format!("设置快照无法解析，别名未写入：{error}"))?,
+        None => SettingsState::default(),
+    };
+    let desired_map: HashMap<String, String> = desired
+        .into_iter()
+        .map(|binding| (binding.item_id, binding.alias))
+        .collect();
+    let mut merged = Vec::with_capacity(desired_map.len());
+    let mut seen = HashSet::new();
+    for binding in std::mem::take(&mut settings.custom.aliases) {
+        if let Some(alias) = desired_map.get(&binding.item_id)
+            && seen.insert(binding.item_id.clone())
+        {
+            merged.push(AliasBinding {
+                item_id: binding.item_id,
+                alias: alias.clone(),
+            });
+        }
+    }
+    let mut remaining: Vec<(String, String)> = desired_map
+        .into_iter()
+        .filter(|(item_id, _)| !seen.contains(item_id))
+        .collect();
+    remaining.sort_by(|left, right| left.0.cmp(&right.0));
+    for (item_id, alias) in remaining {
+        merged.push(AliasBinding { item_id, alias });
+    }
+    settings.custom.aliases = merged;
+    validate_state(&settings)
+        .map_err(|error| format!("别名与设置校验失败：{}", error.message()))?;
+    let value =
+        serde_json::to_value(&settings).map_err(|error| format!("设置快照序列化失败：{error}"))?;
+    storage
+        .settings_set(SETTINGS_NAMESPACE, SETTINGS_KEY, value)
+        .await
+        .map_err(|error| storage_error_text(&error))?;
+    let stored = storage
+        .settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY)
+        .await
+        .map_err(|error| storage_error_text(&error))?
+        .ok_or_else(|| "设置别名写入后未读回设置快照".to_owned())?;
+    let readback: SettingsState =
+        serde_json::from_value(stored).map_err(|error| format!("设置别名回读解析失败：{error}"))?;
+    if readback.custom.aliases != settings.custom.aliases {
+        return Err("设置别名回读与期望不一致".to_owned());
+    }
+    Ok(())
+}
+
 /// 在共享 Tokio 执行器上打开 P06 存储、读取持久化状态并打开 P07 真实索引。
 ///
 /// 全部阻塞 I/O 使用 `spawn_blocking`；失败时返回可分类的组件名和可重试原因，
@@ -578,6 +647,10 @@ pub(super) struct LauncherBackend {
     index_reload_generation: Arc<AtomicU64>,
     /// 当前等待主线程应答的索引重载回复发送端；取消时直接丢弃以立即唤醒设置 worker。
     active_index_reply: Arc<Mutex<Option<(u64, IndexReplySender)>>>,
+    /// 在途索引重载的最新候选搜索配置；同目录过滤保存只更新它而不取消加载。
+    pending_index_reload: Option<(u64, SearchSettings)>,
+    /// 当前窗口已应用的历史清除代次；用于宿主持久化拒绝旧历史快照。
+    history_clear_generation: u64,
     instant_generation: u64,
     pending_instant: Option<(u64, String, InstantResult)>,
     history_enabled: bool,
@@ -641,6 +714,8 @@ impl LauncherBackend {
             applied_refresh_sequence: 0,
             index_reload_generation: Arc::new(AtomicU64::new(0)),
             active_index_reply: Arc::new(Mutex::new(None)),
+            pending_index_reload: None,
+            history_clear_generation: 0,
             instant_generation: 0,
             pending_instant: None,
             history_enabled: true,
@@ -791,8 +866,48 @@ impl LauncherBackend {
         };
         let _ = sender.send(PersistCommand {
             state: self.state.clone(),
+            settings_aliases: None,
+            history_generation: self.history_clear_generation,
             ack: None,
         });
+    }
+
+    /// 把启动器状态与完整别名映射一起落盘；别名变更时让设置页读到的别名与启动器一致。
+    fn persist_state_with_settings_aliases(&mut self) {
+        let Some(sender) = &self.persist_tx else {
+            return;
+        };
+        let _ = sender.send(PersistCommand {
+            state: self.state.clone(),
+            settings_aliases: Some(self.settings_alias_bindings()),
+            history_generation: self.history_clear_generation,
+            ack: None,
+        });
+    }
+
+    /// 把启动器稳定 ID 映射回设置页条目 ID：自定义条目的 `user:` 前缀只在启动器内部使用。
+    fn settings_alias_item_id(&self, item_id: &str) -> String {
+        if let Some(stripped) = item_id.strip_prefix("user:")
+            && self.custom_entries.iter().any(|entry| entry.id == stripped)
+        {
+            return stripped.to_owned();
+        }
+        item_id.to_owned()
+    }
+
+    /// 构造需要写入设置快照的完整别名列表，包含目录中暂时不可见条目的别名。
+    fn settings_alias_bindings(&self) -> Vec<AliasBinding> {
+        let mut bindings: Vec<AliasBinding> = self
+            .state
+            .aliases
+            .iter()
+            .map(|(item_id, alias)| AliasBinding {
+                item_id: self.settings_alias_item_id(item_id),
+                alias: alias.clone(),
+            })
+            .collect();
+        bindings.sort_by(|left, right| left.item_id.cmp(&right.item_id));
+        bindings
     }
 
     /// 在共享执行器上启动串行写任务，合并连续变更并支持退出前带 ack 的 flush。
@@ -800,6 +915,13 @@ impl LauncherBackend {
         let Some(storage) = self.storage.clone() else {
             return;
         };
+        // 真实桌面组合根提供共享 SettingsService：启动器状态与 settings.v1 别名写入
+        // 统一进入设置事务锁，避免与设置窗口并发读改写互相覆盖；纯后端隔离测试无
+        // 插件服务时退回直接存储写入。
+        let settings_service = self
+            .integration
+            .as_live_plugins()
+            .and_then(|live| live.settings_service());
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<PersistCommand>();
         let queue = self.queue.clone();
         let task = self.handle.spawn(async move {
@@ -810,18 +932,53 @@ impl LauncherBackend {
                 }
                 while let Ok(mut next) = receiver.try_recv() {
                     command.state = next.state;
+                    // 连续变更合并时保留别名同步意图，避免后到的普通状态写入把同步标记抹掉。
+                    if next.settings_aliases.is_some() {
+                        command.settings_aliases = next.settings_aliases;
+                    }
+                    command.history_generation =
+                        command.history_generation.max(next.history_generation);
                     if let Some(ack) = next.ack.take() {
                         acks.push(ack);
                     }
                 }
-                let result = match serde_json::to_value(&command.state) {
-                    Ok(value) => storage
-                        .settings_set(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, value)
+                let serialized = serde_json::to_value(&command.state)
+                    .map_err(|error| format!("状态序列化失败：{error}"));
+                let result = match (serialized, settings_service.clone()) {
+                    (Err(error), _) => Err(error),
+                    (Ok(value), Some(service)) => {
+                        let aliases = command.settings_aliases.take();
+                        let generation = command.history_generation;
+                        match tokio::task::spawn_blocking(move || {
+                            service.persist_launcher_state(value, aliases, generation)
+                        })
                         .await
-                        .map_err(|error| {
-                            format!("{}（{}）", error.message(), error.kind().as_str())
-                        }),
-                    Err(error) => Err(format!("状态序列化失败：{error}")),
+                        {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => {
+                                Err(format!("{}（{}）", error.message(), error.kind().as_str()))
+                            }
+                            Err(join) => Err(format!("启动器持久化任务异常终止：{join}")),
+                        }
+                    }
+                    (Ok(value), None) => {
+                        async {
+                            if let Some(bindings) = command.settings_aliases.take() {
+                                sync_settings_aliases(&storage, bindings).await?;
+                            }
+                            storage
+                                .settings_set(
+                                    LAUNCHER_SETTINGS_NAMESPACE,
+                                    LAUNCHER_STATE_KEY,
+                                    value,
+                                )
+                                .await
+                                .map_err(|error| {
+                                    format!("{}（{}）", error.message(), error.kind().as_str())
+                                })
+                        }
+                        .await
+                    }
                 };
                 if result.is_err() {
                     send_message(
@@ -850,6 +1007,8 @@ impl LauncherBackend {
         if sender
             .send(PersistCommand {
                 state,
+                settings_aliases: None,
+                history_generation: self.history_clear_generation,
                 ack: Some(ack_sender),
             })
             .is_ok()
@@ -886,6 +1045,7 @@ impl LauncherBackend {
     /// 递增索引重载代号并丢弃等待回复的发送端；代号与槽位在同一把锁内更新，
     /// 避免后台任务在取消与投递消息之间留下仍存活的回复通道使退出等到端口超时。
     fn invalidate_index_reloads(&mut self) {
+        self.pending_index_reload = None;
         let pending_reply = {
             let mut slot = self
                 .active_index_reply
@@ -895,6 +1055,18 @@ impl LauncherBackend {
             slot.take()
         };
         drop(pending_reply);
+    }
+
+    /// 取回指定代次在途重载的最新搜索配置；调用方据此应用最新过滤规则。
+    pub(super) fn take_pending_index_reload(&mut self, generation: u64) -> Option<SearchSettings> {
+        if self
+            .pending_index_reload
+            .as_ref()
+            .is_some_and(|(queued, _)| *queued == generation)
+        {
+            return self.pending_index_reload.take().map(|(_, search)| search);
+        }
+        None
     }
 
     /// 判断索引重载消息是否仍属于当前代次；恢复、退出或新重载后的旧结果必须丢弃。
@@ -951,6 +1123,7 @@ impl LauncherBackend {
         self.state = LauncherPersistedState::default();
         self.index_report = None;
         self.applied_refresh_sequence = 0;
+        self.history_clear_generation = 0;
         self.history_enabled = true;
         self.launch_inflight = false;
         self.last_persist_error = None;
@@ -1173,6 +1346,11 @@ impl LauncherBackend {
     /// 又用旧目录与忽略规则覆盖这次即时生效的结果。
     pub(super) fn apply_search_filters(&mut self, search: &SearchSettings) {
         self.invalidate_index_reloads();
+        self.apply_search_filters_inner(search);
+    }
+
+    /// 只更新过滤规则并重建目录/搜索引擎，不触碰在途索引重载代号。
+    fn apply_search_filters_inner(&mut self, search: &SearchSettings) {
         self.ignore_patterns = search.ignore_patterns.clone();
         if let Some(index) = self.index.clone() {
             let filtered: Vec<runba_app_index::AppEntry> = {
@@ -1202,6 +1380,33 @@ impl LauncherBackend {
             let query = self.current_query.clone();
             self.start_search(&query);
         }
+    }
+
+    /// 当在途索引重载正是为当前目录列表加载时，保留它并更新候选过滤规则。
+    ///
+    /// 启动/恢复阶段的自定义目录重载尚未完成时，设置页只改忽略规则不能被即时
+    /// 过滤路径取消，否则自定义目录不会加载；目录不同的旧重载仍按原语义失效。
+    pub(super) fn apply_search_filters_keeping_matching_reload(
+        &mut self,
+        search: &SearchSettings,
+    ) -> bool {
+        let matches_pending = self
+            .pending_index_reload
+            .as_mut()
+            .is_some_and(|(_, pending)| {
+                if pending.index_directories == search.index_directories {
+                    *pending = search.clone();
+                    true
+                } else {
+                    false
+                }
+            });
+        if matches_pending {
+            self.apply_search_filters_inner(search);
+        } else {
+            self.apply_search_filters(search);
+        }
+        matches_pending
     }
 
     /// 在后台按新增索引目录重新打开 P07 `AppIndex`；结果带回主线程后再原子替换旧索引。
@@ -1239,6 +1444,7 @@ impl LauncherBackend {
             (generation, previous.map(|(_, sender)| sender))
         };
         drop(previous_reply);
+        self.pending_index_reload = Some((generation, search.clone()));
         let generation_clock = Arc::clone(&self.index_reload_generation);
         handle.spawn_blocking(move || {
             // P07 打开已有快照时只恢复旧条目，不会按新来源计划重扫；额外目录设置
@@ -1503,6 +1709,19 @@ impl LauncherBackend {
                 }
                 self.rebuild_and_push_data();
             }
+            LauncherEvent::SetAlias { item_id, alias } => {
+                if let Err(reason) = self.set_alias(&item_id, alias.as_deref()) {
+                    // 后端二次校验失败时保留旧别名，回推权威数据并显示可恢复错误卡。
+                    self.emit_error("host:alias", Some("别名"), reason);
+                    self.rebuild_and_push_data();
+                }
+            }
+            LauncherEvent::ReorderPinned { ordered_ids } => {
+                if self.state.reorder_pinned_visible(&ordered_ids) {
+                    self.persist_state();
+                    self.rebuild_and_push_data();
+                }
+            }
             LauncherEvent::RemoveRecent { item_id } => {
                 if self.state.remove_recent(&item_id) {
                     self.persist_state();
@@ -1747,39 +1966,41 @@ impl LauncherBackend {
             })
             .collect();
         let old_ids: Vec<String> = self.state.aliases.keys().cloned().collect();
-        let mut changed = false;
-        for id in old_ids {
-            if !desired.contains_key(&id) {
-                if self.state.set_alias(&id, None) {
-                    changed = true;
-                }
-                if let Some(engine) = &self.engine {
-                    let mut guard = engine
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.clear_alias(&ItemId(id));
-                }
+        // 设置页整组别名可能互换名称，先整组校验替换状态可避免逐项临时冲突误拒。
+        let mut next_state = self.state.clone();
+        let changed = match next_state.replace_aliases_checked(desired.clone()) {
+            Ok(changed) => changed,
+            Err(reason) => {
+                self.spawn_diagnostic(
+                    DiagnosticLevel::Warn,
+                    "alias-apply-failed",
+                    vec![DiagnosticField::redacted("alias")],
+                );
+                let _ = reason;
+                return;
             }
-        }
-        for (id, alias) in desired {
-            if self.state.set_alias(&id, Some(&alias)) {
-                changed = true;
+        };
+        self.state = next_state;
+        if let Some(engine) = &self.engine {
+            let mut guard = engine
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in old_ids {
+                guard.clear_alias(&ItemId(id));
             }
-            if let Some(engine) = &self.engine {
-                let mut guard = engine
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = guard.set_alias(&ItemId(id), &alias);
+            for (id, alias) in &desired {
+                let _ = guard.set_alias(&ItemId(id.clone()), alias);
             }
         }
         if changed {
+            // 设置页本身就是权威源，这里只回写启动器状态，不再反向改写 settings.v1。
             self.persist_state();
         }
+        // 别名映射影响所有网格与当前查询的显示/高亮，即使搜索中也要回推数据。
+        self.rebuild_and_push_data();
         if !self.current_query.trim().is_empty() {
             let query = self.current_query.clone();
             self.start_search(&query);
-        } else {
-            self.rebuild_and_push_data();
         }
     }
 
@@ -1792,8 +2013,9 @@ impl LauncherBackend {
         self.rebuild_and_push_data();
     }
 
-    /// P21 清除历史成功后同步清空内存状态，避免后续持久化用旧快照覆盖清空结果。
-    pub(super) fn clear_history_in_memory(&mut self) {
+    /// P21 清除历史成功后同步清空内存状态并记录已提交代次，避免后续持久化恢复旧历史。
+    pub(super) fn clear_history_in_memory(&mut self, history_generation: u64) {
+        self.history_clear_generation = self.history_clear_generation.max(history_generation);
         self.state.recent_ids.clear();
         self.state.history.clear();
         self.persist_state();
@@ -2444,7 +2666,7 @@ impl LauncherBackend {
         }
     }
 
-    /// 设置或清除别名：先由 P08 校验，再更新持久化状态并重排当前查询。
+    /// 设置或清除别名：先按设置页同规则校验冲突，再同步搜索、启动器状态与 settings.v1。
     pub(super) fn set_alias(&mut self, item_id: &str, alias: Option<&str>) -> Result<(), String> {
         if !self.ready {
             return Err("应用索引尚未就绪".to_owned());
@@ -2452,12 +2674,15 @@ impl LauncherBackend {
         let Some(engine) = self.engine.clone() else {
             return Err("应用索引尚未就绪".to_owned());
         };
+        let normalized = normalize_alias_input(alias.unwrap_or(""))?;
+        let mut next_state = self.state.clone();
+        let changed = next_state.set_alias_checked(item_id, normalized.as_deref())?;
         let id = ItemId(item_id.to_owned());
         {
             let mut guard = engine
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match alias.map(str::trim).filter(|alias| !alias.is_empty()) {
+            match normalized.as_deref() {
                 Some(alias) => guard
                     .set_alias(&id, alias)
                     .map_err(|error| error.to_string())?,
@@ -2466,9 +2691,12 @@ impl LauncherBackend {
                 }
             }
         }
-        if self.state.set_alias(item_id, alias) {
-            self.persist_state();
+        if changed {
+            self.state = next_state;
+            self.persist_state_with_settings_aliases();
         }
+        // 别名显示映射与当前查询命中高亮都依赖最新数据快照，先回推再异步重搜。
+        self.rebuild_and_push_data();
         if !self.current_query.trim().is_empty() {
             let query = self.current_query.clone();
             self.start_search(&query);
@@ -2983,9 +3211,13 @@ mod tests {
             &mut shell,
         );
         assert_eq!(backend.state().pinned_ids, vec![item_id.clone()]);
-        backend
-            .set_alias(&item_id, Some("demo"))
-            .expect("设置别名应成功");
+        backend.handle_event(
+            LauncherEvent::SetAlias {
+                item_id: item_id.clone(),
+                alias: Some("demo".to_owned()),
+            },
+            &mut shell,
+        );
         assert_eq!(
             backend.state().aliases.get(&item_id).map(String::as_str),
             Some("demo")
@@ -3166,6 +3398,238 @@ mod tests {
                 .iter()
                 .any(|update| matches!(update, ViewUpdate::Data(_)))
         );
+        stop_backend(backend, host);
+    }
+
+    /// P25g 真实后端闭环：固定重排保留隐藏项、别名冲突保持旧值并同步设置快照、重启保持且设置整组互换生效。
+    #[test]
+    fn grid_reorder_alias_conflict_settings_sync_and_restart() {
+        let root = TestRoot::new("p10-grid-manage");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let icon_file = root.root.join("grid-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        let alpha = create_app_fixture(
+            &apps,
+            &root.root,
+            "Alpha Grid",
+            "Alpha Grid",
+            "--alpha",
+            &icon_file,
+        );
+        let beta = create_app_fixture(
+            &apps,
+            &root.root,
+            "Beta Grid",
+            "Beta Grid",
+            "--beta",
+            &icon_file,
+        );
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths.clone(), apps.clone());
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 2
+        ));
+        let mut items: Vec<_> = backend.catalog().values().cloned().collect();
+        items.sort_by(|left, right| left.title.cmp(&right.title));
+        let (alpha_item, beta_item) = (items[0].clone(), items[1].clone());
+        assert_eq!(alpha_item.title, "Alpha Grid");
+        assert_eq!(beta_item.title, "Beta Grid");
+        let (alpha_id, beta_id) = (alpha_item.id.clone(), beta_item.id.clone());
+
+        // 固定两个真实条目后插入一个目录中不存在的隐藏固定 ID，可见重排不能把它丢掉。
+        backend.handle_event(
+            LauncherEvent::PinChanged {
+                item: alpha_item,
+                pinned: true,
+            },
+            &mut shell,
+        );
+        backend.handle_event(
+            LauncherEvent::PinChanged {
+                item: beta_item,
+                pinned: true,
+            },
+            &mut shell,
+        );
+        assert_eq!(
+            backend.state().pinned_ids,
+            vec![alpha_id.clone(), beta_id.clone()]
+        );
+        backend
+            .state
+            .pinned_ids
+            .insert(1, "plugin:hidden:cmd".to_owned());
+        backend.handle_event(
+            LauncherEvent::ReorderPinned {
+                ordered_ids: vec![beta_id.clone(), alpha_id.clone()],
+            },
+            &mut shell,
+        );
+        let expected_pinned = vec![
+            beta_id.clone(),
+            "plugin:hidden:cmd".to_owned(),
+            alpha_id.clone(),
+        ];
+        assert_eq!(backend.state().pinned_ids, expected_pinned);
+        // 重复 ID 批次整批拒绝，不产生半更新或重复条目。
+        backend.handle_event(
+            LauncherEvent::ReorderPinned {
+                ordered_ids: vec![beta_id.clone(), beta_id.clone()],
+            },
+            &mut shell,
+        );
+        assert_eq!(backend.state().pinned_ids, expected_pinned);
+
+        // 通过视图事件设置别名、触发冲突/非法输入；旧别名保持且设置页快照同步一致。
+        backend.handle_event(
+            LauncherEvent::SetAlias {
+                item_id: alpha_id.clone(),
+                alias: Some("demo".to_owned()),
+            },
+            &mut shell,
+        );
+        backend.handle_event(
+            LauncherEvent::SetAlias {
+                item_id: beta_id.clone(),
+                alias: Some("later".to_owned()),
+            },
+            &mut shell,
+        );
+        backend.take_view_updates();
+        backend.handle_event(
+            LauncherEvent::SetAlias {
+                item_id: beta_id.clone(),
+                alias: Some("DEMO".to_owned()),
+            },
+            &mut shell,
+        );
+        let conflict_updates = backend.take_view_updates();
+        assert!(conflict_updates.iter().any(|update| matches!(
+            update,
+            ViewUpdate::Error { item_id, reason, .. }
+                if item_id == "host:alias" && reason.contains("已被占用")
+        )));
+        backend.handle_event(
+            LauncherEvent::SetAlias {
+                item_id: beta_id.clone(),
+                alias: Some("two words".to_owned()),
+            },
+            &mut shell,
+        );
+        assert_eq!(
+            backend.state().aliases.get(&beta_id).map(String::as_str),
+            Some("later")
+        );
+        assert_eq!(
+            backend.state().aliases.get(&alpha_id).map(String::as_str),
+            Some("demo")
+        );
+
+        let storage = backend.storage.clone().expect("持久化存储已就绪");
+        let handle = host.runtime_handle().expect("共享运行时");
+        let expected_aliases = backend.state().aliases.clone();
+        assert!(
+            pump_until(&mut backend, &mut shell, Duration::from_secs(5), |_| {
+                let launcher_raw = handle
+                    .block_on(storage.settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY))
+                    .ok()
+                    .flatten();
+                let settings_raw = handle
+                    .block_on(storage.settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY))
+                    .ok()
+                    .flatten();
+                let launcher_ok = launcher_raw
+                    .and_then(|value| serde_json::from_value::<LauncherPersistedState>(value).ok())
+                    .is_some_and(|state| {
+                        state.pinned_ids == expected_pinned && state.aliases == expected_aliases
+                    });
+                let settings_ok = settings_raw
+                    .and_then(|value| serde_json::from_value::<SettingsState>(value).ok())
+                    .is_some_and(|settings| {
+                        validate_state(&settings).is_ok()
+                            && settings.custom.aliases.len() == 2
+                            && settings.custom.aliases.iter().any(|binding| {
+                                binding.item_id == alpha_id && binding.alias == "demo"
+                            })
+                            && settings.custom.aliases.iter().any(|binding| {
+                                binding.item_id == beta_id && binding.alias == "later"
+                            })
+                    });
+                launcher_ok && settings_ok
+            }),
+            "启动器状态与 settings.v1 别名应同步落盘"
+        );
+
+        stop_backend(backend, host);
+        let _ = (alpha, beta);
+
+        // 重启后按稳定 ID 恢复固定顺序（含隐藏项）与别名；设置页整组互换别名仍可生效。
+        let host = DesktopHost::boot(BootOptions::default()).expect("重启共享宿主");
+        let mut backend = start_backend(&host, paths.clone(), apps.clone());
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 2
+        ));
+        assert_eq!(backend.state().pinned_ids, expected_pinned);
+        assert_eq!(backend.state().aliases, expected_aliases);
+        backend.apply_settings_aliases(&[
+            AliasBinding {
+                item_id: alpha_id.clone(),
+                alias: "later".to_owned(),
+            },
+            AliasBinding {
+                item_id: beta_id.clone(),
+                alias: "demo".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            backend.state().aliases.get(&alpha_id).map(String::as_str),
+            Some("later")
+        );
+        assert_eq!(
+            backend.state().aliases.get(&beta_id).map(String::as_str),
+            Some("demo")
+        );
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "later".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(5),
+                |backend| backend.current_search().is_some_and(|search| {
+                    search.query == "later"
+                        && search.results.first().map(|hit| hit.item.id.as_str())
+                            == Some(alpha_id.as_str())
+                })
+            ),
+            "互换后的别名应立即重排当前查询"
+        );
+        let before_invalid = backend.state().aliases.clone();
+        backend.apply_settings_aliases(&[
+            AliasBinding {
+                item_id: alpha_id.clone(),
+                alias: "same".to_owned(),
+            },
+            AliasBinding {
+                item_id: beta_id.clone(),
+                alias: "SAME".to_owned(),
+            },
+        ]);
+        assert_eq!(backend.state().aliases, before_invalid);
         stop_backend(backend, host);
     }
 
@@ -3608,6 +4072,68 @@ mod tests {
         stop_backend(backend, host);
     }
 
+    /// 启动/恢复在途的自定义目录重载遇到同目录过滤保存时不得被取消；
+    /// 过时规则应更新到在途候选并在完成时应用，目录不同的旧重载仍会失效。
+    #[test]
+    fn matching_pending_index_reload_keeps_directory_load_and_updates_filters() {
+        let root = TestRoot::new("p25v5-index-filter-preserve");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        let extra = root.root.join("extra");
+        fs::create_dir_all(&apps).expect("创建应用目录");
+        fs::create_dir_all(&extra).expect("创建额外目录");
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths, apps);
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+        ));
+
+        let search = SearchSettings {
+            index_directories: vec![extra.to_string_lossy().into_owned()],
+            ignore_patterns: Vec::new(),
+        };
+        backend.reload_index_for_search(search, None);
+        let generation = backend
+            .index_reload_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let filtered = SearchSettings {
+            index_directories: vec![extra.to_string_lossy().into_owned()],
+            ignore_patterns: vec!["Extra".to_owned()],
+        };
+        assert!(backend.apply_search_filters_keeping_matching_reload(&filtered));
+        assert!(
+            backend.index_reload_is_current(generation),
+            "同目录过滤保存不得取消自定义目录重载"
+        );
+        let pending = backend
+            .take_pending_index_reload(generation)
+            .expect("应取回在途重载最新过滤配置");
+        assert_eq!(pending.ignore_patterns, vec!["Extra".to_owned()]);
+        assert_eq!(pending.index_directories, filtered.index_directories);
+
+        let second = SearchSettings {
+            index_directories: vec![extra.to_string_lossy().into_owned()],
+            ignore_patterns: Vec::new(),
+        };
+        backend.reload_index_for_search(second, None);
+        let second_generation = backend
+            .index_reload_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!backend.apply_search_filters_keeping_matching_reload(&SearchSettings::default()));
+        assert!(!backend.index_reload_is_current(second_generation));
+        assert!(
+            backend
+                .take_pending_index_reload(second_generation)
+                .is_none()
+        );
+        stop_backend(backend, host);
+    }
+
     /// 平台热键冲突错误卡可通过重试改绑候选快捷键恢复，状态保持事务语义。
     #[test]
     fn hotkey_conflict_notice_can_rebind_with_candidate() {
@@ -3667,6 +4193,8 @@ mod tests {
             applied_refresh_sequence: 0,
             index_reload_generation: Arc::new(AtomicU64::new(0)),
             active_index_reply: Arc::new(Mutex::new(None)),
+            pending_index_reload: None,
+            history_clear_generation: 0,
             instant_generation: 0,
             pending_instant: None,
             history_enabled: true,

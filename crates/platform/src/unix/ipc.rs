@@ -9,8 +9,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(crate) const MAX_REQUEST_BYTES: usize = 64;
-const MAX_RESPONSE_BYTES: usize = 256;
+pub(crate) const MAX_REQUEST_BYTES: usize = crate::open_file::MAX_SESSION_REQUEST_BYTES;
+const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 套接字文件守卫：正常退出显式清理，异常返回时 Drop 兜底删除，避免留下假在线端点。

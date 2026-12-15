@@ -5,8 +5,13 @@
 //! 这些类型不依赖 Win32 或 Unix API，桌面 CLI、P09 GPUI 适配器和平台实现
 //! 都只通过这里交换状态、请求和通知；保持纯数据可避免界面层直接触碰平台句柄。
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
+use crate::open_file::{
+    decode_open_file_path, encode_open_file_path, validate_open_file_path_text,
+};
 use crate::placement::{DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH, Rect, WindowPlacement};
 
 /// 默认实例配置名；正式、开发和测试通过 profile 隔离单实例、命名管道和状态查询。
@@ -114,9 +119,17 @@ pub enum SessionRequest {
     Toggle,
     Quit,
     Rebind(String),
+    /// 打开单个本地 `.runba` 插件包并进入预检/确认；路径以十六进制编码传输。
+    OpenFile(PathBuf),
 }
 
 impl SessionRequest {
+    /// 构造已通过词法校验的打开插件包请求；实际文件存在性由客户端和接收端分别复核。
+    pub fn open_file(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let path = validate_open_file_path_text(path.as_ref())?;
+        Ok(Self::OpenFile(path))
+    }
+
     /// 把请求编码成单行文本；参数不经过 shell，换行被拒绝以保证一条连接一个请求。
     pub fn to_line(&self) -> String {
         match self {
@@ -127,6 +140,10 @@ impl SessionRequest {
             Self::Toggle => "toggle".to_owned(),
             Self::Quit => "quit".to_owned(),
             Self::Rebind(shortcut) => format!("rebind {shortcut}"),
+            Self::OpenFile(path) => match encode_open_file_path(path) {
+                Ok(encoded) => format!("open-file {encoded}"),
+                Err(_) => "open-file invalid".to_owned(),
+            },
         }
     }
 
@@ -191,6 +208,13 @@ impl SessionRequest {
                     Err("rebind 需要提供快捷键，例如 `rebind Ctrl+Alt+Space`".to_owned())
                 } else {
                     Ok(Self::Rebind(rest.to_owned()))
+                }
+            }
+            "open-file" => {
+                if rest.is_empty() {
+                    Err("open-file 需要提供插件包路径".to_owned())
+                } else {
+                    Ok(Self::OpenFile(decode_open_file_path(rest)?))
                 }
             }
             other => Err(format!("未知 IPC 命令 `{other}`")),
@@ -473,6 +497,11 @@ mod tests {
     /// 请求编解码必须一一对应，非法命令与多余参数不能静默通过。
     #[test]
     fn request_lines_roundtrip_and_reject_invalid() {
+        let open_path = if cfg!(windows) {
+            r"C:\tmp\中文 空格.runba"
+        } else {
+            "/tmp/中文 空格.runba"
+        };
         for request in [
             SessionRequest::Ping,
             SessionRequest::Status,
@@ -481,6 +510,7 @@ mod tests {
             SessionRequest::Toggle,
             SessionRequest::Quit,
             SessionRequest::Rebind("Ctrl+Alt+Space".to_owned()),
+            SessionRequest::open_file(open_path).expect("合法打开路径"),
         ] {
             let line = request.to_line();
             assert_eq!(SessionRequest::parse_line(&line).unwrap(), request);
@@ -494,6 +524,10 @@ mod tests {
             "rebind   ",
             "unknown",
             "toggle\nquit",
+            "open-file",
+            "open-file ",
+            "open-file invalid",
+            "open-file 00",
         ] {
             assert!(SessionRequest::parse_line(bad).is_err(), "应拒绝 {bad:?}");
         }

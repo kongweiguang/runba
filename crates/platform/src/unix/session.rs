@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::open_file::{MAX_PENDING_OPEN_FILES, validate_open_file_path};
+use crate::session::{
+    HotkeyState, HotkeyStatus, SessionRequest, SessionResponse, SessionStatus, TrayStatus,
+};
+
 use super::desktop::{
     self, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DesktopSession, FocusTarget, WindowPlacement,
 };
@@ -54,7 +59,7 @@ pub enum UnixSessionPoll {
 
 /// 启动 Unix 会话的结果：可能转发给已有实例，或返回可逐步驱动的会话句柄。
 pub enum UnixSessionStart {
-    /// 已有同 profile 实例，已转发 `show`；调用方正常退出即可。
+    /// 已有同 profile 实例，已转发 `show` 或打开插件包请求；调用方正常退出即可。
     Forwarded,
     /// 本进程成为主实例，持有可逐步 `poll` 的会话。
     Started(Box<UnixSession>),
@@ -85,10 +90,40 @@ impl UnixSession {
         options: SessionOptions,
         ui: Box<dyn SessionUi>,
     ) -> Result<UnixSessionStart, String> {
+        Self::start_with_open_file(
+            profile,
+            shortcut,
+            options,
+            ui,
+            None,
+            env!("CARGO_PKG_VERSION").to_owned(),
+        )
+    }
+
+    /// 桌面组合根启动入口：可附带首个 `.runba` 路径和桌面产品版本号。
+    ///
+    /// 首次启动把路径并入会话待处理队列，已有实例则通过 IPC 转发而不是只转发 show；
+    /// 同时收集 macOS Finder 在启动前暂存的打开事件，确保不能只依赖 argv。
+    pub fn start_with_open_file(
+        profile: &str,
+        shortcut: &str,
+        options: SessionOptions,
+        ui: Box<dyn SessionUi>,
+        initial_open_file: Option<PathBuf>,
+        product_version: impl Into<String>,
+    ) -> Result<UnixSessionStart, String> {
         paths::validate_profile(profile)?;
         let mode = desktop::detect_session();
         let paths = paths::prepare(profile, mode)?;
-        Self::start_with_paths(paths, mode, shortcut, options, ui)
+        Self::start_with_paths_and_open_file(
+            paths,
+            mode,
+            shortcut,
+            options,
+            ui,
+            initial_open_file,
+            product_version.into(),
+        )
     }
 
     /// 使用已准备路径启动主实例；供 CLI/GPUI 与隔离测试复用同一初始化与清理路径。
@@ -99,32 +134,94 @@ impl UnixSession {
         options: SessionOptions,
         ui: Box<dyn SessionUi>,
     ) -> Result<UnixSessionStart, String> {
+        Self::start_with_paths_and_open_file(
+            paths,
+            mode,
+            shortcut,
+            options,
+            ui,
+            None,
+            env!("CARGO_PKG_VERSION").to_owned(),
+        )
+    }
+
+    /// 启动主实例并把 argv 与系统打开事件中的 `.runba` 路径一并带入会话或转发。
+    fn start_with_paths_and_open_file(
+        paths: RuntimePaths,
+        mode: DesktopSession,
+        shortcut: &str,
+        options: SessionOptions,
+        ui: Box<dyn SessionUi>,
+        initial_open_file: Option<PathBuf>,
+        product_version: String,
+    ) -> Result<UnixSessionStart, String> {
         let spec = shortcut::parse_spec(shortcut, mode)?;
         let status = shortcut::status_from_spec(&spec, mode);
+        let mut pending_initial = Vec::new();
+        if let Some(path) = initial_open_file {
+            // 显式 argv 路径失效时直接失败，不能静默启动一个没有任务的会话。
+            pending_initial.push(validate_open_file_path(&path)?);
+        }
+        for path in super::native::take_platform_open_files() {
+            match validate_open_file_path(&path) {
+                Ok(path) => {
+                    if pending_initial.len() < MAX_PENDING_OPEN_FILES
+                        && !pending_initial.contains(&path)
+                    {
+                        pending_initial.push(path);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Runba：忽略无效的系统文件打开请求：{error}");
+                }
+            }
+        }
         let lock = {
             let deadline = Instant::now() + START_LOCK_WAIT;
             loop {
                 match paths::acquire_session_lock(&paths.lock_path, paths.uid) {
                     Ok(lock) => break lock,
-                    Err(LockFailure::AlreadyRunning) => match client_with_paths(&paths, "show") {
-                        Ok(()) => return Ok(UnixSessionStart::Forwarded),
-                        Err(error) => {
-                            if Instant::now() >= deadline {
-                                // 转发请求可能阻塞到旧会话关闭；返回前再抢一次锁，避免错过刚释放的锁。
-                                match paths::acquire_session_lock(&paths.lock_path, paths.uid) {
-                                    Ok(lock) => break lock,
-                                    Err(LockFailure::AlreadyRunning) => {
-                                        return Err(format!(
-                                            "已有运行中的 Runba 实例（profile={}），但转发显示请求失败：{error}",
-                                            paths.profile_label
-                                        ));
+                    Err(LockFailure::AlreadyRunning) => {
+                        let forward = if pending_initial.is_empty() {
+                            client_with_paths(&paths, "show")
+                        } else {
+                            forward_open_files_with_paths(&paths, &pending_initial)
+                        };
+                        match forward {
+                            Ok(()) => return Ok(UnixSessionStart::Forwarded),
+                            Err(error) => {
+                                if Instant::now() >= deadline {
+                                    // 转发请求可能阻塞到旧会话关闭；返回前再抢一次锁，避免错过刚释放的锁。
+                                    match paths::acquire_session_lock(&paths.lock_path, paths.uid) {
+                                        Ok(lock) => break lock,
+                                        Err(LockFailure::AlreadyRunning) => {
+                                            let action = if pending_initial.is_empty() {
+                                                "显示请求"
+                                            } else {
+                                                "打开插件包请求"
+                                            };
+                                            return Err(format!(
+                                                "已有运行中的 Runba 实例（profile={}），但转发{action}失败：{error}",
+                                                paths.profile_label
+                                            ));
+                                        }
+                                        Err(LockFailure::Error(lock_error)) => {
+                                            return Err(lock_error);
+                                        }
                                     }
-                                    Err(LockFailure::Error(lock_error)) => return Err(lock_error),
                                 }
+                                if !pending_initial.is_empty()
+                                    && !is_retryable_forward_error(&error)
+                                {
+                                    return Err(format!(
+                                        "已有运行中的 Runba 实例（profile={}），但拒绝打开插件包请求：{error}",
+                                        paths.profile_label
+                                    ));
+                                }
+                                std::thread::sleep(START_LOCK_POLL);
                             }
-                            std::thread::sleep(START_LOCK_POLL);
                         }
-                    },
+                    }
                     Err(LockFailure::Error(error)) => return Err(error),
                 }
             }
@@ -144,6 +241,8 @@ impl UnixSession {
             ui,
             status,
             mode,
+            profile: paths.profile_label.clone(),
+            version: product_version,
             visible: false,
             focus_target: None,
             notices: BTreeSet::new(),
@@ -152,7 +251,7 @@ impl UnixSession {
             pending_clients: Vec::new(),
             item_shortcuts: Vec::new(),
             item_triggers: Vec::new(),
-            pending_open_files: Vec::new(),
+            pending_open_files: pending_initial,
         };
         session.apply_native_report(native_report);
         session.publish_menu();
@@ -294,14 +393,21 @@ impl UnixSession {
         std::mem::take(&mut self.session.item_triggers)
     }
 
-    /// 预留后续 `.runba` 文件打开转发入口：当前仅入队，不改变现有 P03 v1 IPC 协议。
+    /// 把本地 `.runba` 路径加入待处理队列；调用方负责在消费前复核文件仍然有效。
     pub fn queue_open_file(&mut self, path: PathBuf) {
-        self.session.pending_open_files.push(path);
+        if self.session.pending_open_files.len() < MAX_PENDING_OPEN_FILES {
+            self.session.pending_open_files.push(path);
+        }
     }
 
-    /// 取出待转发打开文件；供后续桌面后端接入文件关联或 CLI 位置参数转发。
+    /// 取出待处理打开文件；供桌面运行时进入同一预检/确认链路。
     pub fn take_open_files(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.session.pending_open_files)
+    }
+
+    /// 当前会话状态快照；供 CLI `status` 与桌面后端共享同一字段形状。
+    pub fn status_snapshot(&self) -> SessionStatus {
+        self.session.status_snapshot()
     }
 
     /// 阻塞轮询循环；仅供 `run_session_with_ui_options` 与旧测试使用。
@@ -602,6 +708,78 @@ pub(crate) fn client_with_paths(paths: &RuntimePaths, request: &str) -> Result<(
     }
 }
 
+/// 发送返回 `SessionResponse` JSON 的 Unix IPC 请求并校验成功状态字段。
+fn client_status_request_with_paths(
+    paths: &RuntimePaths,
+    request: &str,
+) -> Result<SessionStatus, String> {
+    let response = ipc::send_request(&paths.socket_path, paths.uid, request, &paths.profile_label)?;
+    if let Some(message) = response.strip_prefix("err ") {
+        return Err(message.to_owned());
+    }
+    let parsed = SessionResponse::from_json_line(&response)?;
+    if !parsed.ok {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| "实例未说明拒绝原因".to_owned()));
+    }
+    parsed
+        .status
+        .ok_or_else(|| "成功响应缺少状态字段".to_owned())
+}
+
+/// 通过已解析 profile 套接字转发一个或多个打开插件包请求；已有实例按顺序入队。
+fn forward_open_files_with_paths(paths: &RuntimePaths, files: &[PathBuf]) -> Result<(), String> {
+    for path in files {
+        let request = SessionRequest::OpenFile(path.clone()).to_line();
+        client_status_request_with_paths(paths, &request)?;
+    }
+    Ok(())
+}
+
+/// 判断转发失败是否属于旧实例尚未建立套接字等可重试竞态，而非明确拒绝参数。
+fn is_retryable_forward_error(error: &str) -> bool {
+    error.contains("没有运行中的 Runba 会话")
+        || error.contains("连接")
+        || error.contains("读取会话响应")
+        || error.contains("会话在返回响应前关闭")
+        || error.contains("无法设置会话")
+}
+
+/// 解析默认桌面会话的 profile 路径并请求状态快照；没有实例时报明确错误。
+pub(crate) fn request_status(profile: &str) -> Result<SessionStatus, String> {
+    paths::validate_profile(profile)?;
+    let mode = desktop::detect_session();
+    let paths = paths::resolve(profile, mode)?;
+    client_status_request_with_paths(&paths, "status")
+}
+
+/// 通过 Unix IPC 请求事务式改绑快捷键并返回回读状态；客户端先拒绝控制字符注入。
+pub(crate) fn request_rebind(profile: &str, shortcut: &str) -> Result<SessionStatus, String> {
+    paths::validate_profile(profile)?;
+    let shortcut = shortcut.trim();
+    if shortcut.is_empty() {
+        return Err("rebind 需要提供快捷键，例如 `runba rebind Ctrl+Alt+Space`".to_owned());
+    }
+    if shortcut.len() > 256 || shortcut.chars().any(char::is_control) {
+        return Err("rebind 快捷键必须是 256 字节以内的单行文本".to_owned());
+    }
+    let mode = desktop::detect_session();
+    let paths = paths::resolve(profile, mode)?;
+    let request = SessionRequest::Rebind(shortcut.to_owned()).to_line();
+    client_status_request_with_paths(&paths, &request)
+}
+
+/// 向已有实例转发单个绝对 `.runba` 路径；路径在发送前与接收端都会复核。
+pub(crate) fn forward_open_file(profile: &str, path: &Path) -> Result<(), String> {
+    paths::validate_profile(profile)?;
+    let path = validate_open_file_path(path)?;
+    let request = SessionRequest::OpenFile(path).to_line();
+    let mode = desktop::detect_session();
+    let paths = paths::resolve(profile, mode)?;
+    client_status_request_with_paths(&paths, &request).map(|_| ())
+}
+
 /// 启动单实例会话核心：先校验快捷键与单实例，再初始化监听、菜单和初始显隐。
 ///
 /// 同 profile 已有实例时转发 `show` 并视为成功，避免前台重复启动形成两个常驻进程；
@@ -647,6 +825,8 @@ struct Session<U: SessionUi> {
     ui: U,
     status: ShortcutStatus,
     mode: DesktopSession,
+    profile: String,
+    version: String,
     visible: bool,
     focus_target: Option<FocusTarget>,
     notices: BTreeSet<String>,
@@ -657,7 +837,7 @@ struct Session<U: SessionUi> {
     item_shortcuts: Vec<(String, String)>,
     /// 已触发但尚未被桌面主线程取走的条目 ID 队列。
     item_triggers: Vec<String>,
-    /// 预留给后续 open-file 转发的待处理路径队列，当前 IPC 不读取。
+    /// 系统文件关联、argv 或 IPC 转交的待处理 `.runba` 路径队列。
     pending_open_files: Vec<PathBuf>,
 }
 
@@ -865,7 +1045,41 @@ impl<U: SessionUi> Session<U> {
             "hide" => (visibility_line(self.hide_window()), false),
             "ping" => ("ok".to_owned(), false),
             "quit" => ("ok".to_owned(), true),
-            other => (ipc::error_line(&format!("未知请求：{other}")), false),
+            "status" => (json_response_line(Ok(self.status_snapshot())), false),
+            other => {
+                if other == "rebind" || other.starts_with("rebind ") {
+                    let shortcut = other.strip_prefix("rebind").unwrap_or_default().trim();
+                    let result = if shortcut.is_empty() {
+                        Err("rebind 需要提供快捷键，例如 `rebind Ctrl+Alt+Space`".to_owned())
+                    } else if shortcut.len() > 256 || shortcut.chars().any(char::is_control) {
+                        Err("rebind 快捷键必须是 256 字节以内的单行文本".to_owned())
+                    } else {
+                        self.rebind_shortcut(shortcut)
+                            .map(|()| self.status_snapshot())
+                    };
+                    (json_response_line(result), false)
+                } else if other.starts_with("open-file") {
+                    let result = SessionRequest::parse_line(other)
+                        .and_then(|parsed| match parsed {
+                            SessionRequest::OpenFile(path) => validate_open_file_path(&path),
+                            _ => Err("open-file 请求格式无效".to_owned()),
+                        })
+                        .and_then(|path| {
+                            if !self.pending_open_files.contains(&path) {
+                                if self.pending_open_files.len() >= MAX_PENDING_OPEN_FILES {
+                                    return Err(format!(
+                                        "待处理的插件包过多（上限 {MAX_PENDING_OPEN_FILES} 个），请先完成当前操作"
+                                    ));
+                                }
+                                self.pending_open_files.push(path);
+                            }
+                            Ok(self.status_snapshot())
+                        });
+                    (json_response_line(result), false)
+                } else {
+                    (ipc::error_line(&format!("未知请求：{other}")), false)
+                }
+            }
         }
     }
 
@@ -1069,6 +1283,25 @@ impl<U: SessionUi> Session<U> {
     /// 处理单条原生事件；返回 true 表示会话应退出。独立方法便于测试事件到 SessionUi 的映射。
     fn handle_native_event(&mut self, event: NativeEvent) -> bool {
         match event {
+            NativeEvent::OpenFile(path) => {
+                match validate_open_file_path(&path) {
+                    Ok(path) => {
+                        if !self.pending_open_files.contains(&path) {
+                            if self.pending_open_files.len() < MAX_PENDING_OPEN_FILES {
+                                self.pending_open_files.push(path);
+                            } else {
+                                self.notice(format!(
+                                    "待处理的插件包过多（上限 {MAX_PENDING_OPEN_FILES} 个），已忽略新的打开请求"
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.notice(format!("忽略无效的文件打开请求：{error}"));
+                    }
+                }
+                false
+            }
             NativeEvent::Toggle => {
                 if let Err(error) = self.toggle() {
                     self.notice(format!("原生唤起失败：{error}"));
@@ -1243,6 +1476,69 @@ impl<U: SessionUi> Session<U> {
             eprintln!("Runba：{message}");
         }
     }
+
+    /// 从平台会话状态构造与 Windows 相同形状的状态快照，供 Unix IPC `status` 复用。
+    fn status_snapshot(&self) -> SessionStatus {
+        let shortcut = &self.status;
+        let (requested, active_label) = (
+            shortcut.shared_requested_label(),
+            shortcut.shared_active_label(),
+        );
+        let hotkey = if shortcut.native_registration {
+            let active = active_label.unwrap_or_else(|| requested.clone());
+            HotkeyStatus {
+                requested,
+                active: Some(active),
+                state: HotkeyState::Active,
+                reason: None,
+                suggestions: Vec::new(),
+            }
+        } else if let Some(conflict) = &shortcut.conflict {
+            let suggestions = crate::Shortcut::parse(&requested)
+                .map(|parsed| crate::conflict_suggestions(&parsed))
+                .unwrap_or_default();
+            HotkeyStatus {
+                requested,
+                active: None,
+                state: HotkeyState::Conflict,
+                reason: Some(conflict.clone()),
+                suggestions,
+            }
+        } else {
+            HotkeyStatus::inactive(requested)
+        };
+        SessionStatus {
+            running: true,
+            pid: std::process::id(),
+            profile: self.profile.clone(),
+            version: self.version.clone(),
+            visible: self.visible,
+            shortcut: hotkey,
+            tray: TrayStatus {
+                available: shortcut.tray_available,
+                reason: shortcut.tray_reason.clone(),
+            },
+            fallback_entries: vec![
+                "托盘菜单".to_owned(),
+                "runba toggle".to_owned(),
+                "runba quit".to_owned(),
+            ],
+            last_placement: None,
+            visible_rect: None,
+            last_focus_restore: None,
+        }
+    }
+}
+
+/// 把状态或错误编码为单行 JSON 响应，供 Unix IPC `status`/`rebind`/`open-file` 共用。
+fn json_response_line(result: Result<SessionStatus, String>) -> String {
+    let response = match result {
+        Ok(status) => SessionResponse::ok(status),
+        Err(error) => SessionResponse::error(error),
+    };
+    response
+        .to_json_line()
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"响应序列化失败"}"#.to_owned())
 }
 
 /// 统一构造冲突说明；有候选时附上稳定可解析的改键建议。
@@ -1557,6 +1853,8 @@ mod tests {
             ui,
             status,
             mode: DesktopSession::Unknown,
+            profile: "test".to_owned(),
+            version: "1.0.0".to_owned(),
             visible: false,
             focus_target: None,
             notices: BTreeSet::new(),
@@ -2011,6 +2309,171 @@ mod tests {
             vec![PathBuf::from("/tmp/example.runba")]
         );
         assert!(session.take_open_files().is_empty());
+        session.shutdown().expect("清理会话");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 在持续 poll 的逐步会话上执行阻塞客户端任务，避免测试挂起未处理 IPC。
+    fn poll_session_while<T: Send + 'static>(
+        session: &mut UnixSession,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let handle = std::thread::spawn(job);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = session.poll().expect("处理 IPC");
+            if handle.is_finished() {
+                return handle.join().expect("客户端线程不应 panic");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "逐步 poll 未在时限内完成 IPC 请求"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Unix IPC 必须接通 status/rebind/open-file，并保留空格中文路径和拒绝失效文件。
+    #[test]
+    fn ipc_status_rebind_and_open_file_roundtrip() {
+        let base = temp_base("op");
+        let uid = paths::current_uid().expect("读取 UID");
+        let paths = paths::for_base(&base, "work", uid, true).expect("准备路径");
+        let mut session = match UnixSession::start_with_paths(
+            paths.clone(),
+            DesktopSession::Unknown,
+            "Alt+Space",
+            SessionOptions {
+                show_on_start: false,
+                embed_in_gpui: true,
+            },
+            Box::new(RecordingUi::new().0),
+        )
+        .expect("启动逐步会话")
+        {
+            UnixSessionStart::Forwarded => panic!("新 profile 不应转发"),
+            UnixSessionStart::Started(session) => session,
+        };
+
+        let status_paths = paths.clone();
+        let status = poll_session_while(&mut session, move || {
+            client_status_request_with_paths(&status_paths, "status")
+        })
+        .expect("status 应返回 JSON 状态");
+        assert!(status.running);
+        assert_eq!(status.profile, "work");
+        assert!(!status.visible);
+        assert!(
+            status
+                .fallback_entries
+                .iter()
+                .any(|item| item == "runba toggle")
+        );
+
+        let rebind_paths = paths.clone();
+        let rebind = poll_session_while(&mut session, move || {
+            let request = SessionRequest::Rebind("Ctrl+Alt+Space".to_owned()).to_line();
+            client_status_request_with_paths(&rebind_paths, &request)
+        });
+        let rebind_error = rebind.expect_err("无原生会话改绑应返回错误");
+        assert!(
+            rebind_error.contains("保留原快捷键") && rebind_error.contains("备用入口"),
+            "{rebind_error}"
+        );
+
+        let package = base.join("插件 包 ipc.runba");
+        std::fs::write(&package, b"zip").expect("写入测试包");
+        let open_paths = paths.clone();
+        let open_package = package.clone();
+        poll_session_while(&mut session, move || {
+            let request = SessionRequest::OpenFile(open_package).to_line();
+            client_status_request_with_paths(&open_paths, &request)
+        })
+        .expect("open-file 应受理合法包");
+        assert_eq!(session.take_open_files(), vec![package.clone()]);
+        assert!(session.take_open_files().is_empty());
+
+        let stale_paths = paths.clone();
+        let stale = base.join("失效.runba");
+        let stale_error = poll_session_while(&mut session, move || {
+            let request = SessionRequest::OpenFile(stale).to_line();
+            client_status_request_with_paths(&stale_paths, &request)
+        })
+        .expect_err("失效路径必须拒绝");
+        assert!(
+            stale_error.contains("失效") || stale_error.contains("不存在"),
+            "{stale_error}"
+        );
+        assert!(session.take_open_files().is_empty());
+
+        let invalid_paths = paths.clone();
+        let invalid = base.join("错误后缀.zip");
+        std::fs::write(&invalid, b"zip").expect("写入错误后缀文件");
+        // 绕过客户端词法校验直接构造合法十六进制行，验证接收端同样拒绝错误后缀。
+        let encoded: String = invalid
+            .to_string_lossy()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let request = format!("open-file {encoded}");
+        let invalid_error = poll_session_while(&mut session, move || {
+            client_status_request_with_paths(&invalid_paths, &request)
+        })
+        .expect_err("错误后缀必须拒绝");
+        assert!(invalid_error.contains(".runba"), "{invalid_error}");
+
+        assert!(
+            SessionRequest::parse_line("rebind Ctrl+Alt+Space\nquit").is_err(),
+            "IPC 行注入必须拒绝"
+        );
+        session.shutdown().expect("清理会话");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 原生打开事件与队列入口必须校验文件、忽略错误后缀并去重同一路径。
+    #[test]
+    fn native_open_file_event_validates_and_dedupes() {
+        let base = temp_base("nf");
+        let uid = paths::current_uid().expect("读取 UID");
+        let paths = paths::for_base(&base, "work", uid, true).expect("准备路径");
+        let mut session = match UnixSession::start_with_paths(
+            paths.clone(),
+            DesktopSession::Unknown,
+            "Alt+Space",
+            SessionOptions {
+                show_on_start: false,
+                embed_in_gpui: true,
+            },
+            Box::new(RecordingUi::new().0),
+        )
+        .expect("启动逐步会话")
+        {
+            UnixSessionStart::Forwarded => panic!("新 profile 不应转发"),
+            UnixSessionStart::Started(session) => session,
+        };
+        let valid = base.join("Finder 打开 包.runba");
+        std::fs::write(&valid, b"zip").expect("写入测试包");
+        let invalid = base.join("Finder 错误.zip");
+        std::fs::write(&invalid, b"zip").expect("写入错误后缀");
+
+        assert!(
+            !session
+                .session
+                .handle_native_event(NativeEvent::OpenFile(invalid))
+        );
+        assert!(session.take_open_files().is_empty());
+        assert!(
+            !session
+                .session
+                .handle_native_event(NativeEvent::OpenFile(valid.clone()))
+        );
+        assert!(
+            !session
+                .session
+                .handle_native_event(NativeEvent::OpenFile(valid.clone()))
+        );
+        assert_eq!(session.take_open_files(), vec![valid]);
         session.shutdown().expect("清理会话");
         let _ = std::fs::remove_dir_all(base);
     }

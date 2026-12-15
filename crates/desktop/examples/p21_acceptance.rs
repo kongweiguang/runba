@@ -415,7 +415,10 @@ mod acceptance {
     use runba_nsh_runtime::{HostServiceError, HostServiceResult};
     use runba_platform::SessionConfig;
     use runba_plugin_center::PluginCenterView;
-    use runba_plugin_host::{ClipboardBackend, HostAccessContext};
+    use runba_plugin_host::{
+        ClipboardBackend, ClipboardFile, ClipboardHistoryContent, ClipboardHistoryImage,
+        HostAccessContext,
+    };
     use runba_settings_view::{
         CommandTab, FieldId, FontSize, IconDensity, LanguageSetting, MotionSetting, NoticeKind,
         SettingsPage, SettingsState, SettingsView, ThemeSetting, WindowWidth,
@@ -483,7 +486,7 @@ mod acceptance {
     /// 内存剪贴板状态；错误注入保持到显式清除，用于验证失败反馈与重试恢复。
     #[derive(Default)]
     struct MockClipboardState {
-        text: Option<String>,
+        content: Option<ClipboardHistoryContent>,
         read_error: Option<String>,
         write_error: Option<String>,
         reads: usize,
@@ -511,12 +514,35 @@ mod acceptance {
             gate
         }
 
-        /// 设置或清空当前可粘贴文本；仅验收测试调用。
-        fn set_text(&self, text: Option<&str>) {
+        /// 设置或清空当前可粘贴内容；仅验收测试调用，不接触真实剪贴板。
+        fn set_content(&self, content: Option<ClipboardHistoryContent>) {
             self.state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .text = text.map(str::to_owned);
+                .content = content;
+        }
+
+        /// 设置或清空当前可粘贴文本；保留既有文本粘贴回归接口。
+        fn set_text(&self, text: Option<&str>) {
+            self.set_content(text.map(|text| ClipboardHistoryContent::Text(text.to_owned())));
+        }
+
+        /// 设置当前可粘贴文件列表；使用隔离根中的真实临时文件以验证路径校验。
+        fn set_files(&self, files: Vec<ClipboardFile>) {
+            self.set_content(Some(ClipboardHistoryContent::Files(files)));
+        }
+
+        /// 设置当前可粘贴 PNG 图片；字节仅保存在内存替身，不写入磁盘或真实剪贴板。
+        fn set_image(&self, name: &str, bytes: Vec<u8>) {
+            self.set_content(Some(ClipboardHistoryContent::Image(
+                ClipboardHistoryImage {
+                    name: name.to_owned(),
+                    mime: "image/png".to_owned(),
+                    bytes,
+                    width: None,
+                    height: None,
+                },
+            )));
         }
 
         /// 设置或清空下一次及后续读取失败；错误文案不含真实剪贴板内容。
@@ -571,8 +597,20 @@ mod acceptance {
     }
 
     impl ClipboardBackend for MockClipboard {
-        /// 模拟单次文本读取：先计数与记录身份，再返回注入错误或当前内存文本。
+        /// 兼容旧文本读取入口：复用同一显式读取计数与内存快照，仅返回文本内容。
         fn read_text(&self, context: &HostAccessContext) -> HostServiceResult<Option<String>> {
+            match self.read_for_paste(context)? {
+                Some(ClipboardHistoryContent::Text(text)) => Ok(Some(text)),
+                _ => Ok(None),
+            }
+        }
+
+        /// 模拟一次显式用户粘贴读取：先计数与记录身份，支持文本/文件/图片内存内容与
+        /// 可阻塞闸门；绝不访问真实系统剪贴板。
+        fn read_for_paste(
+            &self,
+            context: &HostAccessContext,
+        ) -> HostServiceResult<Option<ClipboardHistoryContent>> {
             let gate = self
                 .read_gate
                 .lock()
@@ -590,7 +628,7 @@ mod acceptance {
                 if let Some(message) = state.read_error.clone() {
                     Err(HostServiceError::new(ErrorCode::Unavailable, message).retryable())
                 } else {
-                    Ok(state.text.clone())
+                    Ok(state.content.clone())
                 }
             };
             if let Some(gate) = gate {
@@ -1100,6 +1138,34 @@ mod acceptance {
         }
     }
 
+    /// 构造验收用剪贴板文件条目；只填纯文件名、绝对路径与只读大小。
+    fn clipboard_file(path: &Path) -> ClipboardFile {
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let size_bytes = fs::metadata(path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        ClipboardFile {
+            name,
+            path: Some(path.to_path_buf()),
+            size_bytes,
+        }
+    }
+
+    /// 在触发新的插件动作前移除上一轮结果文件，确保验收等待的是本次句柄读取结果而非旧值。
+    fn clear_plugin_result(paths: &StoragePaths) {
+        let storage_path = paths
+            .plugin_data_dir()
+            .join(PLUGIN_ID)
+            .join("data")
+            .join("runtime-host")
+            .join("storage.json");
+        let _ = fs::remove_file(storage_path);
+    }
+
     /// 运行真实插件动作，读取其写入隔离存储的结果 JSON。
     fn read_plugin_result(paths: &StoragePaths) -> Result<serde_json::Value, String> {
         let storage_path = paths
@@ -1246,6 +1312,9 @@ mod acceptance {
         let file_path = file_dir.join("p21-note.txt");
         fs::write(&file_path, b"p21-file-content")
             .map_err(|error| format!("写文本样例失败：{error}"))?;
+        let second_file_path = file_dir.join("p21-second.txt");
+        fs::write(&second_file_path, b"p21-second-content")
+            .map_err(|error| format!("写第二个文本样例失败：{error}"))?;
         let image_path = root.join("p21-image.png");
         fs::write(&image_path, icon_bytes).map_err(|error| format!("写图片样例失败：{error}"))?;
 
@@ -1269,7 +1338,7 @@ mod acceptance {
                     "id": "read",
                     "title": "P21 文件读取",
                     "keywords": ["p21file", "p21read"],
-                    "accepts": ["file", "image", "text"],
+                    "accepts": ["file", "files", "image", "text"],
                     "mode": "action",
                     "permissions": ["files.open", "storage", "clipboard.read"]
                 }],
@@ -1280,11 +1349,14 @@ mod acceptance {
                 br#"globalThis.runbaMain = async function (request) {
   var ctx = request.context || {};
   var handle = ctx.handle || null;
+  var handles = ctx.handles || [];
   var out = {
     kind: ctx.kind || "",
     hasHandle: !!(handle && handle.id),
-    handleKind: handle && handle.kind ? handle.kind : "",
-    name: handle && handle.name ? handle.name : "",
+    handleCount: handles.length,
+    handleKind: handle && handle.kind ? handle.kind : (handles[0] && handles[0].kind ? handles[0].kind : ""),
+    name: handle && handle.name ? handle.name : (handles[0] && handles[0].name ? handles[0].name : ""),
+    names: handles.map(function (h) { return h && h.name ? h.name : ""; }),
     contextJson: JSON.stringify(ctx)
   };
   try {
@@ -1293,6 +1365,14 @@ mod acceptance {
       out.base64 = img.base64;
       out.truncated = !!img.truncated;
       out.size = img.size;
+    } else if (ctx.kind === "files") {
+      var texts = [];
+      for (var i = 0; i < handles.length; i++) {
+        var item = await globalThis.runbaHost.call("files.readText", { handleId: handles[i].id, maxBytes: 4096 });
+        texts.push(item.text);
+      }
+      out.hasHandle = handles.length > 0;
+      out.text = texts.join("|");
     } else {
       var file = await globalThis.runbaHost.call("files.readText", { handleId: handle.id, maxBytes: 4096 });
       out.text = file.text;
@@ -1338,7 +1418,7 @@ mod acceptance {
             index_config: IndexConfig::only_directories([apps.clone()]),
             refresh_interval: Duration::from_secs(30),
             theme: ThemeKind::Dark,
-            integration: live_plugins,
+            integration: live_plugins.clone(),
         };
         let mut session = cx.update(|app| LauncherRuntime::start(app, options))?;
         wait_until(cx, &mut session, Duration::from_secs(15), |session| {
@@ -1888,7 +1968,7 @@ mod acceptance {
         record(
             &mut checks,
             "paste_empty_explains_alternative_and_keeps_query",
-            empty_feedback.title == "剪贴板里没有可粘贴的文本"
+            empty_feedback.title == "剪贴板里没有可粘贴的内容"
                 && empty_feedback
                     .detail
                     .as_deref()
@@ -2948,6 +3028,460 @@ mod acceptance {
         });
         pump(cx, &mut session, 2).await?;
 
+        // 8b. 显式 Ctrl+V 文本/文件/多文件/图片上下文：内存替身读取，选中动作签发的
+        // 句柄可读，标签/反馈/插件 Context 不泄露路径或图片字节；不触碰真实剪贴板。
+        mark("clipboard-paste-file");
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        clipboard.set_files(vec![clipboard_file(&file_path)]);
+        let reads_before_file_paste = clipboard.reads();
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        let file_paste_feedback =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+                let view = session.view().clone();
+                let context = cx.update(|app| view.read(app).controller().context().cloned());
+                let feedback = launcher_feedback(cx, session);
+                if context.as_ref().is_some_and(|context| {
+                    context.kind == ContextKind::File && context.label == "p21-note.txt"
+                }) && feedback.as_ref().is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Success
+                        && feedback.action == Some(FeedbackAction::UndoPaste)
+                }) {
+                    Ok(feedback)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        let file_paste_context = cx
+            .update(|app| {
+                let view = session.view().clone();
+                let view = view.read(app);
+                view.controller().context().cloned()
+            })
+            .ok_or_else(|| "文件剪贴板粘贴缺少上下文".to_owned())?;
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let matches =
+                cx.update(|app| view.read(app).controller().data().context_matches.clone());
+            if matches.iter().any(|item| item.id == PLUGIN_COMMAND) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, &mut session, 2).await?;
+        clear_plugin_result(&paths);
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| match read_plugin_result(&paths) {
+                Ok(result)
+                    if result.get("kind").and_then(|v| v.as_str()) == Some("file")
+                        && result.get("readError").is_none()
+                        && result.get("text").and_then(|v| v.as_str())
+                            == Some("p21-file-content") =>
+                {
+                    Ok(Some(()))
+                }
+                _ => Ok(None),
+            },
+        )
+        .await?;
+        let file_paste_result = read_plugin_result(&paths)?;
+        let file_paste_json = file_paste_result
+            .get("contextJson")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let file_paste_path_leaked = file_paste_json.contains("secret-folder")
+            || file_paste_json.contains(&root.to_string_lossy().to_string());
+        let file_paste_detail = file_paste_feedback.detail.as_deref().unwrap_or("");
+        record(
+            &mut checks,
+            "clipboard_ctrl_v_file_paste_issues_readable_handle_without_path",
+            clipboard.reads() == reads_before_file_paste + 1
+                && file_paste_context.kind == ContextKind::File
+                && file_paste_context.label == "p21-note.txt"
+                && !file_paste_context.label.contains("secret-folder")
+                && file_paste_context.origin_paths == vec![file_path.to_string_lossy().to_string()]
+                && !file_paste_detail.contains("secret-folder")
+                && !file_paste_detail.contains(&root.to_string_lossy().to_string())
+                && file_paste_result.get("kind").and_then(|v| v.as_str()) == Some("file")
+                && file_paste_result.get("hasHandle").and_then(|v| v.as_bool()) == Some(true)
+                && file_paste_result.get("handleKind").and_then(|v| v.as_str()) == Some("file")
+                && file_paste_result.get("name").and_then(|v| v.as_str()) == Some("p21-note.txt")
+                && file_paste_result.get("text").and_then(|v| v.as_str())
+                    == Some("p21-file-content")
+                && !file_paste_path_leaked
+                && clipboard.contexts().iter().any(|(plugin_id, command_id)| {
+                    plugin_id == "runba.launcher" && command_id == "paste-text"
+                }),
+            format!(
+                "label={:?} detail_has_path={} result={file_paste_result} path_leaked={file_paste_path_leaked} reads={}",
+                file_paste_context.label,
+                file_paste_detail.contains("secret-folder"),
+                clipboard.reads()
+            ),
+        );
+        wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+            !session.status().visible
+        })
+        .await?;
+        mark("clipboard-file-reopen");
+        reopen_launcher(cx, &mut session, runba_exe, &profile).await?;
+        pump(cx, &mut session, 4).await?;
+        let view = session.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.clear_context(cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
+
+        mark("clipboard-paste-multi-files");
+        clipboard.set_files(vec![
+            clipboard_file(&file_path),
+            clipboard_file(&second_file_path),
+        ]);
+        let reads_before_multi_paste = clipboard.reads();
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        let multi_paste_feedback =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+                let view = session.view().clone();
+                let context = cx.update(|app| view.read(app).controller().context().cloned());
+                let feedback = launcher_feedback(cx, session);
+                if context.as_ref().is_some_and(|context| {
+                    context.kind == ContextKind::Files
+                        && context.label == "p21-note.txt 等 2 个文件"
+                }) && feedback.as_ref().is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Success
+                        && feedback.action == Some(FeedbackAction::UndoPaste)
+                }) {
+                    Ok(feedback)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        let multi_paste_context = cx
+            .update(|app| {
+                let view = session.view().clone();
+                let view = view.read(app);
+                view.controller().context().cloned()
+            })
+            .ok_or_else(|| "多文件剪贴板粘贴缺少上下文".to_owned())?;
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let matches =
+                cx.update(|app| view.read(app).controller().data().context_matches.clone());
+            if matches.iter().any(|item| item.id == PLUGIN_COMMAND) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, &mut session, 2).await?;
+        clear_plugin_result(&paths);
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| match read_plugin_result(&paths) {
+                Ok(result)
+                    if result.get("kind").and_then(|v| v.as_str()) == Some("files")
+                        && result.get("readError").is_none()
+                        && result.get("handleCount").and_then(|v| v.as_u64()) == Some(2)
+                        && result.get("text").and_then(|v| v.as_str())
+                            == Some("p21-file-content|p21-second-content") =>
+                {
+                    Ok(Some(()))
+                }
+                _ => Ok(None),
+            },
+        )
+        .await?;
+        let multi_paste_result = read_plugin_result(&paths)?;
+        let multi_paste_json = multi_paste_result
+            .get("contextJson")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let multi_names = multi_paste_result
+            .get("names")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let multi_paste_detail = multi_paste_feedback.detail.as_deref().unwrap_or("");
+        record(
+            &mut checks,
+            "clipboard_ctrl_v_multi_file_paste_issues_readable_handles_without_path",
+            clipboard.reads() == reads_before_multi_paste + 1
+                && multi_paste_context.kind == ContextKind::Files
+                && multi_paste_context.label == "p21-note.txt 等 2 个文件"
+                && multi_paste_context.origin_paths.len() == 2
+                && !multi_paste_context.label.contains("secret-folder")
+                && !multi_paste_detail.contains("secret-folder")
+                && multi_paste_result.get("kind").and_then(|v| v.as_str()) == Some("files")
+                && multi_paste_result
+                    .get("hasHandle")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                && multi_paste_result
+                    .get("handleKind")
+                    .and_then(|v| v.as_str())
+                    == Some("file")
+                && multi_paste_result
+                    .get("handleCount")
+                    .and_then(|v| v.as_u64())
+                    == Some(2)
+                && multi_names == vec!["p21-note.txt", "p21-second.txt"]
+                && multi_paste_result.get("text").and_then(|v| v.as_str())
+                    == Some("p21-file-content|p21-second-content")
+                && !multi_paste_json.contains("secret-folder")
+                && !multi_paste_json.contains(&root.to_string_lossy().to_string()),
+            format!(
+                "label={:?} names={multi_names:?} result={multi_paste_result} reads={}",
+                multi_paste_context.label,
+                clipboard.reads()
+            ),
+        );
+        wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+            !session.status().visible
+        })
+        .await?;
+        mark("clipboard-multi-reopen");
+        reopen_launcher(cx, &mut session, runba_exe, &profile).await?;
+        pump(cx, &mut session, 4).await?;
+        let view = session.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.clear_context(cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
+
+        mark("clipboard-paste-image");
+        clipboard.set_image("clipboard.png", icon_bytes.to_vec());
+        let reads_before_image_paste = clipboard.reads();
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        let image_paste_feedback =
+            wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+                let view = session.view().clone();
+                let context = cx.update(|app| view.read(app).controller().context().cloned());
+                let feedback = launcher_feedback(cx, session);
+                if context.as_ref().is_some_and(|context| {
+                    context.kind == ContextKind::Image
+                        && context.label.starts_with("剪贴板图片 · ")
+                        && context.handle.is_some()
+                }) && feedback.as_ref().is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Success
+                        && feedback.action == Some(FeedbackAction::UndoPaste)
+                }) {
+                    Ok(feedback)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+        let image_paste_context = cx
+            .update(|app| {
+                let view = session.view().clone();
+                let view = view.read(app);
+                view.controller().context().cloned()
+            })
+            .ok_or_else(|| "图片剪贴板粘贴缺少上下文".to_owned())?;
+        let staged_after_image_paste = live_plugins.staged_clipboard_count();
+        let ui_stage_token = image_paste_context.handle.clone().unwrap_or_default();
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let matches =
+                cx.update(|app| view.read(app).controller().data().context_matches.clone());
+            if matches.iter().any(|item| item.id == PLUGIN_COMMAND) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, &mut session, 2).await?;
+        clear_plugin_result(&paths);
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        wait_for(
+            cx,
+            &mut session,
+            Duration::from_secs(10),
+            |_cx, _session| match read_plugin_result(&paths) {
+                Ok(result)
+                    if result.get("kind").and_then(|v| v.as_str()) == Some("image")
+                        && result.get("readError").is_none()
+                        && result.get("base64").and_then(|v| v.as_str()).is_some() =>
+                {
+                    Ok(Some(()))
+                }
+                _ => Ok(None),
+            },
+        )
+        .await?;
+        let image_paste_result = read_plugin_result(&paths)?;
+        let image_paste_decoded = image_paste_result
+            .get("base64")
+            .and_then(|v| v.as_str())
+            .map(|text| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let image_paste_json_text = image_paste_result
+            .get("contextJson")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let image_paste_json: serde_json::Value =
+            serde_json::from_str(image_paste_json_text).unwrap_or(serde_json::Value::Null);
+        let plugin_image_handle_id = image_paste_json
+            .get("handle")
+            .and_then(|handle| handle.get("id"))
+            .and_then(|id| id.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let plugin_image_origin = image_paste_json
+            .get("handle")
+            .and_then(|handle| handle.get("origin"))
+            .and_then(|origin| origin.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let image_paste_detail = image_paste_feedback.detail.as_deref().unwrap_or("");
+        let image_path_leaked = image_paste_json_text.contains("secret-folder")
+            || image_paste_json_text.contains(&root.to_string_lossy().to_string());
+        record(
+            &mut checks,
+            "clipboard_ctrl_v_image_paste_issues_readable_memory_handle_without_path",
+            clipboard.reads() == reads_before_image_paste + 1
+                && staged_after_image_paste == 1
+                && !ui_stage_token.is_empty()
+                && image_paste_context.label.starts_with("剪贴板图片 · ")
+                && !image_paste_context.label.contains("clipboard-stage")
+                && !image_paste_detail.contains("secret-folder")
+                && image_paste_result.get("kind").and_then(|v| v.as_str()) == Some("image")
+                && image_paste_result
+                    .get("hasHandle")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                && image_paste_result
+                    .get("handleKind")
+                    .and_then(|v| v.as_str())
+                    == Some("image")
+                && image_paste_result.get("name").and_then(|v| v.as_str()) == Some("clipboard.png")
+                && !image_paste_decoded.is_empty()
+                && image_paste_decoded.len() <= icon_bytes.len()
+                && image_paste_decoded.as_slice() == &icon_bytes[..image_paste_decoded.len()]
+                && !plugin_image_handle_id.is_empty()
+                && plugin_image_handle_id != ui_stage_token
+                && plugin_image_origin == "clipboard"
+                && image_paste_result.get("clipboard").and_then(|v| v.as_str())
+                    == Some("unsupported")
+                && !image_path_leaked,
+            format!(
+                "label={:?} staged={staged_after_image_paste} stage_vs_handle={} origin={plugin_image_origin} decoded_len={} result={image_paste_result} path_leaked={image_path_leaked}",
+                image_paste_context.label,
+                plugin_image_handle_id != ui_stage_token,
+                image_paste_decoded.len()
+            ),
+        );
+        wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+            !session.status().visible
+        })
+        .await?;
+        mark("clipboard-image-reopen");
+        reopen_launcher(cx, &mut session, runba_exe, &profile).await?;
+        pump(cx, &mut session, 4).await?;
+        let view = session.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.clear_context(cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
+
+        // 新文本粘贴成功替换旧上下文时必须回收旧图片暂存；退出/恢复清空全部句柄与暂存。
+        mark("clipboard-image-replace");
+        clipboard.set_text(Some("p21-replace-clipboard-image"));
+        let reads_before_replace = clipboard.reads();
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let input = cx.update(|app| {
+                view.read(app)
+                    .controller()
+                    .context()
+                    .map(|context| context.input.clone())
+            });
+            let feedback = launcher_feedback(cx, session);
+            if input.as_deref() == Some("p21-replace-clipboard-image")
+                && feedback.as_ref().is_some_and(|feedback| {
+                    feedback.kind == FeedbackKind::Success
+                        && feedback.action == Some(FeedbackAction::UndoPaste)
+                })
+            {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let staged_after_replace = live_plugins.staged_clipboard_count();
+        record(
+            &mut checks,
+            "clipboard_new_paste_clears_replaced_image_stage",
+            clipboard.reads() == reads_before_replace + 1 && staged_after_replace == 0,
+            format!(
+                "reads={} staged_after_replace={staged_after_replace}",
+                clipboard.reads()
+            ),
+        );
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.clear_context(cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
+        // 再粘贴一张图片并保留到数据库恢复，验证恢复/退出路径清空未消费暂存与句柄。
+        clipboard.set_image("clipboard.png", icon_bytes.to_vec());
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", None, true, false, false)?;
+        wait_for(cx, &mut session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let has_image = cx.update(|app| {
+                view.read(app)
+                    .controller()
+                    .context()
+                    .is_some_and(|context| context.kind == ContextKind::Image)
+            });
+            if has_image { Ok(Some(())) } else { Ok(None) }
+        })
+        .await?;
+        let staged_before_restore = live_plugins.staged_clipboard_count();
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.clear_context(cx);
+            });
+        });
+        pump(cx, &mut session, 2).await?;
+
         // 9. 自定义命令真实执行（命令/网址/模板）与独立快捷键真实 WM_HOTKEY 触发。
         mark("execute-custom-command");
         set_query(cx, &mut session, "p21cmd alpha beta").await?;
@@ -3160,6 +3694,38 @@ mod acceptance {
             ),
         );
 
+        // 清除搜索历史：验证共享设置事务落盘后，主窗口历史/最近在无设置窗口事件时
+        // 也能通过副作用队列立即收敛，不再把旧内存状态写回数据库。
+        mark("clear-history");
+        update_view(cx, settings, |view, _window, cx| {
+            view.select_page(SettingsPage::Privacy, cx);
+            view.clear_search_history(cx);
+        })?;
+        let (history_notice, _) = wait_settings_idle(cx, &mut session, settings).await?;
+        pump(cx, &mut session, 4).await?;
+        let data_after_clear =
+            cx.update(|app| session.view().read(app).controller().data().clone());
+        let history_notice_ok = history_notice
+            .as_ref()
+            .is_some_and(|(kind, _, _)| *kind == NoticeKind::Success);
+        record(
+            &mut checks,
+            "history_clear_updates_persisted_and_launcher_state",
+            history_notice_ok
+                && !state_recent.is_empty()
+                && session.state().recent_ids.is_empty()
+                && session.state().history.is_empty()
+                && data_after_clear.recent.is_empty(),
+            format!(
+                "notice={} stored_recent={} stored_history={} data_recent={} prior_recent={}",
+                history_notice_ok,
+                session.state().recent_ids.len(),
+                session.state().history.len(),
+                data_after_clear.recent.len(),
+                state_recent.len()
+            ),
+        );
+
         update_view(cx, settings, |view, _window, cx| {
             view.select_page(SettingsPage::Config, cx);
             view.create_backup(cx);
@@ -3344,6 +3910,8 @@ mod acceptance {
                 controller.language(),
             )
         });
+        let restored_staged = live_plugins.staged_clipboard_count();
+        let restored_resources = live_plugins.explicit_resource_count();
         record(
             &mut checks,
             "database_restore_rebuilds_host_and_restores_settings",
@@ -3370,12 +3938,72 @@ mod acceptance {
                 && session
                     .catalog()
                     .values()
-                    .any(|item| item.title == "P21 Extra App"),
+                    .any(|item| item.title == "P21 Extra App")
+                && staged_before_restore == 1
+                && restored_staged == 0
+                && restored_resources == 0,
             format!(
-                "theme={restored_theme:?} width={restored_width} columns={restored_columns} font={restored_font} motion={restored_motion} lang={restored_lang_launcher:?} custom={} dirs={:?} catalog={}",
+                "theme={restored_theme:?} width={restored_width} columns={restored_columns} font={restored_font} motion={restored_motion} lang={restored_lang_launcher:?} custom={} dirs={:?} catalog={} staged_before_restore={staged_before_restore} restored_staged={restored_staged} restored_resources={restored_resources}",
                 restored_state.custom.entries.len(),
                 restored_state.search.index_directories,
                 session.catalog().len()
+            ),
+        );
+
+        // 别名保存与设置页事务共用同一操作锁：主窗口改别名后立即保存另一分组，
+        // 两者必须合并持久化，不能互相覆盖丢失字段。
+        mark("alias-settings-merge");
+        session
+            .set_alias("user:custom:1", Some("p21after"))
+            .map_err(|reason| format!("恢复后设置别名失败：{reason}"))?;
+        update_view(cx, new_settings, |view, _window, cx| {
+            view.select_page(SettingsPage::Plugins, cx);
+            view.set_developer_mode(true, cx);
+        })?;
+        let (_, merged_settings) = wait_settings_idle(cx, &mut session, new_settings).await?;
+        let persisted = wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
+            let Some(service) = session
+                .live_plugins()
+                .and_then(|live| live.settings_service())
+            else {
+                return Ok(None);
+            };
+            let Ok(state) = service.load() else {
+                return Ok(None);
+            };
+            let alias_ok = state
+                .custom
+                .aliases
+                .iter()
+                .any(|binding| binding.item_id == "custom:1" && binding.alias == "p21after");
+            if alias_ok && state.plugins.developer_mode {
+                Ok(Some(state))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        record(
+            &mut checks,
+            "alias_persist_and_settings_update_merge_in_live_host",
+            merged_settings.plugins.developer_mode
+                && persisted.plugins.developer_mode
+                && persisted
+                    .custom
+                    .aliases
+                    .iter()
+                    .any(|binding| binding.item_id == "custom:1" && binding.alias == "p21after")
+                && session
+                    .state()
+                    .aliases
+                    .get("user:custom:1")
+                    .map(String::as_str)
+                    == Some("p21after"),
+            format!(
+                "developer_mode={} aliases={:?} state_alias={:?}",
+                persisted.plugins.developer_mode,
+                persisted.custom.aliases,
+                session.state().aliases.get("user:custom:1")
             ),
         );
 
@@ -3458,6 +4086,8 @@ mod acceptance {
         // 退出清理：关闭插件/设置/工作进程与显式资源句柄。
         let engine_before_shutdown = restored_engine;
         let shutdown = session.shutdown(cx).await;
+        let staged_after_shutdown = live_plugins.staged_clipboard_count();
+        let resources_after_shutdown = live_plugins.explicit_resource_count();
         record(
             &mut checks,
             "session_shutdown_cleans_workers_and_resources",
@@ -3466,9 +4096,11 @@ mod acceptance {
                 && shutdown.cleanup.ipc_stopped
                 && shutdown.cleanup.mutex_released
                 && shutdown.host_error.is_none()
-                && engine_before_shutdown.script_runtime().worker_count() == 0,
+                && engine_before_shutdown.script_runtime().worker_count() == 0
+                && staged_after_shutdown == 0
+                && resources_after_shutdown == 0,
             format!(
-                "ui_closed={} hotkey={} ipc={} mutex={} host_error={:?} workers={}",
+                "ui_closed={} hotkey={} ipc={} mutex={} host_error={:?} workers={} staged={staged_after_shutdown} resources={resources_after_shutdown}",
                 shutdown.cleanup.ui_closed,
                 shutdown.cleanup.hotkey_unregistered,
                 shutdown.cleanup.ipc_stopped,

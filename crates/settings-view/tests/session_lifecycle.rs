@@ -8,18 +8,20 @@
 mod support;
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use runba_infrastructure::{LogConfig, SqliteConfig, StoragePaths};
 use runba_plugin_manager::{
-    InstallApproval, ManagerConfig, NoopLifecycle, PackageSource, PluginManager,
+    InstallApproval, LifecycleError, ManagerConfig, NoopLifecycle, PackageSource, PluginLifecycle,
+    PluginManager, StopReason,
 };
 use runba_settings_view::{
-    FontSize, HostReadback, HostSessionId, LAUNCHER_STATE_KEY, MemoryHostPort, PortError,
-    SETTINGS_KEY, SETTINGS_NAMESPACE, SettingsHostEffect, SettingsHostPort, SettingsSection,
-    SettingsService, SettingsState, ThemeSetting, block_on_handle,
+    AliasBinding, FontSize, HostReadback, HostSessionId, LAUNCHER_STATE_KEY, MemoryHostPort,
+    PortError, SETTINGS_KEY, SETTINGS_NAMESPACE, SettingsHostEffect, SettingsHostPort,
+    SettingsSection, SettingsService, SettingsState, ThemeSetting, block_on_handle,
 };
 
 /// 读取互斥锁；测试端口只保存内存状态，锁中毒仍继续以便暴露真正断言。
@@ -233,9 +235,28 @@ struct LifecycleEnv {
     service: SettingsService,
 }
 
+/// 模拟撤销权限已持久化但停止插件实例失败的生命周期；其余停止类型保持成功。
+struct FailingRevokeLifecycle;
+
+impl PluginLifecycle for FailingRevokeLifecycle {
+    /// 仅 PermissionRevoked 停止返回失败，验证服务仍投递撤权副作用。
+    fn stop_instance(&self, _plugin_id: &str, reason: StopReason) -> Result<(), LifecycleError> {
+        if matches!(reason, StopReason::PermissionRevoked) {
+            Err(LifecycleError::new("模拟停止插件实例失败"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl LifecycleEnv {
     /// 创建仅写入系统临时目录的隔离环境。
     fn new(label: &str) -> Self {
+        Self::new_with_lifecycle(label, Arc::new(NoopLifecycle))
+    }
+
+    /// 按指定生命周期构造隔离环境，供撤权停止失败等边界回归使用。
+    fn new_with_lifecycle(label: &str, lifecycle: Arc<dyn PluginLifecycle>) -> Self {
         let workspace = runba_infrastructure::IsolatedWorkspace::create(label).expect("隔离工作区");
         let paths = StoragePaths::under_root(
             runba_infrastructure::StorageEnvironment::Test,
@@ -247,12 +268,8 @@ impl LifecycleEnv {
             .enable_all()
             .build()
             .expect("测试运行时");
-        let manager = PluginManager::open(
-            paths.clone(),
-            ManagerConfig::default(),
-            Arc::new(NoopLifecycle),
-        )
-        .expect("P11 管理器");
+        let manager = PluginManager::open(paths.clone(), ManagerConfig::default(), lifecycle)
+            .expect("P11 管理器");
         let host = Arc::new(BlockingHost::new());
         let service = SettingsService::new(
             runba_infrastructure::StorageService::open_blocking(
@@ -488,8 +505,10 @@ fn committed_effects_survive_closed_view_session_and_clear_before_restore() {
     assert_eq!(effects.len(), 2, "应保留两条已提交事务副作用：{effects:?}");
     assert!(matches!(
         &effects[0],
-        SettingsHostEffect::HistoryCleared(cleared)
-            if cleared.removed_history_entries == 1 && cleared.removed_recent_entries == 1
+        SettingsHostEffect::HistoryCleared { report: cleared, generation }
+            if cleared.removed_history_entries == 1
+                && cleared.removed_recent_entries == 1
+                && *generation == 1
     ));
     assert!(matches!(
         &effects[1],
@@ -505,4 +524,204 @@ fn committed_effects_survive_closed_view_session_and_clear_before_restore() {
         .expect("空历史清除仍形成成功回执");
     env.service.close_for_restore_and_wait();
     assert!(env.service.take_host_effects().is_empty());
+}
+
+/// 历史清除提交会唤醒宿主并记录代次；旧代次启动器快照不得恢复已清除历史，
+/// 同时保留同一快照中的新别名/固定项；新代次写入仍可记录清除后的新事件。
+#[test]
+fn history_clear_wake_and_generation_reject_stale_launcher_state() {
+    let env = LifecycleEnv::new("p25v5-history-generation");
+    block_on_handle(
+        env.runtime.handle(),
+        env.service.storage().settings_set(
+            "app",
+            LAUNCHER_STATE_KEY,
+            serde_json::json!({
+                "version": 1,
+                "aliases": {"app:demo": "demo"},
+                "pinnedIds": ["app:pin"],
+                "recentIds": ["app:old"],
+                "history": [{"id": "app:old", "query": "old"}]
+            }),
+        ),
+    )
+    .expect("写入启动器旧状态");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wakes);
+    env.service.set_wake_notifier(Arc::new(move || {
+        wake_counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let report = env.service.clear_search_history().expect("清除历史");
+    assert_eq!(report.removed_history_entries, 1);
+    assert_eq!(report.removed_recent_entries, 1);
+    let generation = env.service.launcher_history_generation();
+    assert_eq!(generation, 1);
+    assert!(wakes.load(Ordering::SeqCst) >= 1, "副作用入队必须唤醒宿主");
+    let effects = env.service.take_host_effects();
+    assert!(matches!(
+        effects.as_slice(),
+        [SettingsHostEffect::HistoryCleared {
+            report: cleared,
+            generation: effect_generation,
+        }] if cleared.removed_history_entries == 1 && *effect_generation == 1
+    ));
+
+    // 旧代次快照仍可能来自退出/关窗前的内存状态：必须剥离历史与最近，但保留新别名/固定项。
+    env.service
+        .persist_launcher_state(
+            serde_json::json!({
+                "version": 1,
+                "aliases": {"app:demo": "renamed"},
+                "pinnedIds": ["app:pin", "app:newpin"],
+                "recentIds": ["app:old"],
+                "history": [{"id": "app:old", "query": "old"}]
+            }),
+            None,
+            0,
+        )
+        .expect("旧代次写入应收敛历史字段");
+    let stored = block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_get("app", LAUNCHER_STATE_KEY),
+    )
+    .expect("读取启动器状态")
+    .expect("状态存在");
+    assert_eq!(stored["recentIds"], serde_json::json!([]));
+    assert_eq!(stored["history"], serde_json::json!([]));
+    assert_eq!(
+        stored["aliases"],
+        serde_json::json!({"app:demo": "renamed"})
+    );
+    assert_eq!(
+        stored["pinnedIds"],
+        serde_json::json!(["app:pin", "app:newpin"])
+    );
+
+    // 已观察新代次后的正常持久化可记录清除之后产生的新历史。
+    env.service
+        .persist_launcher_state(
+            serde_json::json!({
+                "version": 1,
+                "aliases": {"app:demo": "renamed"},
+                "pinnedIds": ["app:pin", "app:newpin"],
+                "recentIds": ["app:fresh"],
+                "history": [{"id": "app:fresh", "query": "fresh"}]
+            }),
+            None,
+            generation,
+        )
+        .expect("新代次写入应生效");
+    let stored = block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_get("app", LAUNCHER_STATE_KEY),
+    )
+    .expect("读取启动器状态")
+    .expect("状态存在");
+    assert_eq!(stored["recentIds"], serde_json::json!(["app:fresh"]));
+    assert_eq!(stored["history"][0]["id"], "app:fresh");
+}
+
+/// 主窗口别名持久化与设置页事务共用操作锁：设置事务阻塞期间别名写入排队，
+/// 放行后两者字段都保留，不再出现 settings.v1 读改写旧主题覆盖新主题。
+#[test]
+fn alias_persistence_and_settings_transaction_serialize_without_lost_update() {
+    let env = LifecycleEnv::new("p25v5-alias-concurrent");
+    let gate = env.host.arm_gate();
+    let theme_write = spawn_operation({
+        let service = env.service.clone();
+        move || match service.set_theme(ThemeSetting::Dark) {
+            Ok(_) => "ok".to_owned(),
+            Err(error) => format!("err:{}:{}", error.code(), error.operation()),
+        }
+    });
+    assert!(gate.wait_entered(), "主题事务应持锁等待宿主回读");
+    let alias_write = spawn_operation({
+        let service = env.service.clone();
+        move || {
+            let launcher = serde_json::json!({
+                "version": 1,
+                "aliases": {"app:alpha": "demo"},
+                "pinnedIds": ["app:alpha"],
+                "recentIds": ["app:alpha"],
+                "history": [{"id": "app:alpha", "query": "demo"}]
+            });
+            match service.persist_launcher_state(
+                launcher,
+                Some(vec![AliasBinding {
+                    item_id: "app:alpha".to_owned(),
+                    alias: "demo".to_owned(),
+                }]),
+                0,
+            ) {
+                Ok(()) => "ok".to_owned(),
+                Err(error) => format!("err:{}:{}", error.code(), error.operation()),
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        matches!(alias_write.try_recv(), Err(TryRecvError::Empty)),
+        "别名持久化必须等待设置事务释放操作锁"
+    );
+    gate.release();
+    assert_eq!(wait_result(theme_write, "主题事务"), "ok");
+    assert_eq!(wait_result(alias_write, "别名持久化"), "ok");
+
+    let state = env.service.load().expect("读取最终设置");
+    assert_eq!(state.appearance.theme, ThemeSetting::Dark);
+    assert!(
+        state
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:alpha" && binding.alias == "demo")
+    );
+    let launcher = block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_get("app", LAUNCHER_STATE_KEY),
+    )
+    .expect("读取启动器状态")
+    .expect("启动器状态存在");
+    assert_eq!(
+        launcher["aliases"],
+        serde_json::json!({"app:alpha": "demo"})
+    );
+    assert_eq!(launcher["history"][0]["id"], "app:alpha");
+}
+
+/// 撤权已持久化但停止实例失败时，服务仍返回错误且必须投递撤权副作用，
+/// 使宿主刷新命令、清理显式资源并关闭旧面板，关窗后也不丢失。
+#[test]
+fn revoke_stop_failure_still_emits_permission_effect_after_session_close() {
+    let env = LifecycleEnv::new_with_lifecycle(
+        "p25v5-revoke-stop-failed",
+        Arc::new(FailingRevokeLifecycle),
+    );
+    let plugin_id = env.install_plugin("com.example.p25v5", &["storage"]);
+    let old_view = env.service.fork_session();
+    let error = old_view
+        .revoke_permission(&plugin_id, "storage")
+        .expect_err("停止失败仍应把错误返回界面");
+    assert_eq!(error.code(), "plugin");
+    old_view.close_session();
+    let authorization = env.manager.authorization(&plugin_id).expect("回读授权");
+    assert!(authorization.revoked.iter().any(|item| item == "storage"));
+    let effects = env.service.take_host_effects();
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [SettingsHostEffect::PluginPermissionsChanged(outcome)]
+                if outcome.plugin_id == plugin_id
+                    && outcome.permission == "storage"
+                    && outcome.snapshot.revoked.iter().any(|item| item == "storage")
+        ),
+        "停止失败后必须保留撤权副作用：{effects:?}"
+    );
 }

@@ -24,14 +24,38 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, PlatformInput, Window, WindowHandle, point, px,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, Window, WindowHandle, point, px,
 };
 use runba_app_index::IndexConfig;
-use runba_desktop::launcher::{LauncherRuntime, LauncherStartOptions, NoPlugins};
-use runba_infrastructure::{IsolatedWorkspace, StorageEnvironment, StoragePaths};
-use runba_launcher_view::ThemeKind;
+use runba_desktop::launcher::{LauncherRuntime, LauncherStartOptions, PluginIntegration};
+use runba_infrastructure::{
+    IsolatedWorkspace, LogConfig, SqliteConfig, StorageEnvironment, StoragePaths, StorageService,
+};
+use runba_launcher_view::controller::PinnedManageAction;
+use runba_launcher_view::{ItemMenuAction, ThemeKind};
 use runba_platform::SessionConfig;
+use runba_settings_view::{SETTINGS_KEY, SETTINGS_NAMESPACE, SettingsState, validate_state};
 use serde::{Deserialize, Serialize};
+
+/// 协议视图快照中的单条别名渲染摘要：稳定 ID、别名原文与命中高亮数量。
+type PinnedViewItem = (String, Option<String>, usize);
+/// 固定项视图快照：当前可见顺序与别名渲染摘要列表。
+type PinnedViewSnapshot = (Vec<String>, Vec<PinnedViewItem>);
+
+/// P25g 私有桌面验收用最小插件接线：只记录独立快捷键请求，不启动设置窗口或真实系统热键。
+struct RecordingIntegration {
+    shortcuts: Arc<Mutex<Vec<String>>>,
+}
+
+impl PluginIntegration for RecordingIntegration {
+    /// 记录管理栏“快捷键”动作回传的稳定条目 ID，供后续核对跨模块接线点。
+    fn request_shortcut(&self, item_id: &str) {
+        self.shortcuts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(item_id.to_owned());
+    }
+}
 
 /// 临时应用夹具图标：复用 launcher-view 已有 PNG 资产，写入隔离目录验证懒图标。
 const FIXTURE_ICON_PNG: &[u8] = include_bytes!("../../launcher-view/assets/icons/calculator.png");
@@ -848,17 +872,22 @@ async fn run_in_process(
         logical_height: 560.0,
         product_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    let options = LauncherStartOptions {
-        session: session_config,
+    let shortcuts = Arc::new(Mutex::new(Vec::new()));
+    let integration: Arc<dyn PluginIntegration> = Arc::new(RecordingIntegration {
+        shortcuts: Arc::clone(&shortcuts),
+    });
+    let make_options = |theme: ThemeKind| LauncherStartOptions {
+        session: session_config.clone(),
         show_when_ready: true,
         storage_paths: paths.clone(),
         index_config: IndexConfig::only_directories([apps.clone()]),
         // 验收显式调用 refresh_index 控制刷新时序，避免周期刷新与失败重扫竞态。
         refresh_interval: Duration::from_secs(30),
-        theme: ThemeKind::Dark,
-        integration: Arc::new(NoPlugins),
+        theme,
+        integration: Arc::clone(&integration),
     };
-    let mut session = cx.update(|app| LauncherRuntime::start(app, options))?;
+    let mut session =
+        cx.update(|app| LauncherRuntime::start(app, make_options(ThemeKind::Dark)))?;
     wait_until(cx, &mut session, Duration::from_secs(15), |session| {
         session.ready() && session.window().is_some()
     })
@@ -954,12 +983,63 @@ async fn run_in_process(
     session.set_theme(cx, ThemeKind::Dark);
     settle(cx, &mut session).await?;
 
-    // 别名写入 P08 + 真实输入触发搜索，验证别名命中与暗亮搜索结果截图。
-    session.set_alias(&item_id, Some("demo"))?;
+    // Ctrl+K → 菜单“设置别名…” → 内联输入 demo → Enter，查询/焦点/选中不变并持久化。
+    let before_alias_query =
+        cx.update(|app| session.view().read(app).controller().query().to_owned());
+    let before_alias_selected = selected_key(cx, &session);
+    dispatch_key(cx, &session, "k", None, true, false, false)?;
+    pump(cx, &mut session, 2).await?;
+    settle(cx, &mut session).await?;
+    let alias_menu_point = action_menu_point(cx, &session, ItemMenuAction::SetAlias)
+        .ok_or_else(|| "Ctrl+K 菜单缺少设置别名入口".to_owned())?;
+    dispatch_mouse_click(
+        cx,
+        &session,
+        alias_menu_point.0,
+        alias_menu_point.1,
+        MouseButton::Left,
+    )
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    settle(cx, &mut session).await?;
+    let alias_editor_opened = cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        controller.alias_editor().is_some()
+            && controller.query().is_empty()
+            && controller.selected_key() == before_alias_selected.as_deref()
+    });
+    type_text(cx, &session, "demo").await?;
+    pump(cx, &mut session, 2).await?;
+    dispatch_key(cx, &session, "enter", None, false, false, false)?;
     wait_until(cx, &mut session, Duration::from_secs(5), |session| {
         session.state().aliases.get(&item_id).map(String::as_str) == Some("demo")
     })
     .await?;
+    pump(cx, &mut session, 2).await?;
+    let after_alias_query =
+        cx.update(|app| session.view().read(app).controller().query().to_owned());
+    let after_alias_selected = selected_key(cx, &session);
+    let alias_rendered = cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        controller.alias_for(&item_id) == Some("demo")
+            && controller
+                .data()
+                .pinned
+                .iter()
+                .any(|item| item.id == item_id && item.title == "Runba Temp App")
+    });
+    record(
+        &mut checks,
+        "ctrl_k_alias_inline_persists",
+        alias_editor_opened
+            && after_alias_query == before_alias_query
+            && after_alias_selected == before_alias_selected
+            && alias_rendered,
+        format!(
+            "opened={alias_editor_opened} query={after_alias_query:?} selected={after_alias_selected:?} alias={:?}",
+            session.state().aliases.get(&item_id)
+        ),
+    );
     clear_query(cx, &session);
     settle(cx, &mut session).await?;
     type_text(cx, &session, "demo").await?;
@@ -972,16 +1052,27 @@ async fn run_in_process(
     settle(cx, &mut session).await?;
     let search = session.current_search().cloned().ok_or("别名搜索无结果")?;
     let selected_after_search = selected_key(cx, &session);
+    let alias_highlighted = cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        controller.build_groups().into_iter().any(|group| {
+            group.items.into_iter().any(|item| {
+                item.item.id == item_id
+                    && item.alias.as_deref() == Some("demo")
+                    && !item.alias_highlights.is_empty()
+            })
+        })
+    });
     record(
         &mut checks,
         "alias_search_returns_real_app",
         search.results.first().map(|hit| hit.item.id.as_str()) == Some(item_id.as_str())
             && session.state().aliases.get(&item_id).map(String::as_str) == Some("demo")
+            && alias_highlighted
             && selected_after_search
                 .as_deref()
                 .is_some_and(|key| key.contains(&item_id)),
         format!(
-            "results={} first={:?} selected={selected_after_search:?}",
+            "results={} first={:?} selected={selected_after_search:?} highlighted={alias_highlighted}",
             search.results.len(),
             search.results.first().map(|hit| hit.item.id.clone())
         ),
@@ -1145,6 +1236,498 @@ async fn run_in_process(
             session.catalog().len()
         ),
     );
+    let later_id = session
+        .catalog()
+        .iter()
+        .find(|(_, item)| item.title == "Later App")
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| "刷新后未发现 Later App 条目".to_owned())?;
+
+    // 搜索 Later 并真实 Ctrl+D 固定、Ctrl+K 内联设置别名，形成两项固定管理场景。
+    clear_query(cx, &session);
+    type_text(cx, &session, "later").await?;
+    wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+        session.current_search().is_some_and(|search| {
+            search.query == "later"
+                && search.results.first().map(|hit| hit.item.id.as_str()) == Some(later_id.as_str())
+        })
+    })
+    .await?;
+    settle(cx, &mut session).await?;
+    dispatch_key(cx, &session, "d", None, true, false, false)?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().pinned_ids == vec![item_id.clone(), later_id.clone()]
+    })
+    .await?;
+    dispatch_key(cx, &session, "k", None, true, false, false)?;
+    pump(cx, &mut session, 2).await?;
+    settle(cx, &mut session).await?;
+    let later_alias_point = action_menu_point(cx, &session, ItemMenuAction::SetAlias)
+        .ok_or_else(|| "Later App 菜单缺少设置别名入口".to_owned())?;
+    dispatch_mouse_click(
+        cx,
+        &session,
+        later_alias_point.0,
+        later_alias_point.1,
+        MouseButton::Left,
+    )
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    settle(cx, &mut session).await?;
+    wait_view_until(cx, &mut session, Duration::from_secs(5), |app, session| {
+        session
+            .view()
+            .read(app)
+            .controller()
+            .alias_editor()
+            .is_some()
+    })
+    .await?;
+    type_text(cx, &session, "later").await?;
+    pump(cx, &mut session, 2).await?;
+    dispatch_key(cx, &session, "enter", None, false, false, false)?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().aliases.get(&later_id).map(String::as_str) == Some("later")
+    })
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    record(
+        &mut checks,
+        "second_pinned_item_alias_inline",
+        session.state().pinned_ids == vec![item_id.clone(), later_id.clone()]
+            && session.state().aliases.get(&later_id).map(String::as_str) == Some("later")
+            && cx.update(|app| {
+                session
+                    .view()
+                    .read(app)
+                    .controller()
+                    .alias_editor()
+                    .is_none()
+            }),
+        format!(
+            "pinned={:?} aliases={:?}",
+            session.state().pinned_ids,
+            session.state().aliases
+        ),
+    );
+    clear_query(cx, &session);
+    settle(cx, &mut session).await?;
+
+    // 点击“全部”展开固定管理视图，首个固定项自动选中，管理栏所有动作可用。
+    let pinned_action = pinned_group_action_point(cx, &session)
+        .ok_or_else(|| "未找到已固定组“全部”动作".to_owned())?;
+    dispatch_mouse_move(cx, &session, pinned_action.0, pinned_action.1, None)?;
+    pump(cx, &mut session, 1).await?;
+    dispatch_mouse_click(
+        cx,
+        &session,
+        pinned_action.0,
+        pinned_action.1,
+        MouseButton::Left,
+    )
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    settle(cx, &mut session).await?;
+    wait_view_until(cx, &mut session, Duration::from_secs(5), |app, session| {
+        let controller = session.view().read(app).controller();
+        controller.expanded_pinned()
+            && controller.selected_pinned_item_id() == Some(item_id.as_str())
+            && controller.pinned_manage_buttons().len() == 7
+    })
+    .await?;
+    let (expanded_order, _) = pinned_view_snapshot(cx, &session);
+    record(
+        &mut checks,
+        "pinned_all_view_manage_bar_visible",
+        expanded_order == vec![item_id.clone(), later_id.clone()]
+            && pinned_manage_point(cx, &session, PinnedManageAction::SetAlias).is_some()
+            && pinned_manage_point(cx, &session, PinnedManageAction::SetShortcut).is_some()
+            && pinned_manage_point(cx, &session, PinnedManageAction::Unpin).is_some()
+            && pinned_manage_point(cx, &session, PinnedManageAction::MoveRight).is_some(),
+        format!("order={expanded_order:?}"),
+    );
+
+    // 管理栏进入别名编辑，输入与另一项冲突的 later：保留草稿/旧别名，恢复后提交生效。
+    let before_conflict_query =
+        cx.update(|app| session.view().read(app).controller().query().to_owned());
+    let before_conflict_selected = selected_key(cx, &session);
+    let manage_alias_point = pinned_manage_point(cx, &session, PinnedManageAction::SetAlias)
+        .ok_or_else(|| "管理栏别名按钮不可用".to_owned())?;
+    dispatch_mouse_click(
+        cx,
+        &session,
+        manage_alias_point.0,
+        manage_alias_point.1,
+        MouseButton::Left,
+    )
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    settle(cx, &mut session).await?;
+    wait_view_until(cx, &mut session, Duration::from_secs(5), |app, session| {
+        session
+            .view()
+            .read(app)
+            .controller()
+            .alias_editor()
+            .is_some_and(|editor| editor.original_alias.as_deref() == Some("demo"))
+    })
+    .await?;
+    type_text(cx, &session, "later").await?;
+    pump(cx, &mut session, 2).await?;
+    dispatch_key(cx, &session, "enter", None, false, false, false)?;
+    pump(cx, &mut session, 2).await?;
+    let conflict_editor = cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        controller.alias_editor().map(|editor| {
+            (
+                editor.error.clone(),
+                editor.input.text().to_owned(),
+                controller.query().to_owned(),
+                controller.selected_key().map(str::to_owned),
+            )
+        })
+    });
+    record(
+        &mut checks,
+        "alias_conflict_keeps_old_value_and_editor",
+        conflict_editor
+            .as_ref()
+            .is_some_and(|(error, draft, query, selected)| {
+                error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("已被"))
+                    && draft == "later"
+                    && query == &before_conflict_query
+                    && selected.as_deref() == before_conflict_selected.as_deref()
+            })
+            && session.state().aliases.get(&item_id).map(String::as_str) == Some("demo")
+            && session.state().aliases.get(&later_id).map(String::as_str) == Some("later"),
+        format!(
+            "editor={:?} aliases={:?}",
+            conflict_editor
+                .as_ref()
+                .map(|(error, draft, _, _)| (error, draft)),
+            session.state().aliases
+        ),
+    );
+    // 冲突后 Ctrl+A 改为合法别名 demo2，保存后立即持久化；再改回 demo 供后续查询验收。
+    dispatch_key(cx, &session, "a", None, true, false, false)?;
+    type_text(cx, &session, "demo2").await?;
+    pump(cx, &mut session, 2).await?;
+    dispatch_key(cx, &session, "enter", None, false, false, false)?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().aliases.get(&item_id).map(String::as_str) == Some("demo2")
+    })
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    wait_view_until(cx, &mut session, Duration::from_secs(5), |app, session| {
+        session
+            .view()
+            .read(app)
+            .controller()
+            .alias_editor()
+            .is_none()
+    })
+    .await?;
+    let recovered_alias = cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        (
+            controller.alias_for(&item_id).map(str::to_owned),
+            controller.query().to_owned(),
+            controller.selected_key().map(str::to_owned),
+        )
+    });
+    let restore_alias_point = pinned_manage_point(cx, &session, PinnedManageAction::SetAlias)
+        .ok_or_else(|| "恢复后管理栏别名按钮不可用".to_owned())?;
+    dispatch_mouse_click(
+        cx,
+        &session,
+        restore_alias_point.0,
+        restore_alias_point.1,
+        MouseButton::Left,
+    )
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    settle(cx, &mut session).await?;
+    wait_view_until(cx, &mut session, Duration::from_secs(5), |app, session| {
+        session
+            .view()
+            .read(app)
+            .controller()
+            .alias_editor()
+            .is_some_and(|editor| editor.original_alias.as_deref() == Some("demo2"))
+    })
+    .await?;
+    type_text(cx, &session, "demo").await?;
+    pump(cx, &mut session, 2).await?;
+    dispatch_key(cx, &session, "enter", None, false, false, false)?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().aliases.get(&item_id).map(String::as_str) == Some("demo")
+    })
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    wait_view_until(cx, &mut session, Duration::from_secs(5), |app, session| {
+        session
+            .view()
+            .read(app)
+            .controller()
+            .alias_editor()
+            .is_none()
+    })
+    .await?;
+    record(
+        &mut checks,
+        "alias_conflict_recovery_persists",
+        recovered_alias.0.as_deref() == Some("demo2")
+            && recovered_alias.1 == before_conflict_query
+            && recovered_alias.2 == before_conflict_selected
+            && session.state().aliases.get(&item_id).map(String::as_str) == Some("demo"),
+        format!(
+            "recovered={recovered_alias:?} final={:?}",
+            session.state().aliases.get(&item_id)
+        ),
+    );
+
+    // 真实鼠标从首项拖到次项：稳定 ID 顺序变为 [Later, 主应用] 并立即持久化。
+    let main_key = format!("pinned:{item_id}");
+    let later_key = format!("pinned:{later_id}");
+    let main_center = cell_window_center(cx, &session, &main_key)
+        .ok_or_else(|| "未找到主应用固定格".to_owned())?;
+    let later_center = cell_window_center(cx, &session, &later_key)
+        .ok_or_else(|| "未找到 Later App 固定格".to_owned())?;
+    dispatch_mouse_drag(cx, &mut session, main_center, later_center).await?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().pinned_ids == vec![later_id.clone(), item_id.clone()]
+    })
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    let (dragged_order, _) = pinned_view_snapshot(cx, &session);
+    record(
+        &mut checks,
+        "pinned_drag_reorder_persists",
+        session.state().pinned_ids == vec![later_id.clone(), item_id.clone()]
+            && dragged_order == vec![later_id.clone(), item_id.clone()],
+        format!(
+            "state={:?} view={dragged_order:?}",
+            session.state().pinned_ids
+        ),
+    );
+
+    // 键盘 Alt+Left 将选中的主应用移回首位，再通过管理栏左右按钮往复调整。
+    let drag_selected = selected_key(cx, &session);
+    dispatch_key(cx, &session, "left", None, false, true, false)?;
+    pump(cx, &mut session, 2).await?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().pinned_ids == vec![item_id.clone(), later_id.clone()]
+    })
+    .await?;
+    let (keyboard_order, _) = pinned_view_snapshot(cx, &session);
+    record(
+        &mut checks,
+        "pinned_keyboard_reorder_persists",
+        drag_selected.as_deref() == Some(main_key.as_str())
+            && session.state().pinned_ids == vec![item_id.clone(), later_id.clone()]
+            && keyboard_order == vec![item_id.clone(), later_id.clone()]
+            && selected_key(cx, &session).as_deref() == Some(main_key.as_str()),
+        format!(
+            "state={:?} view={keyboard_order:?} selected={drag_selected:?}",
+            session.state().pinned_ids
+        ),
+    );
+    let move_right = pinned_manage_point(cx, &session, PinnedManageAction::MoveRight)
+        .ok_or_else(|| "管理栏右移按钮不可用".to_owned())?;
+    dispatch_mouse_click(cx, &session, move_right.0, move_right.1, MouseButton::Left).await?;
+    pump(cx, &mut session, 2).await?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().pinned_ids == vec![later_id.clone(), item_id.clone()]
+    })
+    .await?;
+    let move_left = pinned_manage_point(cx, &session, PinnedManageAction::MoveLeft)
+        .ok_or_else(|| "管理栏左移按钮不可用".to_owned())?;
+    dispatch_mouse_click(cx, &session, move_left.0, move_left.1, MouseButton::Left).await?;
+    pump(cx, &mut session, 2).await?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().pinned_ids == vec![item_id.clone(), later_id.clone()]
+    })
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    record(
+        &mut checks,
+        "pinned_manage_sort_buttons_persist",
+        session.state().pinned_ids == vec![item_id.clone(), later_id.clone()],
+        format!("pinned={:?}", session.state().pinned_ids),
+    );
+
+    // 管理栏“快捷键”延用既有独立快捷键设置接线点，交回稳定条目 ID。
+    let shortcut_point = pinned_manage_point(cx, &session, PinnedManageAction::SetShortcut)
+        .ok_or_else(|| "管理栏快捷键按钮不可用".to_owned())?;
+    dispatch_mouse_click(
+        cx,
+        &session,
+        shortcut_point.0,
+        shortcut_point.1,
+        MouseButton::Left,
+    )
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    let shortcut_recorded = shortcuts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .last()
+        .is_some_and(|recorded| recorded == &item_id);
+    record(
+        &mut checks,
+        "pinned_manage_shortcut_wiring",
+        shortcut_recorded,
+        format!("recorded={shortcut_recorded}"),
+    );
+
+    // “全部”视图点击固定格只选中不启动；再用管理栏取消固定持久化，随后重新固定供重启验证。
+    let later_center = cell_window_center(cx, &session, &later_key)
+        .ok_or_else(|| "取消固定前未找到 Later App 固定格".to_owned())?;
+    let recents_before_click = session.state().recent_ids.clone();
+    dispatch_mouse_click(
+        cx,
+        &session,
+        later_center.0,
+        later_center.1,
+        MouseButton::Left,
+    )
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    let select_only = cx.update(|app| {
+        session
+            .view()
+            .read(app)
+            .controller()
+            .selected_key()
+            .map(str::to_owned)
+    });
+    record(
+        &mut checks,
+        "pinned_manage_click_selects_without_execute",
+        session.window().is_some()
+            && session.status().visible
+            && select_only.as_deref() == Some(later_key.as_str())
+            && session.state().recent_ids == recents_before_click,
+        format!(
+            "selected={select_only:?} recent={:?}",
+            session.state().recent_ids
+        ),
+    );
+    let unpin_point = pinned_manage_point(cx, &session, PinnedManageAction::Unpin)
+        .ok_or_else(|| "管理栏取消固定按钮不可用".to_owned())?;
+    dispatch_mouse_click(
+        cx,
+        &session,
+        unpin_point.0,
+        unpin_point.1,
+        MouseButton::Left,
+    )
+    .await?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().pinned_ids == vec![item_id.clone()]
+    })
+    .await?;
+    pump(cx, &mut session, 2).await?;
+    let (unpinned_order, _) = pinned_view_snapshot(cx, &session);
+    record(
+        &mut checks,
+        "pinned_manage_unpin_persists",
+        session.state().pinned_ids == vec![item_id.clone()]
+            && unpinned_order == vec![item_id.clone()],
+        format!("pinned={:?}", session.state().pinned_ids),
+    );
+
+    // 重新固定 Later App，恢复两项固定以验证重启后顺序与设置页别名保持一致。
+    clear_query(cx, &session);
+    type_text(cx, &session, "later").await?;
+    wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+        session.current_search().is_some_and(|search| {
+            search.query == "later"
+                && search.results.first().map(|hit| hit.item.id.as_str()) == Some(later_id.as_str())
+        })
+    })
+    .await?;
+    settle(cx, &mut session).await?;
+    dispatch_key(cx, &session, "d", None, true, false, false)?;
+    wait_until(cx, &mut session, Duration::from_secs(5), |session| {
+        session.state().pinned_ids == vec![item_id.clone(), later_id.clone()]
+    })
+    .await?;
+    clear_query(cx, &session);
+    settle(cx, &mut session).await?;
+
+    // 首次退出并读取隔离 SQLite 设置快照，再以同一存储重启验证顺序/别名恢复。
+    let first_shutdown = session.shutdown(cx).await;
+    drop(session);
+    let settings_snapshot = read_persisted_settings(&paths);
+    let settings_synced = settings_snapshot.as_ref().is_ok_and(|settings| {
+        validate_state(settings).is_ok()
+            && settings
+                .custom
+                .aliases
+                .iter()
+                .any(|binding| binding.item_id == item_id && binding.alias == "demo")
+            && settings
+                .custom
+                .aliases
+                .iter()
+                .any(|binding| binding.item_id == later_id && binding.alias == "later")
+    });
+    record(
+        &mut checks,
+        "settings_alias_synced_with_settings_page",
+        settings_synced,
+        format!(
+            "snapshot={:?}",
+            settings_snapshot.as_ref().map(|settings| {
+                settings
+                    .custom
+                    .aliases
+                    .iter()
+                    .map(|binding| (binding.item_id.clone(), binding.alias.clone()))
+                    .collect::<Vec<_>>()
+            })
+        ),
+    );
+    let mut session =
+        cx.update(|app| LauncherRuntime::start(app, make_options(ThemeKind::Dark)))?;
+    wait_until(cx, &mut session, Duration::from_secs(15), |session| {
+        session.ready() && session.window().is_some()
+    })
+    .await?;
+    settle(cx, &mut session).await?;
+    let restored_pinned = session.state().pinned_ids.clone();
+    let restored_aliases = (
+        session.state().aliases.get(&item_id).cloned(),
+        session.state().aliases.get(&later_id).cloned(),
+    );
+    let (restored_order, _) = pinned_view_snapshot(cx, &session);
+    record(
+        &mut checks,
+        "restart_restores_pinned_order_and_alias",
+        first_shutdown.host_error.is_none()
+            && first_shutdown.cleanup.ui_closed
+            && first_shutdown.cleanup.hotkey_unregistered
+            && restored_pinned == vec![item_id.clone(), later_id.clone()]
+            && restored_aliases == (Some("demo".to_owned()), Some("later".to_owned()))
+            && restored_order == vec![item_id.clone(), later_id.clone()]
+            && settings_synced,
+        format!(
+            "pinned={restored_pinned:?} aliases={restored_aliases:?} view={restored_order:?} settings_synced={settings_synced}"
+        ),
+    );
+
+    // 重启后回到别名查询并验证移除额外快捷方式仍按稳定 ID 保留选中与别名。
+    type_text(cx, &session, "demo").await?;
+    wait_until(cx, &mut session, Duration::from_secs(10), |session| {
+        session
+            .current_search()
+            .is_some_and(|search| search.query == "demo" && !search.results.is_empty())
+    })
+    .await?;
+    settle(cx, &mut session).await?;
     fs::remove_file(&extra_path).map_err(|error| format!("移除额外快捷方式失败：{error}"))?;
     session.refresh_index();
     wait_until(cx, &mut session, Duration::from_secs(10), |session| {
@@ -1157,8 +1740,12 @@ async fn run_in_process(
         &mut checks,
         "refresh_removal_keeps_existing_selection",
         selected_after_remove == selected_after_search
-            && session.state().aliases.get(&item_id).map(String::as_str) == Some("demo"),
-        format!("after={selected_after_remove:?}"),
+            && session.state().aliases.get(&item_id).map(String::as_str) == Some("demo")
+            && session.state().pinned_ids == vec![item_id.clone()],
+        format!(
+            "after={selected_after_remove:?} pinned={:?}",
+            session.state().pinned_ids
+        ),
     );
 
     // 启动临时应用：成功写标记、隐藏窗口且不把焦点还给旧窗口；重开保留查询/选中。
@@ -1502,6 +2089,29 @@ async fn wait_until(
     }
 }
 
+/// 有界等待同时检查视图/控制器状态的场景（如展开固定管理视图与内联编辑关闭）。
+#[cfg(windows)]
+async fn wait_view_until(
+    cx: &mut AsyncApp,
+    session: &mut LauncherRuntime,
+    timeout: Duration,
+    mut condition: impl FnMut(&App, &LauncherRuntime) -> bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        tick_once(cx, session).await?;
+        if cx.update(|app| condition(app, session)) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("等待真实启动器视图状态超时".to_owned());
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(16))
+            .await;
+    }
+}
+
 /// 只更新窗口/App 而不租借根视图实体，避免在事件分发触发同步渲染时再次租借视图。
 #[cfg(windows)]
 fn with_window<R>(
@@ -1602,6 +2212,189 @@ async fn dispatch_mouse_click(
         );
     })?;
     Ok(())
+}
+
+/// 派发真实鼠标移动事件；`pressed` 用于内部固定项拖拽过程。
+#[cfg(windows)]
+fn dispatch_mouse_move(
+    cx: &mut AsyncApp,
+    session: &LauncherRuntime,
+    x: f32,
+    y: f32,
+    pressed: Option<MouseButton>,
+) -> Result<(), String> {
+    let window = session.window().ok_or("窗口未打开，无法派发鼠标移动")?;
+    with_window(cx, window, |window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button: pressed,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+    })?;
+    Ok(())
+}
+
+/// 用真实鼠标按下→拖动→抬起触发固定项内部拖拽重排（不访问系统拖放或剪贴板）。
+#[cfg(windows)]
+async fn dispatch_mouse_drag(
+    cx: &mut AsyncApp,
+    session: &mut LauncherRuntime,
+    from: (f32, f32),
+    to: (f32, f32),
+) -> Result<(), String> {
+    let window = session.window().ok_or("窗口未打开，无法拖拽")?;
+    dispatch_mouse_move(cx, session, from.0, from.1, None)?;
+    with_window(cx, window, |window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: point(px(from.0), px(from.1)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+    })?;
+    pump(cx, session, 1).await?;
+    let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+    dispatch_mouse_move(cx, session, mid.0, mid.1, Some(MouseButton::Left))?;
+    pump(cx, session, 1).await?;
+    dispatch_mouse_move(cx, session, to.0, to.1, Some(MouseButton::Left))?;
+    pump(cx, session, 1).await?;
+    let window = session.window().ok_or("窗口在拖拽中关闭")?;
+    with_window(cx, window, |window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: point(px(to.0), px(to.1)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    })?;
+    pump(cx, session, 2).await?;
+    Ok(())
+}
+
+/// 计算当前项操作菜单中指定动作的点击中心；菜单未打开或缺项时返回 None。
+#[cfg(windows)]
+fn action_menu_point(
+    cx: &mut AsyncApp,
+    session: &LauncherRuntime,
+    action: ItemMenuAction,
+) -> Option<(f32, f32)> {
+    cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        let menu = controller.action_menu()?;
+        let index = controller
+            .item_menu_entries()
+            .iter()
+            .position(|entry| entry.action == action)?;
+        let placement = menu.placement;
+        Some((
+            placement.left + placement.width / 2.0,
+            placement.top + 6.0 + 24.0 + 33.0 * index as f32 + 16.5,
+        ))
+    })
+}
+
+/// 计算真实窗口内某稳定条目格的中心；供管理视图点击选中与拖拽源/目标定位。
+#[cfg(windows)]
+fn cell_window_center(
+    cx: &mut AsyncApp,
+    session: &LauncherRuntime,
+    key: &str,
+) -> Option<(f32, f32)> {
+    cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        controller
+            .layout()
+            .item_window_rect(key)
+            .map(|rect| (rect.center_x(), rect.center_y()))
+    })
+}
+
+/// 计算已固定分组右侧“全部/收起”动作的点击中心；用于真实鼠标展开管理视图。
+#[cfg(windows)]
+fn pinned_group_action_point(cx: &mut AsyncApp, session: &LauncherRuntime) -> Option<(f32, f32)> {
+    cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        let layout = controller.layout();
+        let group = layout
+            .groups
+            .iter()
+            .find(|group| group.kind == runba_launcher_view::GroupKind::Pinned)?;
+        let y = layout.viewport_y + group.head.y + group.head.height / 2.0 - layout.scroll_top;
+        Some((group.head.right() - 26.0, y))
+    })
+}
+
+/// 重启前读取隔离 SQLite 的 `app/settings.v1`，验证设置页快照与启动器别名一致。
+#[cfg(windows)]
+fn read_persisted_settings(paths: &StoragePaths) -> Result<SettingsState, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("创建设置读取运行时失败：{error}"))?;
+    let handle = runtime.handle().clone();
+    let storage = StorageService::open_blocking(
+        handle,
+        paths.clone(),
+        SqliteConfig::default(),
+        LogConfig::default(),
+    )
+    .map_err(|error| format!("打开隔离设置库失败：{}", error.message()))?;
+    let raw = runtime
+        .block_on(storage.settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY))
+        .map_err(|error| format!("读取设置快照失败：{}", error.message()))?;
+    let value = raw.ok_or_else(|| "settings.v1 尚未写入".to_owned())?;
+    serde_json::from_value::<SettingsState>(value)
+        .map_err(|error| format!("设置快照解析失败：{error}"))
+}
+
+/// 计算固定项“全部”管理栏指定按钮中心；禁用或未展开时返回 None。
+#[cfg(windows)]
+fn pinned_manage_point(
+    cx: &mut AsyncApp,
+    session: &LauncherRuntime,
+    action: PinnedManageAction,
+) -> Option<(f32, f32)> {
+    cx.update(|app| {
+        session
+            .view()
+            .read(app)
+            .controller()
+            .pinned_manage_buttons()
+            .into_iter()
+            .find(|button| button.action == action && button.enabled)
+            .map(|button| (button.rect.center_x(), button.rect.center_y()))
+    })
+}
+
+/// 读取真实视图当前可见固定项顺序与当前渲染别名/高亮摘要，供网格闭环断言。
+#[cfg(windows)]
+fn pinned_view_snapshot(cx: &mut AsyncApp, session: &LauncherRuntime) -> PinnedViewSnapshot {
+    cx.update(|app| {
+        let controller = session.view().read(app).controller();
+        let pinned_order = controller
+            .data()
+            .pinned
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
+        let aliases = controller
+            .build_groups()
+            .into_iter()
+            .flat_map(|group| group.items)
+            .map(|item| (item.item.id, item.alias, item.alias_highlights.len()))
+            .collect();
+        (pinned_order, aliases)
+    })
 }
 
 /// 仅在配置了截图目录时收集截图信息；未配置目录不影响验收检查。

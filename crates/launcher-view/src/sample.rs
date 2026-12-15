@@ -641,6 +641,7 @@ pub fn sample_data() -> LauncherData {
         first_run: false,
         search: None,
         context_matches: Vec::new(),
+        aliases: Default::default(),
     }
 }
 
@@ -654,6 +655,7 @@ pub fn sample_first_run_data() -> LauncherData {
         first_run: true,
         search: None,
         context_matches: Vec::new(),
+        aliases: Default::default(),
     }
 }
 

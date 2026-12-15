@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use runba_platform::placement::Rect;
 use runba_platform::session::{
-    HotkeyState, LauncherUi, SessionConfig, SessionNotice, SessionStatus,
+    HotkeyState, LauncherUi, RequestError, SessionConfig, SessionNotice, SessionRequest,
+    SessionStatus,
 };
 use runba_platform::windows::{
     MENU_QUIT, MENU_REBIND, MENU_TOGGLE, NativeShellUi, PlatformRuntime, WM_APP_TRAY,
-    cursor_display_info, placement_for_cursor,
+    cursor_display_info, placement_for_cursor, request_with_timeout,
 };
 use windows_sys::Win32::Foundation::{GetLastError, HWND, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
@@ -640,5 +641,122 @@ fn hide_restores_previous_foreground_when_platform_allows() {
         // 安全：目标窗口由本测试创建，销毁后结束私有桌面测试线程。
         let destroyed = unsafe { DestroyWindow(target) };
         assert_ne!(destroyed, 0, "销毁焦点目标窗口失败");
+    });
+}
+
+/// 在泵动私有桌面会话的同时发送 IPC 请求并返回有界响应。
+fn send_request_while_pumping(
+    runtime: &mut PlatformRuntime,
+    profile: &str,
+    request: SessionRequest,
+) -> Result<SessionStatus, RequestError> {
+    let profile = profile.to_owned();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(request_with_timeout(
+            &profile,
+            request,
+            Duration::from_secs(2),
+        ));
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let outcome = runtime
+            .pump_events(Some(Duration::from_millis(5)))
+            .expect("泵消息失败");
+        assert!(!outcome.quit_requested, "IPC 测试不应触发退出");
+        if let Ok(result) = receiver.try_recv() {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "等待 IPC 打开文件响应超时");
+    }
+}
+
+/// 首次启动和已有实例 IPC 均原样转交含空格中文的 `.runba` 路径，并拒绝错误后缀/失效文件。
+#[test]
+fn ipc_open_file_forwards_unicode_path_and_rejects_invalid_paths() {
+    let desktop = PrivateDesktop::new(&unique_tag("open-file"));
+    desktop.run(|| {
+        let profile = unique_tag("profile-open-file");
+        let shortcut = "Ctrl+Alt+Shift+F7";
+        let dir = std::env::temp_dir().join(unique_tag("runba-open-file-test"));
+        std::fs::create_dir_all(&dir).expect("创建打开文件测试目录");
+        let first = dir.join("插件 包 一.runba");
+        let second = dir.join("Plugin Two.runba");
+        let invalid = dir.join("bad.zip");
+        let missing = dir.join("空闲.runba");
+        std::fs::write(&first, b"zip").expect("写入首个测试包");
+        std::fs::write(&second, b"zip").expect("写入第二个测试包");
+        std::fs::write(&invalid, b"zip").expect("写入错误后缀测试文件");
+
+        let mut runtime = PlatformRuntime::start_with_open_file(
+            hidden_config(&profile, shortcut),
+            Box::new(NativeShellUi::new()),
+            Some(first.clone()),
+        )
+        .expect("带首个插件包路径启动失败");
+        assert_eq!(runtime.take_open_files(), vec![first.clone()]);
+        assert!(runtime.take_open_files().is_empty());
+
+        let response = send_request_while_pumping(
+            &mut runtime,
+            &profile,
+            SessionRequest::OpenFile(second.clone()),
+        )
+        .expect("已有实例应接受合法打开请求");
+        assert_eq!(response.profile, profile);
+        assert_eq!(runtime.take_open_files(), vec![second]);
+
+        let rejected =
+            send_request_while_pumping(&mut runtime, &profile, SessionRequest::OpenFile(invalid))
+                .expect_err("错误后缀必须被拒绝");
+        assert!(
+            matches!(rejected, RequestError::Rejected(_)),
+            "{rejected:?}"
+        );
+        let missing_rejected =
+            send_request_while_pumping(&mut runtime, &profile, SessionRequest::OpenFile(missing))
+                .expect_err("失效路径必须被拒绝");
+        assert!(
+            matches!(missing_rejected, RequestError::Rejected(_)),
+            "{missing_rejected:?}"
+        );
+        assert!(runtime.take_open_files().is_empty());
+
+        let cleanup = runtime.shutdown();
+        assert_cleanup_complete(&cleanup);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// 首次启动前校验失效路径，拒绝时不创建平台会话或占用互斥量。
+#[test]
+fn start_with_open_file_rejects_stale_path_before_lock() {
+    let desktop = PrivateDesktop::new(&unique_tag("open-file-stale"));
+    desktop.run(|| {
+        let profile = unique_tag("profile-open-stale");
+        let dir = std::env::temp_dir().join(unique_tag("runba-open-stale"));
+        std::fs::create_dir_all(&dir).expect("创建失效路径测试目录");
+        let missing = dir.join("不存在.runba");
+        let error = PlatformRuntime::start_with_open_file(
+            hidden_config(&profile, "Ctrl+Alt+Shift+F6"),
+            Box::new(NativeShellUi::new()),
+            Some(missing),
+        )
+        .err()
+        .expect("失效路径应拒绝启动");
+        assert!(
+            error.contains("失效") || error.contains("不存在"),
+            "{error}"
+        );
+        // 拒绝发生在获取单实例前，随后普通启动仍可成功。
+        let mut runtime = PlatformRuntime::start(
+            hidden_config(&profile, "Ctrl+Alt+Shift+F6"),
+            Box::new(NativeShellUi::new()),
+        )
+        .expect("拒绝失效路径后应能正常启动");
+        let cleanup = runtime.shutdown();
+        assert_cleanup_complete(&cleanup);
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }

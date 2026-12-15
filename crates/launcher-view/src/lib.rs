@@ -37,7 +37,8 @@ pub use host_ui::{
 pub use model::{
     ActionFeedback, BrandMenuAction, ContextKind, FeedbackAction, FeedbackKind, IconSpec,
     InstantResult, ItemKind, ItemMenuAction, ItemSource, LaunchError, LauncherContext,
-    LauncherData, LauncherEvent, LauncherItem, PanelState, SearchHit, SearchOutcome, TextHighlight,
+    LauncherData, LauncherEvent, LauncherItem, MAX_ALIAS_BYTES, PanelState, SearchHit,
+    SearchOutcome, TextHighlight, normalize_alias_input,
 };
 pub use theme::{LanguageKind, ThemeKind, ThemePalette};
 pub use view::{FrameInfo, FrameObserver, LauncherView};

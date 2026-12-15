@@ -6,6 +6,7 @@
 //! 会话主循环统一把这些事件接到已有的 `SessionUi` 显隐回调和退出流程，避免
 //! 原生回调和 UI 线程各自维护一份可见状态。
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use super::desktop::DesktopSession;
@@ -22,6 +23,9 @@ pub(crate) enum NativeEvent {
     Quit,
     /// 独立条目快捷键触发，携带设置中的稳定条目 ID，由桌面主线程执行对应条目。
     ItemTrigger(String),
+    /// 系统文件关联（含 macOS Finder Apple Event）转交的本地 `.runba` 路径。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    OpenFile(PathBuf),
     /// Wayland Portal 异步注册成功，携带用户可见触发描述。
     ShortcutRegistered {
         active: String,
@@ -160,6 +164,12 @@ impl NativeRuntime {
             let _ = (session, shortcut, profile, initial_menu, embed_in_gpui);
             (UnsupportedNative, NativeReport::skipped())
         };
+        // 冷启动时 Finder 可能在 MacNative 安装 sink 前就送达 Apple Event；
+        // 启动完成后立即把暂存路径补投到同一事件通道，避免丢失首个打开请求。
+        #[cfg(target_os = "macos")]
+        for path in super::native_macos::take_pending_open_files() {
+            sender.send(NativeEvent::OpenFile(path));
+        }
 
         (
             Self {
@@ -271,6 +281,33 @@ impl Drop for NativeRuntime {
     /// 会话异常退出时释放系统资源，避免遗留全局热键、托盘项或 Portal 会话。
     fn drop(&mut self) {
         self.inner.shutdown();
+    }
+}
+
+/// 安装系统级文件打开事件入口（macOS Finder 的 `odoc` Apple Event），可重复调用。
+///
+/// 必须在 GUI 主循环启动前尽早调用，避免冷启动时 LaunchServices 事件早于会话
+/// 就绪而被 AppKit 默认处理丢弃；Linux 等无事件入口的平台返回成功空操作。
+pub(crate) fn prepare_open_file_events() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        super::native_macos::install_open_file_handler()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+/// 取出系统在会话建立前暂存的打开文件路径；仅 macOS Finder 事件会写入暂存队列。
+pub(crate) fn take_platform_open_files() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        super::native_macos::take_pending_open_files()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
     }
 }
 

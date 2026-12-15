@@ -1212,6 +1212,46 @@ mod tests {
         );
     }
 
+    /// 多文件快照保持宿主路径顺序且只向展示层提供纯文件名，不把目录路径回显给插件。
+    #[test]
+    fn clipboard_explicit_paste_keeps_multi_file_order_without_path_names() {
+        let (clipboard, ops) = fake_clipboard();
+        let context = test_context();
+        let first = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let second = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+        let files = clipboard_files_from_paths(vec![first.clone(), second.clone()])
+            .expect("多文件快照应通过验证");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "Cargo.toml");
+        assert_eq!(files[1].name, "lib.rs");
+        assert_eq!(files[0].path.as_deref(), Some(first.as_path()));
+        assert_eq!(files[1].path.as_deref(), Some(second.as_path()));
+        {
+            let mut state = ops
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.paste_result = Some(Ok(Some(ClipboardHistoryContent::Files(files.clone()))));
+        }
+        let snapshot = clipboard
+            .read_for_paste(&context)
+            .expect("读取多文件快照")
+            .expect("非空多文件快照");
+        let ClipboardHistoryContent::Files(returned) = snapshot else {
+            panic!("应返回文件列表快照：{snapshot:?}");
+        };
+        assert_eq!(returned, files);
+        assert!(returned.iter().all(|file| !file.name.contains('/')));
+        assert!(returned.iter().all(|file| !file.name.contains('\\')));
+        assert_eq!(
+            ops.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .paste_reads,
+            1
+        );
+    }
+
     /// 图片与文件转换在进入上下文前应用尺寸、像素长度、条目数与存在性限制。
     #[test]
     fn clipboard_paste_helpers_enforce_bounds_without_real_clipboard() {

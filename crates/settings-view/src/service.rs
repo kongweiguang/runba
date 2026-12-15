@@ -8,9 +8,10 @@
 //! GPUI 主线程直接执行。服务自身不创建或关闭 Tokio 运行时，也不直接修改系统
 //! 开机项或插件权限文件。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use runba_contracts::{PermissionGrant, permission_policy};
@@ -76,7 +77,11 @@ pub struct HistoryClearReport {
 /// 保留，宿主每帧取走，避免历史清除、权限撤销等已持久化的动作在关闭窗口后丢失。
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingsHostEffect {
-    HistoryCleared(HistoryClearReport),
+    HistoryCleared {
+        report: HistoryClearReport,
+        /// 清除提交时的单调代次；宿主旧状态持久化必须据此防止恢复旧历史。
+        generation: u64,
+    },
     PluginPermissionsChanged(Box<PluginPermissionOutcome>),
 }
 
@@ -217,6 +222,10 @@ struct SettingsLifecycle {
     operation: Mutex<()>,
     state: Mutex<LifecycleState>,
     condvar: Condvar,
+    /// 桌面主循环唤醒回调；副作用入队后锁外调用，防止在无事件时拖到 5 分钟兜底。
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 历史清除提交代次；所有会话共享，供后台启动器持久化拒绝旧历史快照。
+    history_clear_generation: AtomicU64,
 }
 
 impl SettingsLifecycle {
@@ -242,6 +251,8 @@ impl SettingsLifecycle {
                 active_workers: 0,
             }),
             condvar: Condvar::new(),
+            wake: Mutex::new(None),
+            history_clear_generation: AtomicU64::new(0),
         }
     }
 
@@ -250,6 +261,38 @@ impl SettingsLifecycle {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 保存桌面主循环唤醒回调；回调只在释放队列锁后调用，避免重入死锁。
+    fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wake);
+    }
+
+    /// 通知主循环有新副作用待消费；无回调时保持静默，后续 tick 仍可正常取走队列。
+    fn notify_wake(&self) {
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// 读取当前历史清除代次；后台持久化用它与提交代次比较来丢弃旧历史快照。
+    fn history_generation(&self) -> u64 {
+        self.history_clear_generation.load(Ordering::SeqCst)
+    }
+
+    /// 提交一次历史清除后递增代次并返回新值；只在操作锁内调用保证无并发丢失。
+    fn bump_history_generation(&self) -> u64 {
+        self.history_clear_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
     }
 }
 
@@ -355,12 +398,18 @@ impl SettingsService {
         }
     }
 
-    /// 记录已提交事务的宿主后续动作；只由操作锁内的成功路径调用，按完成顺序保留。
+    /// 安装桌面主循环唤醒回调；设置窗口关闭后副作用入队仍可立即驱动 tick。
+    pub fn set_wake_notifier(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.lifecycle.set_wake(wake);
+    }
+
+    /// 记录已提交事务的宿主后续动作；入队后在锁外唤醒主循环，按完成顺序保留。
     fn push_host_effect(&self, effect: SettingsHostEffect) {
         self.host_effects
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push_back(effect);
+        self.lifecycle.notify_wake();
     }
 
     /// 取出累计的宿主后续动作，供主线程下一次 tick 幂等应用，不受设置窗口存活影响。
@@ -370,6 +419,26 @@ impl SettingsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain(..)
             .collect()
+    }
+
+    /// 返回当前已提交历史清除代次；退出前宿主同步内存状态与后续持久化据此对齐。
+    pub fn launcher_history_generation(&self) -> u64 {
+        self.lifecycle.history_generation()
+    }
+
+    /// 等待运行中的设置事务与 worker 线程退出，但暂不置 closing，供宿主导出最终状态。
+    ///
+    /// 退出阶段先关闭窗口/宿主通道让阻塞请求快速失败，再在后台线程等待本方法；
+    /// 随后宿主取走全部已提交副作用并完成最后一次持久化，最后才关闭整个服务生命周期。
+    pub fn wait_for_workers_idle(&self) {
+        let mut state = self.lifecycle.lock_state();
+        while state.active_ops > 0 || state.active_workers > 0 {
+            state = self
+                .lifecycle
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 
     /// 为新的设置窗口分叉独立会话：共享存储/管理器/操作锁，但拥有独立宿主会话令牌。
@@ -472,6 +541,11 @@ impl SettingsService {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+        // 等待期间仍可能有旧事务越过检查后提交并补推副作用；恢复前最后清一次避免污染新库。
+        self.host_effects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     /// 为后台 worker 线程建立租约；恢复关闭期间拒绝新线程，避免释放后启动旧任务。
@@ -977,6 +1051,143 @@ impl SettingsService {
         })
     }
 
+    /// 在设置事务锁内统一提交启动器状态与别名映射，供桌面持久化任务调用。
+    ///
+    /// `observed_history_generation` 早于当前已提交清除代次时丢弃旧 recent/history，
+    /// 防止退出或关窗时后台写回的旧快照恢复已清除的隐私历史；别名写入与设置页
+    /// 事务共享同一操作锁，避免读改写 settings.v1 时覆盖并发保存的其他分组。
+    pub fn persist_launcher_state(
+        &self,
+        mut launcher: Value,
+        aliases: Option<Vec<AliasBinding>>,
+        observed_history_generation: u64,
+    ) -> Result<(), SettingsError> {
+        let guard = self.begin_operation()?;
+        let current_generation = self.lifecycle.history_generation();
+        let Some(object) = launcher.as_object_mut() else {
+            return Err(SettingsError::new(
+                SettingsErrorKind::StateCorrupt,
+                "persist-launcher",
+                "启动器状态不是 JSON 对象（内容已隐藏）",
+            ));
+        };
+        if observed_history_generation != current_generation {
+            object.insert("recentIds".to_owned(), Value::Array(Vec::new()));
+            object.insert("history".to_owned(), Value::Array(Vec::new()));
+        }
+        let old_launcher = self.read_raw_value(LAUNCHER_STATE_KEY)?;
+        let old_settings = if aliases.is_some() {
+            self.read_raw_value(SETTINGS_KEY)?
+        } else {
+            None
+        };
+        let new_settings = if let Some(bindings) = aliases {
+            let mut settings = match old_settings.clone() {
+                Some(value) => serde_json::from_value::<SettingsState>(value).map_err(|_| {
+                    SettingsError::new(
+                        SettingsErrorKind::StateCorrupt,
+                        "persist-launcher",
+                        "设置快照无法解析，别名未写入（内容已隐藏）",
+                    )
+                })?,
+                None => SettingsState::default(),
+            };
+            merge_aliases_into_settings(&mut settings, bindings);
+            validate_state(&settings)?;
+            let value = serde_json::to_value(&settings).map_err(|error| {
+                SettingsError::new(
+                    SettingsErrorKind::StateCorrupt,
+                    "persist-launcher",
+                    format!("设置快照序列化失败：{error}"),
+                )
+            })?;
+            Some((value, settings.custom.aliases.clone()))
+        } else {
+            None
+        };
+        guard.ensure_active()?;
+        let mut settings_written = false;
+        let mut launcher_written = false;
+        let write_result: Result<(), SettingsError> = (|| {
+            if let Some((value, _)) = &new_settings {
+                self.write_raw_key(SETTINGS_KEY, value)?;
+                settings_written = true;
+            }
+            self.write_raw_key(LAUNCHER_STATE_KEY, &launcher)?;
+            launcher_written = true;
+            guard.ensure_active()?;
+            let stored_launcher = self.read_raw_value(LAUNCHER_STATE_KEY)?;
+            if stored_launcher.as_ref() != Some(&launcher) {
+                return Err(self.mismatch_error("persist-launcher", "启动器状态写入后回读不一致"));
+            }
+            if let Some((_, expected_aliases)) = &new_settings {
+                let stored_settings = self.read_raw_value(SETTINGS_KEY)?.ok_or_else(|| {
+                    self.mismatch_error("persist-launcher", "设置别名写入后未读回设置快照")
+                })?;
+                let readback = parse_settings_value(stored_settings)?;
+                if readback.custom.aliases != *expected_aliases {
+                    return Err(self.mismatch_error("persist-launcher", "设置别名回读与期望不一致"));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let mut problems = Vec::new();
+            if settings_written {
+                let restored = self
+                    .write_raw_or_remove(SETTINGS_KEY, old_settings.clone())
+                    .and_then(|_| {
+                        let readback = self.read_raw_value(SETTINGS_KEY)?;
+                        if readback == old_settings {
+                            Ok(())
+                        } else {
+                            Err(self
+                                .mismatch_error("rollback-launcher", "设置快照回滚后与旧值不一致"))
+                        }
+                    });
+                if let Err(rollback_error) = restored {
+                    problems.push(format!("设置回滚失败：{}", rollback_error.message()));
+                }
+            }
+            if launcher_written {
+                let restored = self
+                    .write_raw_or_remove(LAUNCHER_STATE_KEY, old_launcher.clone())
+                    .and_then(|_| {
+                        let readback = self.read_raw_value(LAUNCHER_STATE_KEY)?;
+                        if readback == old_launcher {
+                            Ok(())
+                        } else {
+                            Err(self.mismatch_error(
+                                "rollback-launcher",
+                                "启动器状态回滚后与旧值不一致",
+                            ))
+                        }
+                    });
+                if let Err(rollback_error) = restored {
+                    problems.push(format!("启动器状态回滚失败：{}", rollback_error.message()));
+                }
+            }
+            let status = if problems.is_empty() {
+                RollbackStatus::Restored
+            } else {
+                RollbackStatus::Failed {
+                    message: problems.join("；"),
+                }
+            };
+            return Err(error.with_rollback(status));
+        }
+        Ok(())
+    }
+
+    /// 记录一次已提交的历史清除：递增代次并入队带代次的宿主副作用，唤醒主循环。
+    fn record_history_cleared(&self, report: &HistoryClearReport) {
+        let generation = self.lifecycle.bump_history_generation();
+        self.push_host_effect(SettingsHostEffect::HistoryCleared {
+            report: report.clone(),
+            generation,
+        });
+    }
+
     /// 清除 P10 启动器状态中的搜索历史与最近使用，保留别名和固定项。
     ///
     /// 先创建 P06 备份，写入后回读确认；失败时恢复原 JSON 原文，避免只清一半。
@@ -988,7 +1199,7 @@ impl SettingsService {
                 removed_recent_entries: 0,
                 backup_path: None,
             };
-            self.push_host_effect(SettingsHostEffect::HistoryCleared(report.clone()));
+            self.record_history_cleared(&report);
             return Ok(report);
         };
         let Some(object) = raw.as_object() else {
@@ -1012,7 +1223,7 @@ impl SettingsService {
                 removed_recent_entries: 0,
                 backup_path: None,
             };
-            self.push_host_effect(SettingsHostEffect::HistoryCleared(report.clone()));
+            self.record_history_cleared(&report);
             return Ok(report);
         }
         guard.ensure_active()?;
@@ -1066,7 +1277,7 @@ impl SettingsService {
             removed_recent_entries,
             backup_path: Some(backup.path),
         };
-        self.push_host_effect(SettingsHostEffect::HistoryCleared(report.clone()));
+        self.record_history_cleared(&report);
         Ok(report)
     }
 
@@ -1136,6 +1347,9 @@ impl SettingsService {
     }
 
     /// 通过 P11 撤销一个已声明权限，并立刻回读确认撤销已持久化且不再生效。
+    ///
+    /// P11 在停止插件实例失败时已先持久化撤销与新 epoch；此时仍需回读并投递
+    /// 权限变更副作用，保证关窗/退出后主窗口命令、活动面板与显式资源不会滞留旧授权。
     pub fn revoke_permission(
         &self,
         plugin_id: &str,
@@ -1143,35 +1357,53 @@ impl SettingsService {
     ) -> Result<PluginPermissionOutcome, SettingsError> {
         let guard = self.begin_operation()?;
         guard.ensure_active()?;
-        self.manager
-            .revoke_permission(plugin_id, permission)
-            .map_err(|error| plugin_error("revoke-permission", error))?;
-        let readback = self
+        let revoke_error = self
             .manager
-            .authorization(plugin_id)
-            .map_err(|error| plugin_error("authorization", error))?;
-        if !readback.revoked.iter().any(|item| item == permission)
-            || readback
-                .effective_granted
-                .iter()
-                .any(|item| item == permission)
-        {
-            return Err(self.mismatch_error(
-                "revoke-permission",
-                "P11 撤销后回读仍显示权限生效，请刷新插件权限列表",
-            ));
+            .revoke_permission(plugin_id, permission)
+            .err()
+            .map(|error| plugin_error("revoke-permission", error));
+        match self.manager.authorization(plugin_id) {
+            Ok(readback) => {
+                let revoked_persisted = readback.revoked.iter().any(|item| item == permission)
+                    && !readback
+                        .effective_granted
+                        .iter()
+                        .any(|item| item == permission);
+                if revoked_persisted {
+                    let plugins = if revoke_error.is_some() {
+                        self.list_plugins_inner().unwrap_or_default()
+                    } else {
+                        self.list_plugins_inner()?
+                    };
+                    let outcome = PluginPermissionOutcome {
+                        plugin_id: plugin_id.to_owned(),
+                        permission: permission.to_owned(),
+                        snapshot: readback,
+                        plugins,
+                    };
+                    self.push_host_effect(SettingsHostEffect::PluginPermissionsChanged(Box::new(
+                        outcome.clone(),
+                    )));
+                    return match revoke_error {
+                        Some(error) => Err(error),
+                        None => Ok(outcome),
+                    };
+                }
+                if let Some(error) = revoke_error {
+                    return Err(error);
+                }
+                Err(self.mismatch_error(
+                    "revoke-permission",
+                    "P11 撤销后回读仍显示权限生效，请刷新插件权限列表",
+                ))
+            }
+            Err(error) => {
+                if let Some(error) = revoke_error {
+                    return Err(error);
+                }
+                Err(plugin_error("authorization", error))
+            }
         }
-        let plugins = self.list_plugins_inner()?;
-        let outcome = PluginPermissionOutcome {
-            plugin_id: plugin_id.to_owned(),
-            permission: permission.to_owned(),
-            snapshot: readback,
-            plugins,
-        };
-        self.push_host_effect(SettingsHostEffect::PluginPermissionsChanged(Box::new(
-            outcome.clone(),
-        )));
-        Ok(outcome)
     }
 
     /// 清除非活动插件的 P11 独立数据目录与 P06 两个插件命名空间，并回读确认。
@@ -1706,6 +1938,38 @@ impl SettingsService {
     {
         block_on_handle(&self.handle, future)
     }
+}
+
+/// 把启动器完整别名列表合并进设置快照，保留既有别名显示顺序并校验唯一性。
+///
+/// 后端持久化只改 `custom.aliases`，其余设置分组以最新快照为准，避免覆盖设置页
+/// 并发保存的主题/搜索等字段；未出现在列表中的旧别名会被清除，空列表也真实生效。
+fn merge_aliases_into_settings(state: &mut SettingsState, desired: Vec<AliasBinding>) {
+    let desired_map: HashMap<String, String> = desired
+        .into_iter()
+        .map(|binding| (binding.item_id, binding.alias))
+        .collect();
+    let mut merged = Vec::with_capacity(desired_map.len());
+    let mut seen = HashSet::new();
+    for binding in std::mem::take(&mut state.custom.aliases) {
+        if let Some(alias) = desired_map.get(&binding.item_id)
+            && seen.insert(binding.item_id.clone())
+        {
+            merged.push(AliasBinding {
+                item_id: binding.item_id,
+                alias: alias.clone(),
+            });
+        }
+    }
+    let mut remaining: Vec<(String, String)> = desired_map
+        .into_iter()
+        .filter(|(item_id, _)| !seen.contains(item_id))
+        .collect();
+    remaining.sort_by(|left, right| left.0.cmp(&right.0));
+    for (item_id, alias) in remaining {
+        merged.push(AliasBinding { item_id, alias });
+    }
+    state.custom.aliases = merged;
 }
 
 /// 解析并严格校验持久化设置值；解析失败只返回“内容已隐藏”的错误，不回显原文。

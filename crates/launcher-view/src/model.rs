@@ -7,6 +7,7 @@
 //! `LauncherEvent` 接入。P03 v1 契约的 `ResultItem` 可直接转换为 `LauncherItem`，
 //! 样例只用于演示和测试。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -288,6 +289,31 @@ impl SearchOutcome {
     }
 }
 
+/// 与 P21 设置页一致的别名字节上限；两处共用同一归一化函数，避免启动器内联编辑
+/// 与设置页校验出现可写入却回读失败的规则漂移。
+pub const MAX_ALIAS_BYTES: usize = 64;
+
+/// 归一化并校验用户输入的别名，空输入返回 `None` 表示清除别名。
+///
+/// 规则与设置页保持一致：去首尾空白后最多 64 字节、不得包含空白或控制字符。
+/// 返回错误文案直接供内联编辑器显示并保留草稿，让用户修改或取消恢复。
+pub fn normalize_alias_input(input: &str) -> Result<Option<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_ALIAS_BYTES {
+        return Err(format!("别名不能超过 {MAX_ALIAS_BYTES} 字节"));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("别名不能包含空白字符".to_owned());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("别名不能包含控制字符".to_owned());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// 拖入或粘贴内容的种类；与契约上下文 kind 的常用子集对应。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -542,6 +568,9 @@ pub struct LauncherData {
     pub first_run: bool,
     pub search: Option<SearchOutcome>,
     pub context_matches: Vec<LauncherItem>,
+    /// 稳定条目 ID 到别名的完整映射；包含当前目录中不可见的条目，供内联编辑检查冲突
+    /// 与显示，避免隐藏项别名被新编辑覆盖。
+    pub aliases: BTreeMap<String, String>,
 }
 
 /// 启动失败提示：原因、实际失败项与恢复入口放在同一张卡上，不弹二级错误页。
@@ -596,12 +625,13 @@ pub enum BrandMenuAction {
     Quit,
 }
 
-/// 当前项操作菜单的动作集合；与原型 `openActionMenu` 的六项一致。
+/// 当前项操作菜单的动作集合；在原型六项基础上增加就地设置别名。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemMenuAction {
     Open,
     CopyTarget,
     TogglePin,
+    SetAlias,
     SetShortcut,
     Reveal,
     RemoveRecent,
@@ -638,6 +668,16 @@ pub enum LauncherEvent {
     PinChanged {
         item: LauncherItem,
         pinned: bool,
+    },
+    /// 用户在内联编辑器中提交别名；`None` 表示清除。宿主校验冲突后同步持久化与设置页。
+    SetAlias {
+        item_id: String,
+        alias: Option<String>,
+    },
+    /// 固定项顺序调整；`ordered_ids` 为当前可见固定项的稳定 ID 新顺序，
+    /// 宿主按稳定 ID 合并，保留目录中暂时隐藏的固定项。
+    ReorderPinned {
+        ordered_ids: Vec<String>,
     },
     /// 从最近使用移除；视图已本地移除，宿主同步更新历史。
     RemoveRecent {
@@ -694,6 +734,20 @@ pub struct VisibleItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 别名归一化与设置页同样拒绝空白、超长和控制字符，空值表示清除。
+    #[test]
+    fn alias_input_normalization_matches_settings_rules() {
+        assert_eq!(
+            normalize_alias_input("  demo ").unwrap().as_deref(),
+            Some("demo")
+        );
+        assert_eq!(normalize_alias_input("   "), Ok(None));
+        assert!(normalize_alias_input("两个 词").is_err());
+        assert!(normalize_alias_input("ba\nd").is_err());
+        assert!(normalize_alias_input(&"a".repeat(65)).is_err());
+        assert!(normalize_alias_input(&"字".repeat(22)).is_err());
+    }
 
     /// 字符级高亮到字节范围的映射要能处理中文标题，越界输入返回 None 而不 panic。
     #[test]

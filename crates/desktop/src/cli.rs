@@ -60,9 +60,11 @@ const USAGE: &str = "用法：
   runba quit [--profile <名称>]
                       请求已运行实例退出并等待回收完成
   runba status [--profile <名称>]
-                      输出运行实例状态 JSON（Windows）
+                      输出运行实例状态 JSON
   runba rebind <快捷键> [--profile <名称>]
-                      为运行实例更换全局快捷键（Windows）
+                      为运行实例更换全局快捷键
+  runba <插件包路径> [start 选项]
+                      打开单个绝对 .runba 插件包并进入现有预检/确认（不会直接安装）
   runba --version     输出版本号
   runba --smoke       运行无窗口隔离冒烟并输出 JSON 报告
   runba --help        显示本帮助
@@ -454,6 +456,15 @@ enum CliCommand {
     Rebind {
         profile: Option<String>,
         shortcut: String,
+    },
+    OpenFile {
+        path: String,
+        profile: Option<String>,
+        shortcut: String,
+        shortcut_explicit: bool,
+        hidden: bool,
+        isolated_root: Option<String>,
+        test_market: Option<String>,
     },
 }
 
@@ -1088,30 +1099,53 @@ fn parse_options(
 /// `--test-market` 必须同时具备绝对 `--isolated-root` 和显式独立 profile，且禁用
 /// `default`/`portable`/`isolated` 三个默认实例名，防止测试实例与安装版、便携版或
 /// 默认隔离实例共用同一个 IPC 命名空间；这些约束在解析期失败返回退出码 2，绝不进入平台初始化。
-fn finish_start(options: ParsedOptions) -> Result<CliCommand, String> {
-    if let Some(market) = options.test_market.as_deref() {
-        if options.isolated_root.is_none() {
-            return Err(format!(
-                "参数 --test-market {market} 必须同时指定 --isolated-root <绝对路径>；隔离测试市场只允许在 Test 环境运行，不能注入 Production 或正式数据"
-            ));
-        }
-        let Some(profile) = options.profile.as_deref() else {
-            return Err(
-                "参数 --test-market 必须通过 --profile 指定与安装版/便携版分离的独立 profile"
-                    .to_owned(),
-            );
-        };
-        if profile == DEFAULT_PROFILE
-            || profile == PORTABLE_DEFAULT_PROFILE
-            || profile == ISOLATED_DEFAULT_PROFILE
-        {
-            return Err(format!(
-                "参数 --test-market 的 profile `{profile}` 不是独立 profile；请通过 --profile 指定除 default/portable/isolated 之外的独立名称"
-            ));
-        }
+fn validate_market_profile(options: &ParsedOptions) -> Result<(), String> {
+    let Some(market) = options.test_market.as_deref() else {
+        return Ok(());
+    };
+    if options.isolated_root.is_none() {
+        return Err(format!(
+            "参数 --test-market {market} 必须同时指定 --isolated-root <绝对路径>；隔离测试市场只允许在 Test 环境运行，不能注入 Production 或正式数据"
+        ));
     }
+    let Some(profile) = options.profile.as_deref() else {
+        return Err(
+            "参数 --test-market 必须通过 --profile 指定与安装版/便携版分离的独立 profile"
+                .to_owned(),
+        );
+    };
+    if profile == DEFAULT_PROFILE
+        || profile == PORTABLE_DEFAULT_PROFILE
+        || profile == ISOLATED_DEFAULT_PROFILE
+    {
+        return Err(format!(
+            "参数 --test-market 的 profile `{profile}` 不是独立 profile；请通过 --profile 指定除 default/portable/isolated 之外的独立名称"
+        ));
+    }
+    Ok(())
+}
+
+fn finish_start(options: ParsedOptions) -> Result<CliCommand, String> {
+    validate_market_profile(&options)?;
     let shortcut_explicit = options.shortcut.is_some();
     Ok(CliCommand::Start {
+        profile: options.profile,
+        shortcut: options
+            .shortcut
+            .unwrap_or_else(|| DEFAULT_SHORTCUT.to_owned()),
+        shortcut_explicit,
+        hidden: options.hidden,
+        isolated_root: options.isolated_root,
+        test_market: options.test_market,
+    })
+}
+
+fn finish_open(options: ParsedOptions, path: String) -> Result<CliCommand, String> {
+    runba_platform::validate_open_file_path_text(Path::new(&path))?;
+    validate_market_profile(&options)?;
+    let shortcut_explicit = options.shortcut.is_some();
+    Ok(CliCommand::OpenFile {
+        path,
         profile: options.profile,
         shortcut: options
             .shortcut
@@ -1128,6 +1162,16 @@ fn finish_start(options: ParsedOptions) -> Result<CliCommand, String> {
 /// 无参数启动不再提前写入安装版 profile，运行时再根据可执行文件同级便携标记解析，
 /// 确保同一个便携 exe 的 start 与 toggle/quit/status/rebind 使用同一默认 profile。
 fn parse_args(args: &[String]) -> Result<CliCommand, String> {
+    // macOS Finder 启动应用时可能附带进程序列号参数；它不是文档路径，
+    // 实际文件通过 Apple Event kAEOpenDocuments 送达，启动前忽略该兼容参数。
+    #[cfg(target_os = "macos")]
+    let filtered_args: Vec<String> = args
+        .iter()
+        .filter(|arg| !arg.starts_with("-psn_"))
+        .cloned()
+        .collect();
+    #[cfg(target_os = "macos")]
+    let args = filtered_args.as_slice();
     if args.is_empty() {
         return finish_start(ParsedOptions {
             profile: None,
@@ -1170,6 +1214,12 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                 return Err("rebind 需要提供快捷键，例如 `runba rebind Ctrl+Alt+Space`".to_owned());
             }
             let shortcut = args[1].clone();
+            if shortcut.trim().is_empty()
+                || shortcut.len() > 256
+                || shortcut.chars().any(char::is_control)
+            {
+                return Err("rebind 快捷键必须是 256 字节以内的单行文本".to_owned());
+            }
             let options = parse_options(args, 2, false, false, false, false)?;
             Ok(CliCommand::Rebind {
                 profile: options.profile,
@@ -1179,6 +1229,12 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         first if first.starts_with("--") => {
             // 省略 start 直接跟选项时按启动处理，保持 `runba --profile dev` 可用。
             finish_start(parse_options(args, 0, true, true, true, true)?)
+        }
+        first if !first.starts_with('-') => {
+            let path = first.to_owned();
+            runba_platform::validate_open_file_path_text(Path::new(&path))?;
+            let options = parse_options(args, 1, true, true, true, true)?;
+            finish_open(options, path)
         }
         _ => Err("参数无法识别或过多".to_owned()),
     }
@@ -1203,6 +1259,7 @@ fn build_session_config(profile: String, shortcut: String, hidden: bool) -> Sess
 /// GUI；同一 profile 已运行时只转发显示请求并成功退出。隔离根只在显式参数下
 /// 使用 Test 存储与自定义应用目录；`--test-market` 进一步绑定隔离快照市场；
 /// 便携标记只在没有隔离根时选择同级 data/ Production 存储，绝不修改进程环境。
+#[allow(clippy::too_many_arguments)]
 fn run_start(
     profile: String,
     shortcut: String,
@@ -1211,6 +1268,7 @@ fn run_start(
     isolated_root: Option<String>,
     test_market: Option<String>,
     portable: Option<PortableContext>,
+    initial_open_file: Option<PathBuf>,
 ) -> ExitCode {
     let config = build_session_config(profile, shortcut, hidden);
     if let Err(error) = config.validate() {
@@ -1227,6 +1285,7 @@ fn run_start(
             test_market,
             portable,
             shortcut_explicit,
+            initial_open_file,
         )
     }
 
@@ -1239,6 +1298,7 @@ fn run_start(
             test_market,
             portable,
             shortcut_explicit,
+            initial_open_file,
         )
     }
 
@@ -1251,6 +1311,7 @@ fn run_start(
             test_market,
             portable,
             shortcut_explicit,
+            initial_open_file,
         );
         report_message_error("platform", "当前目标平台尚未实现桌面启动器");
         ExitCode::FAILURE
@@ -1421,21 +1482,33 @@ fn run_start_windows(
     test_market: Option<String>,
     portable: Option<PortableContext>,
     shortcut_explicit: bool,
+    initial_open_file: Option<PathBuf>,
 ) -> ExitCode {
-    use crate::launcher::run_gui_session_with_shortcut_priority;
+    use crate::launcher::{LauncherRuntime, run_gui_session_with_shortcut_priority};
 
     // 冷启动探活只做一次零等待连接：无实例时立即继续，不能为不存在的命名管道
     // 轮询等待 1.2 秒；管道忙或并存竞争留给后续单实例锁与转发路径处理。
+    let probe_request = initial_open_file
+        .as_ref()
+        .map(|path| SessionRequest::OpenFile(path.clone()))
+        .unwrap_or(SessionRequest::Show);
     match runba_platform::windows::request_with_timeout(
         &config.profile,
-        SessionRequest::Show,
+        probe_request,
         Duration::ZERO,
     ) {
         Ok(status) => {
-            println!(
-                "Runba 已在运行（profile={}，pid={}），已转发显示请求。",
-                status.profile, status.pid
-            );
+            if initial_open_file.is_some() {
+                println!(
+                    "Runba 已在运行（profile={}，pid={}），已转交打开插件包请求。",
+                    status.profile, status.pid
+                );
+            } else {
+                println!(
+                    "Runba 已在运行（profile={}，pid={}），已转发显示请求。",
+                    status.profile, status.pid
+                );
+            }
             return ExitCode::SUCCESS;
         }
         Err(RequestError::NotRunning) => {}
@@ -1455,7 +1528,13 @@ fn run_start_windows(
         }
     };
     let profile = config.profile.clone();
-    match run_gui_session_with_shortcut_priority(options, shortcut_explicit) {
+    let result = match initial_open_file.clone() {
+        Some(path) => {
+            LauncherRuntime::run_gui_session_with_open_file(options, shortcut_explicit, Some(path))
+        }
+        None => run_gui_session_with_shortcut_priority(options, shortcut_explicit),
+    };
+    match result {
         Ok(outcome) => {
             println!(
                 "Runba {} 会话已有序退出（profile={}，pid={}，热键={}，托盘={}，清理={}）。",
@@ -1476,15 +1555,23 @@ fn run_start_windows(
             ExitCode::SUCCESS
         }
         Err(error) => {
-            // 获取单实例锁时可能刚好与另一进程竞争；再尝试转发一次显示请求。
-            if error.contains("已有运行中的 Runba 实例")
-                && let Ok(status) = runba_platform::windows::request(&profile, SessionRequest::Show)
-            {
-                println!(
-                    "Runba 已在运行（profile={}，pid={}），已转发显示请求。",
-                    status.profile, status.pid
-                );
-                return ExitCode::SUCCESS;
+            // 获取单实例锁时可能刚好与另一进程竞争；再尝试转发一次同类型请求。
+            if error.contains("已有运行中的 Runba 实例") {
+                let (request, label) = match initial_open_file.as_ref() {
+                    Some(path) => (SessionRequest::OpenFile(path.clone()), "打开插件包请求"),
+                    None => (SessionRequest::Show, "显示请求"),
+                };
+                if let Ok(status) = runba_platform::windows::request_with_timeout(
+                    &profile,
+                    request,
+                    Duration::from_millis(1800),
+                ) {
+                    println!(
+                        "Runba 已在运行（profile={}，pid={}），已转发{label}。",
+                        status.profile, status.pid
+                    );
+                    return ExitCode::SUCCESS;
+                }
             }
             report_message_error("platform", error);
             ExitCode::FAILURE
@@ -1504,8 +1591,31 @@ fn run_start_unix(
     test_market: Option<String>,
     portable: Option<PortableContext>,
     shortcut_explicit: bool,
+    initial_open_file: Option<PathBuf>,
 ) -> ExitCode {
-    use crate::launcher::run_gui_session_with_shortcut_priority;
+    use crate::launcher::{LauncherRuntime, run_gui_session_with_shortcut_priority};
+
+    // macOS Finder 文档打开事件不能只假设 argv：无论本次是普通启动还是带路径启动，
+    // 都尽早在 GUI 主循环前安装 odoc Apple Event 处理器。
+    if let Err(error) = runba_platform::unix::prepare_open_file_events() {
+        eprintln!("Runba：安装文件打开事件处理器失败：{error}");
+    }
+    // macOS 走会话锁内的 argv+Apple Event 合并转发，避免先转发 argv 时丢失
+    // 已暂存的 Finder 打开事件；其他 Unix 先尝试轻量转发，无实例再冷启动。
+    #[cfg(not(target_os = "macos"))]
+    if let Some(path) = initial_open_file.as_ref()
+        && let Err(error) = runba_platform::unix::request_open_file(&config.profile, path)
+    {
+        if !error.contains("没有运行中的 Runba 会话") {
+            report_message_error("platform", error);
+            return ExitCode::FAILURE;
+        }
+    } else if initial_open_file.is_some() {
+        println!("Runba 已在运行，已转交打开插件包请求。");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = &initial_open_file;
 
     let options = match build_launcher_options(config, hidden, isolated_root, test_market, portable)
     {
@@ -1515,7 +1625,13 @@ fn run_start_unix(
             return ExitCode::FAILURE;
         }
     };
-    match run_gui_session_with_shortcut_priority(options, shortcut_explicit) {
+    let result = match initial_open_file {
+        Some(path) => {
+            LauncherRuntime::run_gui_session_with_open_file(options, shortcut_explicit, Some(path))
+        }
+        None => run_gui_session_with_shortcut_priority(options, shortcut_explicit),
+    };
+    match result {
         Ok(outcome) => {
             println!(
                 "Runba {} 会话已有序退出（profile={}，pid={}，平台={}，清理={}）。",
@@ -1535,6 +1651,10 @@ fn run_start_unix(
             ExitCode::SUCCESS
         }
         Err(error) => {
+            if error.contains("已转发打开插件包请求") {
+                println!("Runba 已在运行，已转交打开插件包请求。");
+                return ExitCode::SUCCESS;
+            }
             if error.contains("已转发显示请求") {
                 println!("Runba 已在运行，已转发显示请求。");
                 return ExitCode::SUCCESS;
@@ -1546,7 +1666,6 @@ fn run_start_unix(
 }
 
 /// 输出成功获取的状态 JSON，便于脚本和验收直接解析同一结构。
-#[cfg(windows)]
 fn print_status(status: &runba_platform::SessionStatus) -> ExitCode {
     match serde_json::to_string_pretty(status) {
         Ok(json) => {
@@ -1626,9 +1745,13 @@ fn run_client_command(command: CliCommand, portable: Option<&PortableContext>) -
             }
             #[cfg(not(windows))]
             {
-                let _ = profile;
-                eprintln!("当前平台暂不支持 status（Unix 平台实现待后续阶段）");
-                ExitCode::from(2)
+                match runba_platform::unix::request_status(&profile) {
+                    Ok(status) => print_status(&status),
+                    Err(error) => {
+                        report_message_error("platform", error);
+                        ExitCode::FAILURE
+                    }
+                }
             }
         }
         CliCommand::Rebind { profile, shortcut } => {
@@ -1642,9 +1765,13 @@ fn run_client_command(command: CliCommand, portable: Option<&PortableContext>) -
             }
             #[cfg(not(windows))]
             {
-                let _ = (profile, shortcut);
-                eprintln!("当前平台暂不支持 rebind（Unix 平台实现待后续阶段）");
-                ExitCode::from(2)
+                match runba_platform::unix::request_rebind(&profile, &shortcut) {
+                    Ok(status) => print_status(&status),
+                    Err(error) => {
+                        report_message_error("platform", error);
+                        ExitCode::FAILURE
+                    }
+                }
             }
         }
         _ => {
@@ -1758,6 +1885,48 @@ where
                 isolated_root,
                 test_market,
                 portable,
+                None,
+            )
+        }
+        CliCommand::OpenFile {
+            path,
+            profile,
+            shortcut,
+            shortcut_explicit,
+            hidden,
+            isolated_root,
+            test_market,
+        } => {
+            let path = match runba_platform::validate_open_file_path(Path::new(&path)) {
+                Ok(path) => path,
+                Err(message) => {
+                    report_message_error("cli", format!("无法打开插件包：{message}"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let has_isolated_root = isolated_root.is_some();
+            let portable = if has_isolated_root {
+                None
+            } else {
+                match detect_portable() {
+                    Ok(portable) => portable,
+                    Err(message) => {
+                        report_message_error("cli", message);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            let (profile, portable) =
+                resolve_start_context(profile.as_deref(), has_isolated_root, portable);
+            run_start(
+                profile,
+                shortcut,
+                shortcut_explicit,
+                hidden,
+                isolated_root,
+                test_market,
+                portable,
+                Some(path),
             )
         }
         other => {
@@ -1982,6 +2151,93 @@ mod tests {
         ] {
             assert!(parse_args(&bad).is_err(), "应拒绝 {bad:?}");
         }
+    }
+
+    /// `runba <path>` 只接受单个绝对 `.runba` 路径，支持空格中文并拒绝相对路径/错误后缀/过长/多路径。
+    #[test]
+    fn parses_open_file_command_and_rejects_bad_paths() {
+        let absolute_pkg = if cfg!(windows) {
+            r"C:\temp\插件 包.runba"
+        } else {
+            "/tmp/插件 包.runba"
+        };
+        let absolute_root = if cfg!(windows) {
+            r"C:\runba-open-root"
+        } else {
+            "/tmp/runba-open-root"
+        };
+        assert_eq!(
+            parse_args(&args(&[absolute_pkg])).unwrap(),
+            CliCommand::OpenFile {
+                path: absolute_pkg.to_owned(),
+                profile: None,
+                shortcut: DEFAULT_SHORTCUT.to_owned(),
+                shortcut_explicit: false,
+                hidden: false,
+                isolated_root: None,
+                test_market: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                absolute_pkg,
+                "--profile",
+                "dev",
+                "--isolated-root",
+                absolute_root,
+                "--hidden",
+            ]))
+            .unwrap(),
+            CliCommand::OpenFile {
+                path: absolute_pkg.to_owned(),
+                profile: Some("dev".to_owned()),
+                shortcut: DEFAULT_SHORTCUT.to_owned(),
+                shortcut_explicit: false,
+                hidden: true,
+                isolated_root: Some(absolute_root.to_owned()),
+                test_market: None,
+            }
+        );
+        let wrong_suffix = if cfg!(windows) {
+            r"C:\temp\插件.zip"
+        } else {
+            "/tmp/插件.zip"
+        };
+        let long_pkg = format!(
+            "{absolute_pkg}{}",
+            "a".repeat(runba_platform::MAX_OPEN_FILE_PATH_BYTES)
+        );
+        let control_pkg = format!("{absolute_pkg}\n");
+        for bad in [
+            args(&["relative.runba"]),
+            args(&[wrong_suffix]),
+            args(&[absolute_pkg, absolute_pkg]),
+            args(&[long_pkg.as_str()]),
+            args(&[control_pkg.as_str()]),
+            args(&[absolute_pkg, "--unknown"]),
+        ] {
+            assert!(parse_args(&bad).is_err(), "应拒绝 {bad:?}");
+        }
+    }
+
+    /// 失效路径在进入任何平台/隔离初始化前拒绝，且不创建隔离根或生产目录。
+    #[test]
+    fn open_file_rejects_stale_path_before_isolated_initialization() {
+        let workspace = TestWorkspace::new("open-file-stale-cli");
+        let missing = workspace.root().join("不存在.runba");
+        let isolated_root = workspace.root().join("isolated-root");
+        let code = run(args(&[
+            missing.to_string_lossy().as_ref(),
+            "--isolated-root",
+            isolated_root.to_string_lossy().as_ref(),
+            "--profile",
+            "open-stale-isolated",
+        ]));
+        assert_ne!(code, ExitCode::SUCCESS);
+        assert!(
+            !isolated_root.exists(),
+            "失效路径不得在平台初始化前创建隔离根"
+        );
     }
 
     /// `--test-market` 只允许搭配显式绝对隔离根与独立非默认 profile，且两个启动入口规则一致。

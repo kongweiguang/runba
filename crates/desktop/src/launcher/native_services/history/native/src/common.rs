@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use crate::types::{CapturedContent, CapturedFile, MonitorConfig};
+use crate::types::{CapturedContent, CapturedFile, MonitorConfig, NativeClipboardEvent};
 
 /// 展示文件名最大字符数，与桌面历史服务列表上限保持一致。
 const MAX_FILE_NAME_CHARS: usize = 256;
@@ -70,6 +70,7 @@ pub(crate) fn captured_files_from_paths(
 
 /// 校验平台返回的 RGBA 像素并转换为历史事件内容；失败返回 None 表示整条跳过，
 /// 不产生截断图片或把超限内存交给上层编码。
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn captured_rgba_from_pixels(
     width: usize,
     height: usize,
@@ -147,6 +148,121 @@ pub(crate) fn is_sensitive_kde_hint_bytes(bytes: &[u8]) -> bool {
     let value = String::from_utf8_lossy(bytes);
     let trimmed = value.trim_matches('\0').trim().to_ascii_lowercase();
     trimmed.is_empty() || trimmed.contains("secret")
+}
+
+/// 平台剪贴板快照读取源：`Version` 必须同时覆盖选择所有者/系统序号/事件代次等
+/// 源版本信息；捕获器在元数据与正文读取前后反复核对版本，任何变化都丢弃本次快照，
+/// 避免敏感格式判定与正文来自不同剪贴板内容或不同所有者。
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) trait SnapshotSource {
+    type Version: PartialEq;
+
+    /// 读取当前源版本；不可用、超时或不确定时返回 None 让上层保守丢弃。
+    fn version(&mut self) -> Option<Self::Version>;
+
+    /// 读取敏感格式元数据；Err 表示超时、换源或读取失败，必须丢弃本次捕获。
+    fn read_sensitive(&mut self) -> Result<bool, ()>;
+
+    /// 读取一次性正文并应用平台上限；None 表示无内容、超限或已被变更打断。
+    fn read_content(&mut self, config: &MonitorConfig) -> Option<CapturedContent>;
+
+    /// 读取来源应用等辅助信息；默认无，不影响敏感判定与正文一致性。
+    fn read_source_app(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// 敏感内容事件占位：只含敏感标记，不携带正文，由 P20h 服务直接丢弃。
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn sensitive_event() -> NativeClipboardEvent {
+    NativeClipboardEvent {
+        content: None,
+        source_app: None,
+        sensitive: true,
+    }
+}
+
+/// 在版本守卫下读取一次剪贴板快照；元数据检查与正文读取必须对应同一版本，
+/// 版本变化、读取失败或不确定一律返回 None，把新变更留给下一次事件处理。
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn capture_guarded_snapshot<S: SnapshotSource>(
+    source: &mut S,
+    config: &MonitorConfig,
+) -> Option<NativeClipboardEvent> {
+    let start = source.version()?;
+    let sensitive = source.read_sensitive().ok()?;
+    if source.version().as_ref() != Some(&start) {
+        return None;
+    }
+    if sensitive {
+        return Some(sensitive_event());
+    }
+    let content = source.read_content(config)?;
+    let source_app = source.read_source_app();
+    if source.version().as_ref() != Some(&start) {
+        return None;
+    }
+    Some(NativeClipboardEvent {
+        content: Some(content),
+        source_app,
+        sensitive: false,
+    })
+}
+
+/// 解析 X11 `text/uri-list` 为受控文件列表；跳过空行与注释行，要求 `file://` URI
+/// 与合法百分号编码，并把无效/非绝对路径交给统一文件边界整体拒绝。
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) fn parse_x11_file_uri_list(
+    bytes: &[u8],
+    config: &MonitorConfig,
+) -> Option<Vec<CapturedFile>> {
+    let mut paths = Vec::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let encoded = line.strip_prefix(b"file://")?;
+        let decoded = percent_decode_uri_path(encoded)?;
+        let text = std::str::from_utf8(&decoded).ok()?;
+        paths.push(std::path::PathBuf::from(text));
+    }
+    captured_files_from_paths(paths, config)
+}
+
+/// 严格百分号解码 URI 路径；非法或不完整转义返回 None，避免模糊路径被误接受。
+#[cfg(any(target_os = "linux", test))]
+fn percent_decode_uri_path(encoded: &[u8]) -> Option<Vec<u8>> {
+    let mut output = Vec::with_capacity(encoded.len());
+    let mut index = 0usize;
+    while index < encoded.len() {
+        match encoded[index] {
+            b'%' => {
+                let high = *encoded.get(index + 1)?;
+                let low = *encoded.get(index + 2)?;
+                let high = hex_value(high)?;
+                let low = hex_value(low)?;
+                output.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    Some(output)
+}
+
+/// 把单个十六进制字符转成数值；只接受 ASCII 十六进制，拒绝其他字符。
+#[cfg(any(target_os = "linux", test))]
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// 解析 X11 TARGETS 属性中的 32 位本地端序原子列表；长度不是 4 的倍数时
@@ -262,5 +378,205 @@ mod tests {
         bytes.extend_from_slice(&9u32.to_ne_bytes());
         assert_eq!(parse_x11_atom_list(&bytes), vec![7, 9]);
         assert!(parse_x11_atom_list(&bytes[..7]).is_empty());
+    }
+
+    /// URI 路径百分号解码严格拒绝截断/非十六进制转义，合法空格与 UTF-8 编码可用。
+    #[test]
+    fn uri_percent_decoder_is_strict() {
+        assert_eq!(
+            percent_decode_uri_path(b"/tmp/a%20b.txt").expect("合法转义"),
+            b"/tmp/a b.txt"
+        );
+        assert_eq!(
+            percent_decode_uri_path(b"/tmp/%E4%B8%AD.txt").expect("UTF-8 转义"),
+            "/tmp/中.txt".as_bytes()
+        );
+        assert!(percent_decode_uri_path(b"/tmp/%").is_none());
+        assert!(percent_decode_uri_path(b"/tmp/%2").is_none());
+        assert!(percent_decode_uri_path(b"/tmp/%GG").is_none());
+    }
+
+    /// 确定性模拟换源/同所有者更新竞态：元数据或正文读取期间版本变化必须丢弃；
+    /// 新事件保留到下一次捕获并得到敏感占位，不泄露新正文。
+    #[test]
+    fn guarded_snapshot_discards_version_race_and_preserves_next_event() {
+        use std::collections::VecDeque;
+
+        #[derive(Clone, PartialEq, Eq)]
+        struct FakeVersion {
+            owner: u32,
+            generation: u64,
+        }
+
+        #[derive(Clone)]
+        struct FakeState {
+            version: FakeVersion,
+            sensitive: bool,
+            content: Option<CapturedContent>,
+        }
+
+        struct FakeClipboard {
+            current: FakeState,
+            pending_events: VecDeque<FakeState>,
+            race_on_sensitive: Option<FakeState>,
+            race_on_content: Option<FakeState>,
+            version_available: bool,
+        }
+
+        struct FakeSource<'a> {
+            clipboard: &'a mut FakeClipboard,
+            start: Option<FakeVersion>,
+        }
+
+        impl SnapshotSource for FakeSource<'_> {
+            type Version = FakeVersion;
+
+            /// 返回当前源版本；显式模拟版本不可用。
+            fn version(&mut self) -> Option<Self::Version> {
+                if !self.clipboard.version_available {
+                    return None;
+                }
+                let version = self.clipboard.current.version.clone();
+                if self.start.is_none() {
+                    self.start = Some(version.clone());
+                }
+                Some(version)
+            }
+
+            /// 读取旧敏感标记后按场景注入更新并把新状态排入待处理事件。
+            fn read_sensitive(&mut self) -> Result<bool, ()> {
+                let old = self.clipboard.current.sensitive;
+                if let Some(next) = self.clipboard.race_on_sensitive.take() {
+                    self.clipboard.current = next.clone();
+                    self.clipboard.pending_events.push_back(next);
+                }
+                Ok(old)
+            }
+
+            /// 读取旧正文后按场景注入更新并把新状态排入待处理事件。
+            fn read_content(&mut self, _config: &MonitorConfig) -> Option<CapturedContent> {
+                let old = self.clipboard.current.content.clone();
+                if let Some(next) = self.clipboard.race_on_content.take() {
+                    self.clipboard.current = next.clone();
+                    self.clipboard.pending_events.push_back(next);
+                }
+                old
+            }
+        }
+
+        let config = MonitorConfig::default();
+        let normal = FakeState {
+            version: FakeVersion {
+                owner: 7,
+                generation: 1,
+            },
+            sensitive: false,
+            content: Some(CapturedContent::Text("normal".to_owned())),
+        };
+        let sensitive = FakeState {
+            version: FakeVersion {
+                owner: 7,
+                generation: 2,
+            },
+            sensitive: true,
+            content: Some(CapturedContent::Text("secret-must-not-leak".to_owned())),
+        };
+
+        // 同所有者更新发生在敏感标记读取期间：第一次捕获丢弃，第二次捕获新敏感事件。
+        let mut clipboard = FakeClipboard {
+            current: normal.clone(),
+            pending_events: VecDeque::new(),
+            race_on_sensitive: Some(sensitive.clone()),
+            race_on_content: None,
+            version_available: true,
+        };
+        let first = {
+            let mut source = FakeSource {
+                clipboard: &mut clipboard,
+                start: None,
+            };
+            capture_guarded_snapshot(&mut source, &config)
+        };
+        assert!(first.is_none(), "元数据读取期间更新必须丢弃");
+        assert_eq!(clipboard.pending_events.len(), 1, "新事件必须保留");
+        let second = {
+            let mut source = FakeSource {
+                clipboard: &mut clipboard,
+                start: None,
+            };
+            capture_guarded_snapshot(&mut source, &config)
+        };
+        let event = second.expect("新事件应产生敏感占位");
+        assert!(event.sensitive);
+        assert!(event.content.is_none());
+
+        // 换源发生在正文读取期间：同样丢弃旧正文，下一次对当前新版本捕获。
+        let switched = FakeState {
+            version: FakeVersion {
+                owner: 99,
+                generation: 3,
+            },
+            sensitive: false,
+            content: Some(CapturedContent::Text("new-owner".to_owned())),
+        };
+        let mut clipboard = FakeClipboard {
+            current: normal,
+            pending_events: VecDeque::new(),
+            race_on_sensitive: None,
+            race_on_content: Some(switched.clone()),
+            version_available: true,
+        };
+        let first = {
+            let mut source = FakeSource {
+                clipboard: &mut clipboard,
+                start: None,
+            };
+            capture_guarded_snapshot(&mut source, &config)
+        };
+        assert!(first.is_none(), "换源期间旧正文必须丢弃");
+        assert_eq!(clipboard.pending_events.len(), 1);
+        let second = {
+            let mut source = FakeSource {
+                clipboard: &mut clipboard,
+                start: None,
+            };
+            capture_guarded_snapshot(&mut source, &config)
+        };
+        assert_eq!(
+            second.expect("新所有者事件必须被捕获").content,
+            Some(CapturedContent::Text("new-owner".to_owned()))
+        );
+
+        // 版本不可用或源读取不确定时保守丢弃，不产生正文事件。
+        let mut clipboard = FakeClipboard {
+            current: sensitive,
+            pending_events: VecDeque::new(),
+            race_on_sensitive: None,
+            race_on_content: None,
+            version_available: false,
+        };
+        let mut source = FakeSource {
+            clipboard: &mut clipboard,
+            start: None,
+        };
+        assert!(capture_guarded_snapshot(&mut source, &config).is_none());
+    }
+
+    /// Linux URI 列表解析在绝对路径上保持顺序，拒绝非 file:// 与非法转义。
+    #[cfg(unix)]
+    #[test]
+    fn x11_uri_list_parses_absolute_files() {
+        use std::path::PathBuf;
+        let config = MonitorConfig::default();
+        let files = parse_x11_file_uri_list(
+            b"file:///tmp/a%20b.txt\r\n# comment\nfile:///tmp/c.txt\n",
+            &config,
+        )
+        .expect("合法 URI 列表");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, PathBuf::from("/tmp/a b.txt"));
+        assert_eq!(files[1].path, PathBuf::from("/tmp/c.txt"));
+        assert!(parse_x11_file_uri_list(b"http://example.com/a\n", &config).is_none());
+        assert!(parse_x11_file_uri_list(b"file:///tmp/%GG\n", &config).is_none());
     }
 }

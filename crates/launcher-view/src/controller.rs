@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use crate::model::{
     ActionFeedback, BrandMenuAction, FeedbackAction, ItemKind, ItemMenuAction, ItemSource,
     LaunchError, LauncherContext, LauncherData, LauncherEvent, LauncherItem, SearchOutcome,
-    TextHighlight,
+    TextHighlight, normalize_alias_input,
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, EMPTY_STATE_HEIGHT,
@@ -85,6 +85,10 @@ pub struct RenderedItem {
     pub item: LauncherItem,
     pub highlights: Vec<TextHighlight>,
     pub instant: Option<crate::model::InstantResult>,
+    /// 当前条目别名；网格在标题下方用紧凑小字显示，供内联重命名后即时核对。
+    pub alias: Option<String>,
+    /// 别名命中当前查询的高亮范围（字符计）；查询为空时为空，不影响标题高亮。
+    pub alias_highlights: Vec<TextHighlight>,
 }
 
 /// 分组右侧操作（展开/收起/全部）的展示信息。
@@ -327,6 +331,66 @@ const BRAND_MENU_SEP_H: f32 = 11.0;
 const BRAND_MENU_TOP: f32 = 60.0;
 const BRAND_MENU_RIGHT: f32 = 16.0;
 
+/// 内联别名编辑浮层尺寸；紧凑单行输入不遮挡整页，也不新建独立设置窗口。
+pub const ALIAS_EDITOR_WIDTH: f32 = 360.0;
+/// 内联别名编辑浮层高度（标题、输入框与提示/错误行）。
+pub const ALIAS_EDITOR_HEIGHT: f32 = 112.0;
+/// 浮层与窗口边距，保持与操作菜单一致的安全边距。
+pub const ALIAS_EDITOR_MARGIN: f32 = 12.0;
+
+/// 固定项“全部”管理栏按钮固定宽度，绘制与点击几何共用，避免两处尺寸漂移。
+pub const PINNED_MOVE_BUTTON_WIDTH: f32 = 22.0;
+/// 别名按钮宽度。
+pub const PINNED_ALIAS_BUTTON_WIDTH: f32 = 42.0;
+/// 独立快捷键入口按钮宽度。
+pub const PINNED_SHORTCUT_BUTTON_WIDTH: f32 = 58.0;
+/// 取消固定按钮宽度。
+pub const PINNED_UNPIN_BUTTON_WIDTH: f32 = 58.0;
+/// 管理栏按钮间距。
+pub const PINNED_BUTTON_GAP: f32 = 4.0;
+/// 已固定组展开时右侧“收起”按钮固定宽度，便于管理栏几何精确。
+pub const PINNED_COLLAPSE_BUTTON_WIDTH: f32 = 40.0;
+
+/// 固定项“全部”管理栏动作；只面向当前选中的固定项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedManageAction {
+    MoveUp,
+    MoveDown,
+    MoveLeft,
+    MoveRight,
+    SetAlias,
+    SetShortcut,
+    Unpin,
+}
+
+/// 管理栏按钮的绘制/验收几何；`rect` 使用窗口坐标，可直接供窄验收点击。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PinnedManageButton {
+    pub action: PinnedManageAction,
+    pub label: String,
+    pub rect: RectF,
+    pub enabled: bool,
+}
+
+/// 当前项内联别名编辑器状态：独立文本缓冲不占用查询输入，Esc 取消、回车提交。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AliasEditorState {
+    pub item_id: String,
+    pub item_key: String,
+    pub item_title: String,
+    pub original_alias: Option<String>,
+    pub input: TextField,
+    pub error: Option<String>,
+    pub placement: MenuPlacement,
+}
+
+/// 固定项拖动载荷；视图内部拖拽与落点按稳定 ID 传递，不依赖可见位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedDragPayload {
+    pub item_id: String,
+    pub title: String,
+}
+
 /// 选中保持策略：不同触发源对“原目标消失”的处理不同，集中在一处避免误启动。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReconcileMode {
@@ -378,6 +442,8 @@ pub struct LauncherController {
     action_menu: Option<ActionMenuState>,
     scroll_top: f32,
     drag_hover: bool,
+    pinned_drag_target: Option<String>,
+    alias_editor: Option<AliasEditorState>,
     feedback: Option<ActionFeedback>,
     undo_stack: Vec<LauncherSnapshot>,
     redo_stack: Vec<LauncherSnapshot>,
@@ -452,6 +518,8 @@ impl LauncherController {
             action_menu: None,
             scroll_top: 0.0,
             drag_hover: false,
+            pinned_drag_target: None,
+            alias_editor: None,
             feedback: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -462,6 +530,7 @@ impl LauncherController {
             next_paste_token: 1,
             outbox: Vec::new(),
         };
+        controller.normalize_local_pinned();
         let groups = controller.build_groups();
         let first = first_key(&groups);
         controller.selected = first.clone();
@@ -615,9 +684,18 @@ impl LauncherController {
         self.text.text()
     }
 
-    /// 是否有输入法组合未提交。
+    /// 当前输入目标是否有输入法组合未提交（内联别名编辑器优先于主查询）。
     pub fn is_composing(&self) -> bool {
-        self.text.is_composing()
+        self.active_text_field().is_composing()
+    }
+
+    /// 当前真正接收文本输入与 IME 的字段：别名编辑器打开时用其独立缓冲，
+    /// 否则仍为主查询；保持主查询绘制与别名草稿互不覆盖。
+    fn active_text_field(&self) -> &TextField {
+        self.alias_editor
+            .as_ref()
+            .map(|editor| &editor.input)
+            .unwrap_or(&self.text)
     }
 
     /// 输入框字节选择范围；供输入法查询与绘制选区。
@@ -652,8 +730,24 @@ impl LauncherController {
             data.search = self.data.search.take();
         }
         self.data = data;
+        self.normalize_local_pinned();
         let (key, id) = self.selected_snapshot();
         self.reconcile(key, id, ReconcileMode::Keep);
+    }
+
+    /// 收敛视图本地固定列表：按稳定 ID 去重并裁到 24 项，避免脏宿主数据造成重复格。
+    fn normalize_local_pinned(&mut self) {
+        let mut seen = HashSet::new();
+        let mut unique = Vec::with_capacity(self.data.pinned.len().min(24));
+        for item in std::mem::take(&mut self.data.pinned) {
+            if seen.insert(item.id.clone()) {
+                unique.push(item);
+                if unique.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        self.data.pinned = unique;
     }
 
     /// 仅更新上下文可处理命令列表；宿主收到 `ContextChanged` 后调用。
@@ -696,6 +790,226 @@ impl LauncherController {
     /// 设置拖放悬停高亮。
     pub fn set_drag_hover(&mut self, hover: bool) {
         self.drag_hover = hover;
+    }
+
+    /// 固定项拖动落点稳定 ID；视图据此高亮候选目标，释放或取消后清空。
+    pub fn pinned_drag_target(&self) -> Option<&str> {
+        self.pinned_drag_target.as_deref()
+    }
+
+    /// 记录固定项拖动落点；只在目标变化时返回 true，避免悬停移动反复重绘。
+    pub fn set_pinned_drag_target(&mut self, target: Option<String>) -> bool {
+        if self.pinned_drag_target == target {
+            return false;
+        }
+        self.pinned_drag_target = target;
+        true
+    }
+
+    /// 读取稳定 ID 的当前别名；映射包含隐藏条目，供显示与冲突检查共用。
+    pub fn alias_for(&self, item_id: &str) -> Option<&str> {
+        self.data.aliases.get(item_id).map(String::as_str)
+    }
+
+    /// 当前内联别名编辑器状态；未打开时为 None。
+    pub fn alias_editor(&self) -> Option<&AliasEditorState> {
+        self.alias_editor.as_ref()
+    }
+
+    /// 内联别名编辑器窗口位置；布局增高与视图绘制共用同一矩形。
+    pub fn alias_editor_placement(&self) -> Option<MenuPlacement> {
+        self.alias_editor.as_ref().map(|editor| editor.placement)
+    }
+
+    /// 编辑器输入文本；视图绘制与测试断言读取，绝不混入主查询缓冲。
+    pub fn alias_input_text(&self) -> Option<&str> {
+        self.alias_editor.as_ref().map(|editor| editor.input.text())
+    }
+
+    /// 编辑器字节选区；仅在编辑器打开时返回。
+    pub fn alias_input_selection(&self) -> Option<std::ops::Range<usize>> {
+        self.alias_editor
+            .as_ref()
+            .map(|editor| editor.input.selection())
+    }
+
+    /// 编辑器输入法组合区（字节）。
+    pub fn alias_input_marked(&self) -> Option<std::ops::Range<usize>> {
+        self.alias_editor
+            .as_ref()
+            .and_then(|editor| editor.input.marked())
+    }
+
+    /// 编辑器活动光标字节位置。
+    pub fn alias_input_caret(&self) -> Option<usize> {
+        self.alias_editor
+            .as_ref()
+            .map(|editor| editor.input.caret())
+    }
+
+    /// 为当前选中项打开内联别名编辑器；无选中项或目标不存在时返回 false。
+    pub fn open_alias_editor_for_selected(&mut self) -> bool {
+        let Some(key) = self.selected.clone() else {
+            return false;
+        };
+        let Some(item_id) = self.find_item_by_key(&key).map(|item| item.id) else {
+            return false;
+        };
+        self.open_alias_editor(&item_id)
+    }
+
+    /// 为指定稳定 ID 打开内联别名编辑器。
+    ///
+    /// 编辑器使用独立 TextField，不修改查询、搜索回包、选中与上下文，也不触碰
+    /// 粘贴请求令牌；用户可 Ctrl+K 菜单或“全部”管理栏进入，输入法与焦点仍留在启动器窗口。
+    pub fn open_alias_editor(&mut self, item_id: &str) -> bool {
+        let groups = self.build_groups();
+        let found = groups
+            .iter()
+            .flat_map(|group| group.items.iter())
+            .find(|rendered| rendered.item.id == item_id)
+            .map(|rendered| (rendered.key.clone(), rendered.item.clone()));
+        let Some((item_key, item)) = found else {
+            return false;
+        };
+        let layout = self.layout_for(&groups);
+        let width = ALIAS_EDITOR_WIDTH.min((self.width - 2.0 * ALIAS_EDITOR_MARGIN).max(200.0));
+        let height = ALIAS_EDITOR_HEIGHT;
+        let margin = ALIAS_EDITOR_MARGIN;
+        let max_left = (self.width - width - margin).max(margin);
+        let max_top = (layout.height - height - margin).max(margin);
+        let (default_left, default_top) = (
+            ((self.width - width) / 2.0).clamp(margin, max_left),
+            layout.viewport_y + 8.0,
+        );
+        let (left, top) = layout
+            .item_window_rect(&item_key)
+            .map(|anchor| {
+                let left = (anchor.center_x() - width / 2.0).clamp(margin, max_left);
+                let below = anchor.bottom() + 8.0;
+                let above = anchor.y - height - 8.0;
+                let top = if below <= max_top {
+                    below
+                } else if above >= margin {
+                    above
+                } else {
+                    max_top
+                };
+                (left, top.clamp(margin, max_top))
+            })
+            .unwrap_or((
+                default_left.clamp(margin, max_left),
+                default_top.clamp(margin, max_top),
+            ));
+        let original_alias = self.data.aliases.get(item_id).cloned();
+        let mut input = TextField::default();
+        input.set_text(original_alias.as_deref().unwrap_or(""));
+        input.select_all();
+        self.brand_menu = None;
+        self.action_menu = None;
+        self.pinned_drag_target = None;
+        self.alias_editor = Some(AliasEditorState {
+            item_id: item_id.to_owned(),
+            item_key,
+            item_title: item.title,
+            original_alias,
+            input,
+            error: None,
+            placement: MenuPlacement {
+                left,
+                top,
+                width,
+                height,
+            },
+        });
+        true
+    }
+
+    /// 取消内联别名编辑并丢弃草稿；保留查询、选中、上下文与待粘贴令牌。
+    pub fn cancel_alias_editor(&mut self) {
+        self.alias_editor = None;
+    }
+
+    /// 提交内联别名：与设置页相同规则校验冲突，失败留在编辑器并保留草稿供恢复。
+    ///
+    /// 成功时乐观更新本地别名映射并发出 `SetAlias`；宿主成功后会回填权威数据与
+    /// 当前查询结果，保持查询与选中稳定且不消耗待粘贴令牌。
+    pub fn submit_alias_editor(&mut self) -> bool {
+        let Some(editor) = self.alias_editor.as_ref() else {
+            return false;
+        };
+        let item_id = editor.item_id.clone();
+        let raw = editor.input.text().to_owned();
+        let normalized = match normalize_alias_input(&raw) {
+            Ok(value) => value,
+            Err(reason) => {
+                if let Some(editor) = self.alias_editor.as_mut() {
+                    editor.error = Some(reason);
+                }
+                return false;
+            }
+        };
+        if let Some(alias) = &normalized
+            && let Some(other_id) = self
+                .data
+                .aliases
+                .iter()
+                .find(|(id, existing)| {
+                    id.as_str() != item_id && existing.eq_ignore_ascii_case(alias)
+                })
+                .map(|(id, _)| id.clone())
+        {
+            let other_title = self
+                .find_item_by_id(&other_id)
+                .map(|item| item.title)
+                .unwrap_or(other_id);
+            if let Some(editor) = self.alias_editor.as_mut() {
+                editor.error = Some(format!(
+                    "别名 `{alias}` 已被“{other_title}”占用，请修改或取消"
+                ));
+            }
+            return false;
+        }
+        if self.data.aliases.get(&item_id).cloned() == normalized {
+            self.alias_editor = None;
+            return true;
+        }
+        match &normalized {
+            Some(alias) => {
+                self.data.aliases.insert(item_id.clone(), alias.clone());
+            }
+            None => {
+                self.data.aliases.remove(&item_id);
+            }
+        }
+        self.alias_editor = None;
+        self.pinned_drag_target = None;
+        self.outbox.push(LauncherEvent::SetAlias {
+            item_id,
+            alias: normalized,
+        });
+        let (key, id) = self.selected_snapshot();
+        self.reconcile(key, id, ReconcileMode::Keep);
+        true
+    }
+
+    /// 按稳定 ID 在可见分组或首页条目中查找条目，用于别名冲突提示里的对方名称。
+    fn find_item_by_id(&self, item_id: &str) -> Option<LauncherItem> {
+        self.build_groups()
+            .into_iter()
+            .flat_map(|group| group.items)
+            .find(|rendered| rendered.item.id == item_id)
+            .map(|rendered| rendered.item)
+            .or_else(|| {
+                self.data
+                    .recent
+                    .iter()
+                    .chain(self.data.pinned.iter())
+                    .chain(self.data.suggested.iter())
+                    .chain(self.data.discovered_tools.iter())
+                    .find(|item| item.id == item_id)
+                    .cloned()
+            })
     }
 
     /// 当前上下文标签。
@@ -1009,7 +1323,7 @@ impl LauncherController {
                 false,
                 self.language,
             );
-            return groups;
+            return self.annotate_aliases(groups);
         }
         let query = self.text.text().trim();
         if !query.is_empty() {
@@ -1035,6 +1349,8 @@ impl LauncherController {
                         item: instant.open.clone(),
                         highlights: Vec::new(),
                         instant: Some(instant.clone()),
+                        alias: None,
+                        alias_highlights: Vec::new(),
                     }],
                     total: 1,
                 });
@@ -1079,7 +1395,7 @@ impl LauncherController {
                 false,
                 self.language,
             );
-            return groups;
+            return self.annotate_aliases(groups);
         }
         // 首页
         let columns = self.columns();
@@ -1116,7 +1432,7 @@ impl LauncherController {
                 false,
                 self.language,
             );
-            return groups;
+            return self.annotate_aliases(groups);
         }
         let recent = dedupe_rows(
             self.data
@@ -1150,6 +1466,30 @@ impl LauncherController {
             true,
             self.language,
         );
+        self.annotate_aliases(groups)
+    }
+
+    /// 为可见条目附加别名与当前查询的别名命中高亮；只读映射，不改变行顺序。
+    ///
+    /// 搜索排序仍由宿主 P08 根据别名重新计算，这里负责让同一查询下已提交或已回填的
+    /// 别名在网格中立即显示并染色，且不修改主标题命中高亮。
+    fn annotate_aliases(&self, mut groups: Vec<GroupRender>) -> Vec<GroupRender> {
+        let query = self.text.text().trim();
+        for group in &mut groups {
+            if group.kind == GroupKind::Instant {
+                continue;
+            }
+            for rendered in &mut group.items {
+                if let Some(alias) = self.data.aliases.get(&rendered.item.id) {
+                    rendered.alias = Some(alias.clone());
+                    rendered.alias_highlights = if query.is_empty() {
+                        Vec::new()
+                    } else {
+                        alias_match_highlights(alias, query)
+                    };
+                }
+            }
+        }
         groups
     }
 
@@ -1262,6 +1602,10 @@ impl LauncherController {
         // 根视图的 overflow_hidden 会裁切菜单，或在矮窗口里被迫压到选中格上。
         if let Some(menu) = &self.action_menu {
             height = height.max(menu.placement.top + menu.placement.height + 12.0);
+        }
+        // 内联别名编辑浮层同理：窗口过矮时只向下补足到浮层底边，不移动顶部输入区。
+        if let Some(editor) = &self.alias_editor {
+            height = height.max(editor.placement.top + editor.placement.height + 12.0);
         }
         LauncherLayout {
             width,
@@ -1622,6 +1966,14 @@ impl LauncherController {
         if self.brand_menu.is_some() || self.action_menu.is_some() {
             return false;
         }
+        if let Some(editor) = self.alias_editor.as_mut() {
+            let outcome = editor.input.replace_text_in_range(range_utf16, new_text);
+            if outcome.text_changed || outcome.composition_ended {
+                editor.error = None;
+            }
+            // 别名输入独立于主查询和待粘贴令牌：不改写搜索、不取消粘贴请求。
+            return outcome.text_changed || outcome.composition_ended || outcome.caret_moved;
+        }
         self.invalidate_pending_paste();
         let was_composing = self.text.is_composing();
         let base = if was_composing {
@@ -1656,6 +2008,18 @@ impl LauncherController {
         if self.brand_menu.is_some() || self.action_menu.is_some() {
             return false;
         }
+        if let Some(editor) = self.alias_editor.as_mut() {
+            editor.input.replace_and_mark_text_in_range(
+                range_utf16,
+                new_text,
+                selected_range_utf16,
+            );
+            if !new_text.is_empty() {
+                editor.error = None;
+            }
+            // 组合期间同样不触碰主查询与粘贴令牌，提交由 IME 后续事件触发。
+            return true;
+        }
         self.invalidate_pending_paste();
         let was_composing = self.text.is_composing();
         if !was_composing {
@@ -1686,6 +2050,12 @@ impl LauncherController {
         if self.brand_menu.is_some() || self.action_menu.is_some() {
             return false;
         }
+        if self.alias_editor.is_some() {
+            return self
+                .alias_editor
+                .as_mut()
+                .is_some_and(|editor| editor.input.unmark_text());
+        }
         if self.text.unmark_text() {
             self.invalidate_pending_paste();
             if let Some(base) = self.composition_snapshot.take()
@@ -1705,22 +2075,22 @@ impl LauncherController {
         &self,
         range_utf16: std::ops::Range<usize>,
     ) -> (String, std::ops::Range<usize>) {
-        self.text.text_for_range(range_utf16)
+        self.active_text_field().text_for_range(range_utf16)
     }
 
     /// 平台选区查询（UTF-16）。
     pub fn ime_selected_range(&self) -> std::ops::Range<usize> {
-        self.text.selection_utf16()
+        self.active_text_field().selection_utf16()
     }
 
     /// 平台组合区查询（UTF-16）。
     pub fn ime_marked_range(&self) -> Option<std::ops::Range<usize>> {
-        self.text.marked_range_utf16()
+        self.active_text_field().marked_range_utf16()
     }
 
     /// 平台文本总长（UTF-16）。
     pub fn ime_text_length(&self) -> usize {
-        self.text.text_utf16_len()
+        self.active_text_field().text_utf16_len()
     }
 
     // ---------------------------------------------------------------------
@@ -1804,6 +2174,28 @@ impl LauncherController {
         }
         let (key, id) = self.selected_snapshot();
         self.reconcile(key, id, ReconcileMode::Keep);
+        // 展开“全部”时若当前选中的是最近条目，自动落到首个固定项，管理栏与方向键可直接操作。
+        if kind == GroupKind::Pinned
+            && self.expanded_pinned
+            && !self
+                .selected
+                .as_deref()
+                .is_some_and(|key| key.starts_with("pinned:"))
+        {
+            let first_pinned = self
+                .build_groups()
+                .into_iter()
+                .find(|group| group.kind == GroupKind::Pinned)
+                .and_then(|group| group.items.into_iter().next().map(|item| item.key));
+            if let Some(key) = first_pinned {
+                self.selected = Some(key);
+                if self.is_home_mode() {
+                    self.home_selected = self.selected.clone();
+                }
+                let selected = self.selected.clone();
+                self.ensure_visible(selected.as_deref());
+            }
+        }
         true
     }
 
@@ -1888,9 +2280,10 @@ impl LauncherController {
     // 菜单
     // ---------------------------------------------------------------------
 
-    /// 打开右上角品牌菜单并高亮第一项；同时关闭当前项操作菜单。
+    /// 打开右上角品牌菜单并高亮第一项；同时关闭当前项操作菜单与别名草稿。
     pub fn open_brand_menu(&mut self) -> bool {
         self.action_menu = None;
+        self.alias_editor = None;
         self.brand_menu = Some(BrandMenuState { active: 0 });
         true
     }
@@ -2124,6 +2517,7 @@ impl LauncherController {
                 (anchor.bottom() + gap).clamp(margin, max_top),
             ));
         self.brand_menu = None;
+        self.alias_editor = None;
         self.action_menu = Some(ActionMenuState {
             target_key: key.to_owned(),
             active: 0,
@@ -2153,7 +2547,7 @@ impl LauncherController {
         self.item_menu_entries_for(&item)
     }
 
-    /// 为条目生成六项操作菜单；禁用项保留位置但不可执行，与原型一致。
+    /// 为条目生成七项操作菜单；新增就地设置别名，禁用项保留位置但不可执行。
     fn item_menu_entries_for(&self, item: &LauncherItem) -> Vec<MenuEntryView<ItemMenuAction>> {
         let pinned = self.data.pinned.iter().any(|pinned| pinned.id == item.id);
         let in_recent = self.data.recent.iter().any(|recent| recent.id == item.id);
@@ -2192,6 +2586,16 @@ impl LauncherController {
                     "固定到首页".to_owned()
                 },
                 icon: "pin",
+                shortcut: None,
+                danger: false,
+                dot: false,
+                separator_before: false,
+                enabled: true,
+            },
+            MenuEntryView {
+                action: ItemMenuAction::SetAlias,
+                label: "设置别名…".to_owned(),
+                icon: "tag",
                 shortcut: None,
                 danger: false,
                 dot: false,
@@ -2297,8 +2701,11 @@ impl LauncherController {
         let Some(item) = self.find_item_by_key(&menu.target_key) else {
             return false;
         };
-        self.invalidate_pending_paste();
-        self.feedback = None;
+        // 设置别名使用独立编辑缓冲，不消耗待粘贴令牌；其余菜单动作保持原有失效规则。
+        if action != ItemMenuAction::SetAlias {
+            self.invalidate_pending_paste();
+            self.feedback = None;
+        }
         match action {
             ItemMenuAction::Open => {
                 self.outbox.push(LauncherEvent::Execute { item });
@@ -2334,6 +2741,9 @@ impl LauncherController {
             }
             ItemMenuAction::TogglePin => {
                 self.toggle_pinned(&item);
+            }
+            ItemMenuAction::SetAlias => {
+                let _ = self.open_alias_editor(&item.id);
             }
             ItemMenuAction::SetShortcut => {
                 self.last_shortcut_request = Some(item.id.clone());
@@ -2375,6 +2785,7 @@ impl LauncherController {
     /// 新固定项追加到末尾并裁剪到 24 项上限，与原型 `togglePinned` 一致；
     /// 固定项副本清除搜索命中高亮，避免首页复用条目时带出橙色染色。
     pub fn toggle_pinned_item(&mut self, item: &LauncherItem) -> bool {
+        self.normalize_local_pinned();
         let pinned = self.data.pinned.iter().any(|entry| entry.id == item.id);
         if pinned {
             self.data.pinned.retain(|entry| entry.id != item.id);
@@ -2386,6 +2797,7 @@ impl LauncherController {
                 self.data.pinned.drain(0..overflow);
             }
         }
+        self.pinned_drag_target = None;
         let (key, id) = self.selected_snapshot();
         self.reconcile(key, id, ReconcileMode::Keep);
         self.outbox.push(LauncherEvent::PinChanged {
@@ -2393,6 +2805,258 @@ impl LauncherController {
             pinned: !pinned,
         });
         true
+    }
+
+    /// 当前选中的固定项稳定 ID；只有选中的键属于已固定组时可用。
+    pub fn selected_pinned_item_id(&self) -> Option<&str> {
+        let selected = self.selected.as_deref()?;
+        let id = selected.strip_prefix("pinned:")?;
+        self.data
+            .pinned
+            .iter()
+            .any(|item| item.id == id)
+            .then_some(id)
+    }
+
+    /// 把固定项按稳定 ID 移动到新位置并发出完整可见顺序；视图乐观更新后由宿主确认。
+    fn apply_pinned_order(&mut self, next: Vec<LauncherItem>) -> bool {
+        if next == self.data.pinned {
+            return false;
+        }
+        self.data.pinned = next;
+        self.pinned_drag_target = None;
+        let ordered_ids = self
+            .data
+            .pinned
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
+        let (key, id) = self.selected_snapshot();
+        self.reconcile(key, id, ReconcileMode::Keep);
+        self.outbox
+            .push(LauncherEvent::ReorderPinned { ordered_ids });
+        true
+    }
+
+    /// 按方向重排可见固定项；收起时只允许在当前可见行内移动，展开“全部”后可跨行。
+    pub fn move_pinned_item(&mut self, item_id: &str, direction: MoveDirection) -> bool {
+        self.normalize_local_pinned();
+        let len = self.data.pinned.len();
+        let Some(index) = self.data.pinned.iter().position(|item| item.id == item_id) else {
+            return false;
+        };
+        let limit = len;
+        let columns = self.columns().max(1);
+        let target = match direction {
+            MoveDirection::Left => index.checked_sub(1),
+            MoveDirection::Right => (index + 1 < limit).then_some(index + 1),
+            MoveDirection::Up => index.checked_sub(columns),
+            MoveDirection::Down => {
+                let next = index + columns;
+                (next < limit).then_some(next)
+            }
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        if target == index || target >= limit {
+            return false;
+        }
+        let mut next = self.data.pinned.clone();
+        let item = next.remove(index);
+        next.insert(target, item);
+        self.apply_pinned_order(next)
+    }
+
+    /// 键盘重排当前选中固定项；收起态限制在一行内，展开“全部”时允许完整顺序调整。
+    pub fn move_pinned_selected(&mut self, direction: MoveDirection) -> bool {
+        let Some(id) = self.selected_pinned_item_id().map(str::to_owned) else {
+            return false;
+        };
+        self.normalize_local_pinned();
+        let len = self.data.pinned.len();
+        let Some(index) = self.data.pinned.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        let limit = if self.expanded_pinned {
+            len
+        } else {
+            self.columns().max(1).min(len)
+        };
+        if index >= limit {
+            return false;
+        }
+        let columns = self.columns().max(1);
+        let target = match direction {
+            MoveDirection::Left => index.checked_sub(1),
+            MoveDirection::Right => (index + 1 < limit).then_some(index + 1),
+            MoveDirection::Up => index.checked_sub(columns),
+            MoveDirection::Down => {
+                let next = index + columns;
+                (next < limit).then_some(next)
+            }
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        if target == index {
+            return false;
+        }
+        let mut next = self.data.pinned.clone();
+        let item = next.remove(index);
+        next.insert(target, item);
+        self.apply_pinned_order(next)
+    }
+
+    /// 拖动固定项到目标格：稳定 ID 移到目标原位置，重复/同项/不存在均不修改状态。
+    pub fn reorder_pinned_drag(&mut self, source_id: &str, target_id: &str) -> bool {
+        if source_id == target_id {
+            self.pinned_drag_target = None;
+            return false;
+        }
+        self.normalize_local_pinned();
+        let Some(source) = self
+            .data
+            .pinned
+            .iter()
+            .position(|item| item.id == source_id)
+        else {
+            self.pinned_drag_target = None;
+            return false;
+        };
+        let Some(target) = self
+            .data
+            .pinned
+            .iter()
+            .position(|item| item.id == target_id)
+        else {
+            self.pinned_drag_target = None;
+            return false;
+        };
+        let mut next = self.data.pinned.clone();
+        let item = next.remove(source);
+        next.insert(target, item);
+        self.apply_pinned_order(next)
+    }
+
+    /// “全部”视图管理栏按钮与窗口坐标几何；仅在首页固定组展开时返回。
+    pub fn pinned_manage_buttons(&self) -> Vec<PinnedManageButton> {
+        if !self.expanded_pinned || !self.is_home_mode() {
+            return Vec::new();
+        }
+        let groups = self.build_groups();
+        let layout = self.layout_for(&groups);
+        let Some(group) = layout
+            .groups
+            .iter()
+            .find(|group| group.kind == GroupKind::Pinned)
+        else {
+            return Vec::new();
+        };
+        let target_id = self.selected_pinned_item_id().map(str::to_owned);
+        let index = target_id
+            .as_deref()
+            .and_then(|id| self.data.pinned.iter().position(|item| item.id == id));
+        let len = self.data.pinned.len();
+        let columns = self.columns().max(1);
+        let enabled = |action: PinnedManageAction| match action {
+            PinnedManageAction::MoveUp => index.is_some_and(|index| index >= columns),
+            PinnedManageAction::MoveDown => index.is_some_and(|index| index + columns < len),
+            PinnedManageAction::MoveLeft => index.is_some_and(|index| index > 0),
+            PinnedManageAction::MoveRight => index.is_some_and(|index| index + 1 < len),
+            PinnedManageAction::SetAlias
+            | PinnedManageAction::SetShortcut
+            | PinnedManageAction::Unpin => target_id.is_some(),
+        };
+        let specs = [
+            (
+                PinnedManageAction::MoveUp,
+                self.pick("↑", "↑").to_owned(),
+                PINNED_MOVE_BUTTON_WIDTH,
+            ),
+            (
+                PinnedManageAction::MoveDown,
+                self.pick("↓", "↓").to_owned(),
+                PINNED_MOVE_BUTTON_WIDTH,
+            ),
+            (
+                PinnedManageAction::MoveLeft,
+                self.pick("←", "←").to_owned(),
+                PINNED_MOVE_BUTTON_WIDTH,
+            ),
+            (
+                PinnedManageAction::MoveRight,
+                self.pick("→", "→").to_owned(),
+                PINNED_MOVE_BUTTON_WIDTH,
+            ),
+            (
+                PinnedManageAction::SetAlias,
+                self.pick("别名", "Alias").to_owned(),
+                PINNED_ALIAS_BUTTON_WIDTH,
+            ),
+            (
+                PinnedManageAction::SetShortcut,
+                self.pick("快捷键", "Shortcut").to_owned(),
+                PINNED_SHORTCUT_BUTTON_WIDTH,
+            ),
+            (
+                PinnedManageAction::Unpin,
+                self.pick("取消固定", "Unpin").to_owned(),
+                PINNED_UNPIN_BUTTON_WIDTH,
+            ),
+        ];
+        let total_width: f32 = specs.iter().map(|(_, _, width)| *width).sum::<f32>()
+            + PINNED_COLLAPSE_BUTTON_WIDTH
+            + PINNED_BUTTON_GAP * specs.len() as f32;
+        let right = group.head.right();
+        let mut left = (right - total_width).max(group.head.x);
+        let y = layout.viewport_y + group.head.y - layout.scroll_top;
+        let mut buttons = Vec::with_capacity(specs.len());
+        for (action, label, width) in specs {
+            buttons.push(PinnedManageButton {
+                action,
+                label,
+                rect: RectF::new(left, y, width, group.head.height),
+                enabled: enabled(action),
+            });
+            left += width + PINNED_BUTTON_GAP;
+        }
+        buttons
+    }
+
+    /// 执行“全部”视图管理栏动作；无选中固定项时返回 false，快捷键仅发起既有设置入口。
+    pub fn activate_pinned_manage(&mut self, action: PinnedManageAction) -> bool {
+        if !self.expanded_pinned {
+            return false;
+        }
+        let Some(item_id) = self.selected_pinned_item_id().map(str::to_owned) else {
+            return false;
+        };
+        match action {
+            PinnedManageAction::MoveUp => self.move_pinned_item(&item_id, MoveDirection::Up),
+            PinnedManageAction::MoveDown => self.move_pinned_item(&item_id, MoveDirection::Down),
+            PinnedManageAction::MoveLeft => self.move_pinned_item(&item_id, MoveDirection::Left),
+            PinnedManageAction::MoveRight => self.move_pinned_item(&item_id, MoveDirection::Right),
+            PinnedManageAction::SetAlias => self.open_alias_editor(&item_id),
+            PinnedManageAction::SetShortcut => {
+                self.last_shortcut_request = Some(item_id.clone());
+                self.outbox
+                    .push(LauncherEvent::ShortcutRequested { item_id });
+                true
+            }
+            PinnedManageAction::Unpin => {
+                let Some(item) = self
+                    .data
+                    .pinned
+                    .iter()
+                    .find(|item| item.id == item_id)
+                    .cloned()
+                else {
+                    return false;
+                };
+                self.toggle_pinned_item(&item)
+            }
+        }
     }
 
     /// 切换当前选中项的固定状态（Ctrl+D 与菜单共用）。
@@ -2477,6 +3141,19 @@ impl LauncherController {
     /// 合成测试由 `TextField` 的 `ime_replace_text` 路径进入。
     pub fn handle_key(&mut self, chord: &KeyChord) -> bool {
         let key = chord.normalized_key();
+        if chord.alt && !chord.ctrl && !chord.platform && key == "space" {
+            // 隐藏仍为全局动作；别名编辑中关闭草稿但保留待粘贴令牌，普通状态沿用取消语义。
+            if self.alias_editor.is_some() {
+                self.alias_editor = None;
+            } else {
+                self.invalidate_pending_paste();
+            }
+            self.outbox.push(LauncherEvent::HideRequested);
+            return true;
+        }
+        if self.alias_editor.is_some() {
+            return self.handle_alias_editor_key(&key, chord);
+        }
         // 只有真正会发出 PasteRequested 的 Ctrl/⌘+V 保留待粘贴；任何其他按键先取消
         // 未完成的粘贴请求，防止用户继续导航/输入后迟到剪贴板正文落到新状态。
         let starts_paste = self.brand_menu.is_none()
@@ -2486,10 +3163,6 @@ impl LauncherController {
             && key == "v";
         if !starts_paste {
             self.invalidate_pending_paste();
-        }
-        if chord.alt && !chord.ctrl && !chord.platform && key == "space" {
-            self.outbox.push(LauncherEvent::HideRequested);
-            return true;
         }
         if self.brand_menu.is_some() {
             return self.handle_brand_menu_key(&key);
@@ -2501,6 +3174,21 @@ impl LauncherController {
             // 组合期间由系统输入法处理候选键、回车、方向键与退格；
             // 不消费事件，让平台把按键交给 IME，绝不误启动或清空查询。
             return false;
+        }
+        // 固定项键盘重排：Alt+方向键或 Ctrl/⌘+Shift+方向键；非固定项保留原导航/编辑语义。
+        if matches!(key.as_str(), "up" | "down" | "left" | "right")
+            && ((chord.alt && !chord.ctrl && !chord.platform)
+                || (chord.primary_modifier() && chord.shift))
+            && self.selected_pinned_item_id().is_some()
+        {
+            let direction = match key.as_str() {
+                "up" => MoveDirection::Up,
+                "down" => MoveDirection::Down,
+                "left" => MoveDirection::Left,
+                _ => MoveDirection::Right,
+            };
+            let _ = self.move_pinned_selected(direction);
+            return true;
         }
         if chord.primary_modifier() {
             match key.as_str() {
@@ -2578,8 +3266,85 @@ impl LauncherController {
         }
     }
 
+    /// 内联别名编辑器键盘处理：独立编辑缓冲、Esc 取消、回车提交，不触发底层搜索快捷键。
+    ///
+    /// 普通字符返回 false 让 GPUI 将 `key_char` 交给 EntityInputHandler 写入别名缓冲；
+    /// 组合输入期间不消费，保证输入法候选键与退出键优先。
+    fn handle_alias_editor_key(&mut self, key: &str, chord: &KeyChord) -> bool {
+        if self
+            .alias_editor
+            .as_ref()
+            .is_some_and(|editor| editor.input.is_composing())
+        {
+            return false;
+        }
+        if chord.primary_modifier() {
+            match key {
+                "a" => {
+                    if let Some(editor) = self.alias_editor.as_mut() {
+                        editor.input.select_all();
+                    }
+                }
+                // Ctrl+V 不读取系统剪贴板，也不触发主窗口 PasteRequested；消费按键即可。
+                "v" => {}
+                _ => {}
+            }
+            return true;
+        }
+        match key {
+            "escape" => {
+                self.cancel_alias_editor();
+                true
+            }
+            "enter" => {
+                self.submit_alias_editor();
+                true
+            }
+            _ => {
+                let Some(editor) = self.alias_editor.as_mut() else {
+                    return false;
+                };
+                match key {
+                    "backspace" if !chord.alt => {
+                        if editor.input.backspace() {
+                            editor.error = None;
+                        }
+                        true
+                    }
+                    "delete" if !chord.alt => {
+                        if editor.input.delete_forward() {
+                            editor.error = None;
+                        }
+                        true
+                    }
+                    "left" => {
+                        editor.input.move_left(chord.shift);
+                        true
+                    }
+                    "right" => {
+                        editor.input.move_right(chord.shift);
+                        true
+                    }
+                    "home" => {
+                        editor.input.move_home(chord.shift);
+                        true
+                    }
+                    "end" => {
+                        editor.input.move_end(chord.shift);
+                        true
+                    }
+                    "up" | "down" | "tab" => true,
+                    _ if chord.alt || chord.platform => true,
+                    // 普通可打印字符放行给 key_char -> EntityInputHandler 路径。
+                    _ => false,
+                }
+            }
+        }
+    }
+
     /// Esc 逐层返回：关闭菜单 → 关闭反馈 → 移除上下文 → 清空查询 → 请求隐藏窗口。
     fn handle_escape(&mut self) {
+        self.pinned_drag_target = None;
         if self.action_menu.take().is_some() {
             return;
         }
@@ -2759,7 +3524,10 @@ fn add_group(
     } else {
         unique.into_iter().take(limit).collect()
     };
-    let action = can_expand.then(|| {
+    // 已固定组即使未满一行也保留“全部”入口，便于随时进入管理视图（取消固定、排序、
+    // 别名与快捷键），不要求用户先固定到溢出才出现管理能力。
+    let show_action = can_expand || all_style;
+    let action = show_action.then(|| {
         let label = match (language, expanded) {
             (_, true) => {
                 if language == LanguageKind::EnUs {
@@ -2783,6 +3551,8 @@ fn add_group(
             item,
             highlights,
             instant: None,
+            alias: None,
+            alias_highlights: Vec::new(),
         })
         .collect();
     groups.push(GroupRender {
@@ -2794,6 +3564,31 @@ fn add_group(
         items,
         total,
     });
+}
+
+/// 计算当前查询在别名文本中的字符高亮范围；不改变标题自身的高亮。
+///
+/// 精确/前缀等连续命中按 ASCII 小写折叠匹配并保留原字符下标；拼音或模糊别名
+/// 仍由 P08 决定排序，网格至少展示别名原文而不误标未命中字符。
+fn alias_match_highlights(alias: &str, query: &str) -> Vec<TextHighlight> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let alias_chars: Vec<char> = alias.chars().collect();
+    let query_chars: Vec<char> = query.chars().collect();
+    if query_chars.is_empty() || query_chars.len() > alias_chars.len() {
+        return Vec::new();
+    }
+    let start = (0..=alias_chars.len() - query_chars.len()).find(|&start| {
+        query_chars
+            .iter()
+            .enumerate()
+            .all(|(offset, &expected)| alias_chars[start + offset].eq_ignore_ascii_case(&expected))
+    });
+    start
+        .map(|start| vec![TextHighlight::new(start, query_chars.len())])
+        .unwrap_or_default()
 }
 
 /// 在菜单项索引内循环移动，保证越界时仍落到有效项。

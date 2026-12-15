@@ -25,11 +25,12 @@ use runba_launcher_view::{
     InstantResult, ItemKind, ItemSource, LauncherContext, LauncherItem, begin_host_ui_session,
     clear_host_ui_updates, end_host_ui_session, is_host_ui_session_active, push_host_ui_update,
 };
-use runba_nsh_runtime::HostServiceError;
+use runba_nsh_runtime::{HostServiceError, HostServiceResult};
 use runba_plugin_center::{MarketConfig, PluginCenterBackend};
 use runba_plugin_host::{
-    ClipboardBackend, CommandRequest, HostAccessContext, PluginHostConfig, PluginHostEngine,
-    RoutedCommand, UnsupportedClipboardBackend,
+    ClipboardBackend, ClipboardFile, ClipboardHistoryContent, ClipboardHistoryImage,
+    CommandRequest, HostAccessContext, PluginHostConfig, PluginHostEngine, RoutedCommand,
+    UnsupportedClipboardBackend,
 };
 use runba_plugin_manager::{ManagerConfig, RegisteredCommand};
 use runba_search::CommandItem;
@@ -191,9 +192,12 @@ impl LivePlugins {
         lock(&self.update_profile).clone()
     }
 
-    /// 安装桌面主循环唤醒回调；设置端口与后台插件宿主动作共用。
+    /// 安装桌面主循环唤醒回调；设置端口、设置副作用与后台插件宿主动作共用。
     pub fn set_wake_notifier(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.host.set_wake_notifier(Arc::clone(&wake));
+        if let Some(settings) = self.settings_service() {
+            settings.set_wake_notifier(Arc::clone(&wake));
+        }
         *lock(&self.host_actions_wake) = Some(wake);
     }
 
@@ -214,6 +218,11 @@ impl LivePlugins {
     /// 当前显式资源句柄数；验收用于确认禁用/卸载/关闭后句柄不会滞留。
     pub fn explicit_resource_count(&self) -> usize {
         self.resources.len()
+    }
+
+    /// 当前未过期的剪贴板图片暂存数；验收用于确认替换、过期与退出回收。
+    pub fn staged_clipboard_count(&self) -> usize {
+        self.resources.staged_clipboard_count()
     }
 
     /// 按当前活动插件版本清理显式资源句柄；禁用、卸载、升级后旧句柄立即失效。
@@ -979,6 +988,8 @@ impl PluginIntegration for LivePlugins {
         let Some(session) = self.current_host_session() else {
             return;
         };
+        // 只清理过期暂存，不提前清掉仍显示的有效图片上下文；新结果成功时再替换。
+        self.resources.prune_expired_staged_clipboard();
         let wake = self.current_wake();
         let gate = Arc::clone(&self.paste_gate);
         let seq = {
@@ -1017,6 +1028,7 @@ impl PluginIntegration for LivePlugins {
             request_token,
             gate,
             backend,
+            resources: self.resources.clone(),
             wake: wake.clone(),
         };
         if let Err(detail) = self.enqueue_clipboard(Box::new(move || task.run())) {
@@ -1126,6 +1138,11 @@ impl PluginIntegration for LivePlugins {
             engine.manager().clone(),
             self.host.clone(),
         );
+        // 主循环通常在初始化前已安装唤醒回调；给新设置服务补挂，
+        // 保证关窗后副作用入队和恢复重建后的新服务都能立即唤醒 tick。
+        if let Some(wake) = lock(&self.host_actions_wake).clone() {
+            settings.set_wake_notifier(wake);
+        }
         let initial = settings.load().ok();
         *lock(&self.handle) = Some(handle);
         *lock(&self.clipboard) = Some(clipboard);
@@ -1256,11 +1273,13 @@ struct PasteTask {
     request_token: u64,
     gate: Arc<Mutex<PasteGate>>,
     backend: Arc<dyn ClipboardBackend>,
+    resources: Arc<ExplicitResources>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PasteTask {
-    /// 读取剪贴板并只在仍为最新请求时投递上下文或反馈。
+    /// 显式读取一次剪贴板快照并只在仍为最新请求时投递上下文或反馈；旧任务在转换前
+    /// 即被丢弃，不会为过期文本/文件/图片创建暂存或授权资源。
     fn run(self) {
         {
             let gate = lock(&self.gate);
@@ -1269,23 +1288,23 @@ impl PasteTask {
             }
         }
         let context = launcher_host_context("paste-text");
-        let result = self.backend.read_text(&context);
+        let result = self.backend.read_for_paste(&context);
         {
             let gate = lock(&self.gate);
             if !clipboard_task_is_current(self.session, &gate.session, gate.latest_seq, self.seq) {
                 return;
             }
         }
-        let update = paste_result_update(self.request_token, result);
+        let update = paste_result_update(self.request_token, &self.resources, result);
         push_ui_updates_for_session(self.session, &self.wake, vec![update]);
     }
 }
 
-/// 把平台剪贴板错误翻译为不包含正文的可读原因与是否值得重试。
+/// 把平台剪贴板错误翻译为不包含正文、文件路径或图片字节的可读原因与是否值得重试。
 fn describe_clipboard_failure(error: &HostServiceError) -> (String, bool) {
     match error.code {
         ErrorCode::Unsupported => (
-            "当前环境未启用系统剪贴板（隔离测试或系统不支持）；可手动选择文本，或拖入文件/图片作为替代。"
+            "当前环境未启用系统剪贴板（隔离测试或系统不支持）；可手动选择文本、文件或图片，或拖入窗口作为替代。"
                 .to_owned(),
             false,
         ),
@@ -1298,7 +1317,7 @@ fn describe_clipboard_failure(error: &HostServiceError) -> (String, bool) {
             (detail, true)
         }
         ErrorCode::NotFound => (
-            "系统剪贴板中没有可用文本；文件或图片可直接拖入窗口。".to_owned(),
+            "系统剪贴板中没有可用内容；可复制文本、文件或图片，或直接拖入窗口。".to_owned(),
             true,
         ),
         code => {
@@ -1349,58 +1368,69 @@ fn copy_result_feedback(label: &str, result: Result<(), HostServiceError>) -> Ac
     }
 }
 
-/// 空剪贴板/仅空白文本的反馈；明确给出替代路径并保留重试按钮。
+/// 空剪贴板/无可用内容的反馈；明确给出替代路径并保留重试按钮。
 fn paste_empty_feedback() -> ActionFeedback {
     ActionFeedback {
         kind: FeedbackKind::Warning,
-        title: "剪贴板里没有可粘贴的文本".to_owned(),
-        detail: Some("请先复制文本，或把文件/图片直接拖入窗口；不会自动读取其他内容。".to_owned()),
+        title: "剪贴板里没有可粘贴的内容".to_owned(),
+        detail: Some("请先复制文本、文件或图片，或直接拖入窗口；不会自动读取其他内容。".to_owned()),
         action: Some(FeedbackAction::RetryPaste),
     }
 }
 
+/// 构造通用粘贴成功反馈；详情只包含类型、数量或字节数，不回显正文、文件名路径或内容。
+fn paste_success_update(
+    request_token: u64,
+    context: LauncherContext,
+    detail: String,
+) -> HostUiUpdate {
+    HostUiUpdate::PasteSucceeded {
+        token: request_token,
+        context,
+        feedback: ActionFeedback {
+            kind: FeedbackKind::Success,
+            title: "已粘贴剪贴板内容".to_owned(),
+            detail: Some(detail),
+            action: Some(FeedbackAction::UndoPaste),
+        },
+    }
+}
+
+/// 构造带重试动作的粘贴失败反馈；错误文本由调用方提供且不得包含用户内容或路径。
+fn paste_failure_update(
+    request_token: u64,
+    title: &str,
+    detail: String,
+    retryable: bool,
+) -> HostUiUpdate {
+    HostUiUpdate::PasteFailed {
+        token: request_token,
+        feedback: ActionFeedback {
+            kind: FeedbackKind::Error,
+            title: title.to_owned(),
+            detail: Some(detail),
+            action: retryable.then_some(FeedbackAction::RetryPaste),
+        },
+    }
+}
+
 /// 将一次显式粘贴读取结果转为携带请求令牌的原子 UI 更新；空/失败也保留令牌供视图核对。
+/// 文本、文件与多文件只使用受控路径/名称；图片只暂存在宿主内存并返回不透明暂存令牌，
+/// 真正资源句柄在用户选中动作时按插件/版本/代次签发。
 fn paste_result_update(
     request_token: u64,
-    result: Result<Option<String>, HostServiceError>,
+    resources: &ExplicitResources,
+    result: HostServiceResult<Option<ClipboardHistoryContent>>,
 ) -> HostUiUpdate {
     match result {
-        Ok(Some(text)) => {
-            if text.trim().is_empty() {
-                return HostUiUpdate::PasteFailed {
-                    token: request_token,
-                    feedback: paste_empty_feedback(),
-                };
-            }
-            if text.len() > MAX_LAUNCHER_CLIPBOARD_BYTES {
-                return HostUiUpdate::PasteFailed {
-                    token: request_token,
-                    feedback: ActionFeedback {
-                        kind: FeedbackKind::Error,
-                        title: "剪贴板文本过大".to_owned(),
-                        detail: Some(
-                            "文本超过 1 MiB 上限，未粘贴；请缩小复制范围后重试。".to_owned(),
-                        ),
-                        action: None,
-                    },
-                };
-            }
-            let chars = text.chars().count();
-            let context = LauncherContext::from_clipboard_text(text);
-            let kind_label = context.kind.label();
-            let feedback = ActionFeedback {
-                kind: FeedbackKind::Success,
-                title: "已粘贴剪贴板内容".to_owned(),
-                detail: Some(format!(
-                    "已放入可移除标签（{kind_label} · {chars} 字符），选择命令后才会交给插件；按 Esc 或点击撤销可返回原输入。"
-                )),
-                action: Some(FeedbackAction::UndoPaste),
-            };
-            HostUiUpdate::PasteSucceeded {
-                token: request_token,
-                context,
-                feedback,
-            }
+        Ok(Some(ClipboardHistoryContent::Text(text))) => {
+            paste_text_update(request_token, resources, text)
+        }
+        Ok(Some(ClipboardHistoryContent::Files(files))) => {
+            paste_files_update(request_token, resources, files)
+        }
+        Ok(Some(ClipboardHistoryContent::Image(image))) => {
+            paste_image_update(request_token, resources, image)
         }
         Ok(None) => HostUiUpdate::PasteFailed {
             token: request_token,
@@ -1408,17 +1438,141 @@ fn paste_result_update(
         },
         Err(error) => {
             let (detail, retryable) = describe_clipboard_failure(&error);
-            HostUiUpdate::PasteFailed {
-                token: request_token,
-                feedback: ActionFeedback {
-                    kind: FeedbackKind::Error,
-                    title: "无法读取剪贴板".to_owned(),
-                    detail: Some(detail),
-                    action: retryable.then_some(FeedbackAction::RetryPaste),
-                },
-            }
+            paste_failure_update(request_token, "无法读取剪贴板", detail, retryable)
         }
     }
+}
+
+/// 文本粘贴映射；保留 P25v3 的隐私标签/长度限制，并在成功后清除旧图片暂存。
+fn paste_text_update(
+    request_token: u64,
+    resources: &ExplicitResources,
+    text: String,
+) -> HostUiUpdate {
+    if text.trim().is_empty() {
+        return HostUiUpdate::PasteFailed {
+            token: request_token,
+            feedback: paste_empty_feedback(),
+        };
+    }
+    if text.len() > MAX_LAUNCHER_CLIPBOARD_BYTES {
+        return paste_failure_update(
+            request_token,
+            "剪贴板文本过大",
+            "文本超过 1 MiB 上限，未粘贴；请缩小复制范围后重试。".to_owned(),
+            false,
+        );
+    }
+    let chars = text.chars().count();
+    let context = LauncherContext::from_clipboard_text(text);
+    let kind_label = context.kind.label();
+    resources.clear_staged_clipboard();
+    paste_success_update(
+        request_token,
+        context,
+        format!(
+            "已放入可移除标签（{kind_label} · {chars} 字符），选择命令后才会交给插件；按 Esc 或点击撤销可返回原输入。"
+        ),
+    )
+}
+
+/// 文件/多文件粘贴映射；只接受宿主返回的绝对路径，标签与反馈只显示文件名/数量，
+/// 真实路径留在上下文的宿主字段中供选中动作签发句柄，不进入插件 Context 或反馈。
+fn paste_files_update(
+    request_token: u64,
+    resources: &ExplicitResources,
+    files: Vec<ClipboardFile>,
+) -> HostUiUpdate {
+    if files.is_empty() {
+        return HostUiUpdate::PasteFailed {
+            token: request_token,
+            feedback: paste_empty_feedback(),
+        };
+    }
+    if files.len() > 100 {
+        return paste_failure_update(
+            request_token,
+            "剪贴板文件列表过大",
+            "剪贴板文件数量超过 100 项上限，未粘贴。".to_owned(),
+            false,
+        );
+    }
+    let mut paths = Vec::with_capacity(files.len());
+    for file in &files {
+        let Some(path) = file.path.as_ref() else {
+            return paste_failure_update(
+                request_token,
+                "剪贴板文件列表无效",
+                "剪贴板文件缺少可读取路径，未粘贴；请重新复制后重试。".to_owned(),
+                true,
+            );
+        };
+        let Some(raw) = path.to_str() else {
+            return paste_failure_update(
+                request_token,
+                "剪贴板文件列表无效",
+                "剪贴板文件路径包含无法传递的字符，未粘贴。".to_owned(),
+                false,
+            );
+        };
+        if raw.is_empty() || raw.contains('\0') || !path.is_absolute() {
+            return paste_failure_update(
+                request_token,
+                "剪贴板文件列表无效",
+                "剪贴板文件路径必须是绝对路径，未粘贴。".to_owned(),
+                false,
+            );
+        }
+        paths.push(path.clone());
+    }
+    let Some(context) = LauncherContext::from_paths(&paths) else {
+        return HostUiUpdate::PasteFailed {
+            token: request_token,
+            feedback: paste_empty_feedback(),
+        };
+    };
+    let count = paths.len();
+    let kind_label = context.kind.label();
+    resources.clear_staged_clipboard();
+    paste_success_update(
+        request_token,
+        context,
+        format!(
+            "已放入可移除标签（{kind_label} · {count} 个文件），选择命令后才会交给插件；按 Esc 或点击撤销可返回原输入。"
+        ),
+    )
+}
+
+/// 剪贴板图片粘贴映射；只把已由平台端口验证的字节暂存在宿主内存，上下文携带
+/// 不透明暂存令牌与中性标签，不回显图片字节、文件名路径或历史内容。
+fn paste_image_update(
+    request_token: u64,
+    resources: &ExplicitResources,
+    image: ClipboardHistoryImage,
+) -> HostUiUpdate {
+    let size = image.bytes.len();
+    if size == 0 {
+        return HostUiUpdate::PasteFailed {
+            token: request_token,
+            feedback: paste_empty_feedback(),
+        };
+    }
+    let stage_token =
+        match resources.replace_staged_clipboard_image(&image.name, &image.mime, image.bytes) {
+            Ok(token) => token,
+            Err(detail) => {
+                return paste_failure_update(request_token, "无法粘贴剪贴板图片", detail, false);
+            }
+        };
+    let mut context = LauncherContext::image_handle(stage_token, None);
+    context.label = format!("剪贴板图片 · {size} 字节");
+    paste_success_update(
+        request_token,
+        context,
+        format!(
+            "已放入可移除标签（图片 · {size} 字节），选择命令后才会交给插件；按 Esc 或点击撤销可返回原输入。"
+        ),
+    )
 }
 
 /// 空上下文构造。
@@ -1730,8 +1884,13 @@ mod action_tests {
         assert!(live.take_host_actions().is_empty());
         assert!(!has_pending_shortcut_setup_requests());
 
+        let resources = ExplicitResources::new();
         let secret = "p21-secret-令牌";
-        let pasted = paste_result_update(7, Ok(Some(secret.to_owned())));
+        let pasted = paste_result_update(
+            7,
+            &resources,
+            Ok(Some(ClipboardHistoryContent::Text(secret.to_owned()))),
+        );
         let (context, feedback) = match &pasted {
             HostUiUpdate::PasteSucceeded {
                 token,
@@ -1748,7 +1907,11 @@ mod action_tests {
         assert!(!feedback.detail.as_deref().unwrap_or("").contains("令牌"));
 
         assert!(matches!(
-            paste_result_update(8, Ok(Some(String::new()))),
+            paste_result_update(
+                8,
+                &resources,
+                Ok(Some(ClipboardHistoryContent::Text(String::new())))
+            ),
             HostUiUpdate::PasteFailed {
                 token: 8,
                 feedback: ActionFeedback {
@@ -1760,7 +1923,11 @@ mod action_tests {
         ));
         let oversized = "x".repeat(MAX_LAUNCHER_CLIPBOARD_BYTES + 1);
         assert!(matches!(
-            paste_result_update(9, Ok(Some(oversized))),
+            paste_result_update(
+                9,
+                &resources,
+                Ok(Some(ClipboardHistoryContent::Text(oversized)))
+            ),
             HostUiUpdate::PasteFailed {
                 token: 9,
                 feedback: ActionFeedback {
@@ -1770,6 +1937,170 @@ mod action_tests {
                 }
             }
         ));
+
+        // 剪贴板图片只暂存在宿主内存并返回不透明令牌；标签/反馈不泄露原文件名路径或字节。
+        let image_update = paste_result_update(
+            10,
+            &resources,
+            Ok(Some(ClipboardHistoryContent::Image(
+                ClipboardHistoryImage {
+                    name: "secret-folder/令牌.png".to_owned(),
+                    mime: "image/png".to_owned(),
+                    bytes: vec![137, 80, 78, 71],
+                    width: Some(1),
+                    height: Some(1),
+                },
+            ))),
+        );
+        let (image_context, image_feedback) = match &image_update {
+            HostUiUpdate::PasteSucceeded {
+                token,
+                context,
+                feedback,
+            } if *token == 10 => (context, feedback),
+            other => panic!("图片粘贴应成功并携带令牌：{other:?}"),
+        };
+        assert_eq!(image_context.kind, runba_launcher_view::ContextKind::Image);
+        assert!(image_context.handle.is_some());
+        assert_eq!(image_context.label, "剪贴板图片 · 4 字节");
+        assert!(!image_context.label.contains("secret-folder"));
+        assert!(!image_context.label.contains("令牌"));
+        assert!(
+            !image_feedback
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("令牌")
+        );
+        assert_eq!(resources.staged_clipboard_count(), 1);
+        let issued = resources
+            .issue_launcher_context("dev.runba.p21.script", "1.0.0", 1, image_context)
+            .expect("选中动作时应签发图片句柄");
+        assert_eq!(issued.kind, ContextKind::Image);
+        let image_handle = issued.handle.expect("图片上下文必须包含句柄");
+        assert_eq!(
+            image_handle.origin,
+            runba_contracts::ResourceOrigin::Clipboard
+        );
+        assert!(resources.contains(image_handle.id.as_str()));
+
+        // 新的文本粘贴成功会回收旧图片暂存，但已经签发给插件的句柄仍可读取。
+        assert!(matches!(
+            paste_result_update(
+                11,
+                &resources,
+                Ok(Some(ClipboardHistoryContent::Text(
+                    "after-image".to_owned()
+                )))
+            ),
+            HostUiUpdate::PasteSucceeded { token: 11, .. }
+        ));
+        assert_eq!(resources.staged_clipboard_count(), 0);
+        assert!(resources.contains(image_handle.id.as_str()));
+
+        // 单文件与多文件粘贴使用纯文件名标签，完整路径只保留在上下文的宿主字段中。
+        let first = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let second = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+        let file_update = paste_result_update(
+            12,
+            &resources,
+            Ok(Some(ClipboardHistoryContent::Files(vec![ClipboardFile {
+                name: "Cargo.toml".to_owned(),
+                path: Some(first.clone()),
+                size_bytes: 1,
+            }]))),
+        );
+        let (file_context, file_feedback) = match &file_update {
+            HostUiUpdate::PasteSucceeded {
+                token,
+                context,
+                feedback,
+            } if *token == 12 => (context, feedback),
+            other => panic!("单文件粘贴应成功：{other:?}"),
+        };
+        assert_eq!(file_context.kind, runba_launcher_view::ContextKind::File);
+        assert_eq!(file_context.label, "Cargo.toml");
+        assert_eq!(
+            file_context.origin_paths,
+            vec![first.to_string_lossy().to_string()]
+        );
+        assert!(
+            !file_feedback
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("personal-projects")
+        );
+        let issued_file = resources
+            .issue_launcher_context("dev.runba.p21.script", "1.0.0", 1, file_context)
+            .expect("选中动作时应签发文件句柄");
+        assert_eq!(issued_file.kind, ContextKind::File);
+        let multi_update = paste_result_update(
+            13,
+            &resources,
+            Ok(Some(ClipboardHistoryContent::Files(vec![
+                ClipboardFile {
+                    name: "Cargo.toml".to_owned(),
+                    path: Some(first),
+                    size_bytes: 1,
+                },
+                ClipboardFile {
+                    name: "lib.rs".to_owned(),
+                    path: Some(second),
+                    size_bytes: 1,
+                },
+            ]))),
+        );
+        let (multi_context, multi_feedback) = match &multi_update {
+            HostUiUpdate::PasteSucceeded {
+                token,
+                context,
+                feedback,
+            } if *token == 13 => (context, feedback),
+            other => panic!("多文件粘贴应成功：{other:?}"),
+        };
+        assert_eq!(multi_context.kind, runba_launcher_view::ContextKind::Files);
+        assert_eq!(multi_context.label, "Cargo.toml 等 2 个文件");
+        assert_eq!(multi_context.origin_paths.len(), 2);
+        assert!(
+            !multi_feedback
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("personal-projects")
+        );
+        let issued_many = resources
+            .issue_launcher_context("dev.runba.p21.script", "1.0.0", 1, multi_context)
+            .expect("多文件上下文应签发多个句柄");
+        assert_eq!(issued_many.kind, ContextKind::Files);
+        assert_eq!(issued_many.handles.as_ref().map(Vec::len), Some(2));
+
+        // 无效文件路径和非法图片在进入上下文前拒绝，不创建暂存也不泄露路径。
+        let invalid_file = paste_result_update(
+            14,
+            &resources,
+            Ok(Some(ClipboardHistoryContent::Files(vec![ClipboardFile {
+                name: "rel.txt".to_owned(),
+                path: Some(PathBuf::from("relative.txt")),
+                size_bytes: 0,
+            }]))),
+        );
+        match invalid_file {
+            HostUiUpdate::PasteFailed {
+                token: 14,
+                feedback,
+            } => {
+                assert_eq!(feedback.title, "剪贴板文件列表无效");
+                assert!(
+                    !feedback
+                        .detail
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("relative.txt")
+                );
+            }
+            other => panic!("相对路径必须拒绝：{other:?}"),
+        }
 
         // 退出/恢复结束旧 UI 会话：已排队反馈立即清空，旧会话令牌与旧入口都不能再投递。
         let old_session = live

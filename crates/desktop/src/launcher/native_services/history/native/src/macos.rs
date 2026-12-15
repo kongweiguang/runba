@@ -17,7 +17,8 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSPasteboard;
 
 use crate::common::{
-    captured_files_from_paths, captured_rgba_from_pixels, is_sensitive_pasteboard_type,
+    SnapshotSource, capture_guarded_snapshot, captured_files_from_paths, captured_rgba_from_pixels,
+    is_sensitive_pasteboard_type,
 };
 use crate::types::{
     CapturedContent, InteractiveTarget, MonitorConfig, MonitorEvent, NativeClipboardEvent,
@@ -27,17 +28,7 @@ use crate::types::{
 /// 变更计数检查间隔；只在已授权监听期间运行，未变化时不读取剪贴板内容。
 const CHANGE_COUNT_INTERVAL: Duration = Duration::from_millis(500);
 
-/// 组装敏感事件占位；正文不进入宿主内存，由 P20h 服务直接丢弃。
-fn sensitive_event() -> NativeClipboardEvent {
-    NativeClipboardEvent {
-        content: None,
-        source_app: None,
-        sensitive: true,
-    }
-}
-
-/// 读取 macOS 粘贴板类型列表并判断敏感/临时格式；访问被系统拒绝时返回空列表，
-/// 调用方不会尝试绕过或重试读取正文。
+/// 读取 macOS 粘贴板类型列表；访问被系统拒绝时返回空列表，调用方不会绕过或重试提权。
 fn pasteboard_types(pasteboard: &NSPasteboard) -> Vec<String> {
     autoreleasepool(|_| {
         pasteboard
@@ -53,60 +44,134 @@ fn pasteboard_types(pasteboard: &NSPasteboard) -> Vec<String> {
     })
 }
 
-/// 在变更计数变化后读取一次受控快照；敏感类型、空内容或超限内容整体跳过。
+/// macOS 粘贴板快照源：以 `changeCount` 作为版本守卫，敏感类型检查与正文读取
+/// 前后都要求计数保持不变；同一应用更新或换应用都会递增计数，任何变化丢弃本次
+/// 快照并留给监听循环下一次计数变化捕获。
+struct MacSnapshotSource<'a> {
+    pasteboard: &'a NSPasteboard,
+    expected_change_count: i64,
+    start: Option<i64>,
+}
+
+impl<'a> MacSnapshotSource<'a> {
+    /// 绑定本次变更计数；构造不读取类型或正文。
+    fn new(pasteboard: &'a NSPasteboard, expected_change_count: i64) -> Self {
+        Self {
+            pasteboard,
+            expected_change_count,
+            start: None,
+        }
+    }
+
+    /// 读取当前变更计数并转换为稳定有符号整数用于比较。
+    fn change_count(pasteboard: &NSPasteboard) -> i64 {
+        pasteboard.changeCount() as i64
+    }
+
+    /// 复核当前计数仍等于本次捕获起点；变化或未开始均返回 false。
+    fn still_current(&self) -> bool {
+        self.start
+            .is_some_and(|start| Self::change_count(self.pasteboard) == start)
+    }
+}
+
+impl SnapshotSource for MacSnapshotSource<'_> {
+    type Version = i64;
+
+    /// 只接受监听线程记录的变更计数；读取前若系统计数已推进则保守丢弃。
+    fn version(&mut self) -> Option<i64> {
+        let current = Self::change_count(self.pasteboard);
+        if current != self.expected_change_count {
+            return None;
+        }
+        if self.start.is_none() {
+            self.start = Some(current);
+        }
+        Some(current)
+    }
+
+    /// 先核对计数再读取类型，读取后再次核对；变化或异常返回 Err 丢弃。
+    fn read_sensitive(&mut self) -> Result<bool, ()> {
+        if !self.still_current() {
+            return Err(());
+        }
+        let types = pasteboard_types(self.pasteboard);
+        if !self.still_current() {
+            return Err(());
+        }
+        Ok(types.iter().any(|name| is_sensitive_pasteboard_type(name)))
+    }
+
+    /// 按文件、文本、图片顺序读取正文，每个候选前后核对 changeCount，
+    /// 内容不一致或超限时整条跳过。
+    fn read_content(&mut self, config: &MonitorConfig) -> Option<CapturedContent> {
+        if !self.still_current() {
+            return None;
+        }
+        let mut clipboard = ArboardClipboard::new().ok()?;
+        match clipboard.get().file_list() {
+            Ok(paths) if !paths.is_empty() => {
+                if !self.still_current() {
+                    return None;
+                }
+                let files = captured_files_from_paths(paths, config)?;
+                if !self.still_current() {
+                    return None;
+                }
+                return Some(CapturedContent::Files(files));
+            }
+            Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
+            Err(_) => return None,
+        }
+        if !self.still_current() {
+            return None;
+        }
+        match clipboard.get_text() {
+            Ok(text) if !text.is_empty() => {
+                if !self.still_current() {
+                    return None;
+                }
+                if text.chars().count() > config.max_text_chars {
+                    return None;
+                }
+                return Some(CapturedContent::Text(text));
+            }
+            Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
+            Err(_) => return None,
+        }
+        if !self.still_current() {
+            return None;
+        }
+        match clipboard.get_image() {
+            Ok(image) => {
+                if !self.still_current() {
+                    return None;
+                }
+                let content = captured_rgba_from_pixels(
+                    image.width,
+                    image.height,
+                    image.bytes.into_owned(),
+                    config,
+                )?;
+                if !self.still_current() {
+                    return None;
+                }
+                Some(content)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+/// 在指定 changeCount 下读取一次受控快照；计数变化、敏感类型、空内容或超限内容
+/// 由通用版本守卫整体丢弃或返回无正文敏感占位。
 fn capture_clipboard_macos(
     pasteboard: &NSPasteboard,
     config: &MonitorConfig,
+    expected_change_count: i64,
 ) -> Option<NativeClipboardEvent> {
-    if pasteboard_types(pasteboard)
-        .iter()
-        .any(|name| is_sensitive_pasteboard_type(name))
-    {
-        return Some(sensitive_event());
-    }
-    let mut clipboard = ArboardClipboard::new().ok()?;
-    match clipboard.get().file_list() {
-        Ok(paths) if !paths.is_empty() => {
-            let files = captured_files_from_paths(paths, config)?;
-            return Some(NativeClipboardEvent {
-                content: Some(CapturedContent::Files(files)),
-                source_app: None,
-                sensitive: false,
-            });
-        }
-        Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
-        Err(_) => return None,
-    }
-    match clipboard.get_text() {
-        Ok(text) if !text.is_empty() => {
-            if text.chars().count() > config.max_text_chars {
-                return None;
-            }
-            return Some(NativeClipboardEvent {
-                content: Some(CapturedContent::Text(text)),
-                source_app: None,
-                sensitive: false,
-            });
-        }
-        Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
-        Err(_) => return None,
-    }
-    match clipboard.get_image() {
-        Ok(image) => {
-            let content = captured_rgba_from_pixels(
-                image.width,
-                image.height,
-                image.bytes.into_owned(),
-                config,
-            )?;
-            Some(NativeClipboardEvent {
-                content: Some(content),
-                source_app: None,
-                sensitive: false,
-            })
-        }
-        Err(_) => None,
-    }
+    let mut source = MacSnapshotSource::new(pasteboard, expected_change_count);
+    capture_guarded_snapshot(&mut source, config)
 }
 
 /// 正在运行的 macOS 监听线程；停止条件变量通知线程立即结束，不留下轮询任务。
@@ -207,7 +272,7 @@ fn monitor_thread(
     ready: mpsc::Sender<Result<(), NativeError>>,
 ) {
     let pasteboard = NSPasteboard::generalPasteboard();
-    let mut last_change_count = pasteboard.changeCount();
+    let mut last_change_count = MacSnapshotSource::change_count(&pasteboard);
     let _ = ready.send(Ok(()));
     loop {
         let stopped = {
@@ -224,12 +289,14 @@ fn monitor_thread(
         if stopped {
             break;
         }
-        let current = pasteboard.changeCount();
+        let current = MacSnapshotSource::change_count(&pasteboard);
         if current == last_change_count {
             continue;
         }
+        // 先记录本次触发计数：若捕获期间计数再次推进，下一次循环会看到新计数并
+        // 触发新捕获，不会丢失事件；稳定但空的内容则不会反复重试。
         last_change_count = current;
-        if let Some(event) = capture_clipboard_macos(&pasteboard, &config) {
+        if let Some(event) = capture_clipboard_macos(&pasteboard, &config, current) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 callback(MonitorEvent::Clipboard(event));
             }));
@@ -274,5 +341,58 @@ mod tests {
         };
         assert!(!validate_interactive_target(target));
         assert!(send_paste_to(target).is_err());
+    }
+
+    /// 确定性验证 changeCount 守卫：版本变化时通用快照器丢弃旧内容，
+    /// 相同计数稳定时才接受敏感占位或正文（不访问真实粘贴板）。
+    #[test]
+    fn change_count_guard_rejects_version_race() {
+        struct CountSource {
+            count: i64,
+            sensitive: bool,
+            content: Option<CapturedContent>,
+            change_on_sensitive: bool,
+            started: bool,
+        }
+        impl SnapshotSource for CountSource {
+            type Version = i64;
+            /// 返回当前计数，模拟 changeCount 查询。
+            fn version(&mut self) -> Option<i64> {
+                Some(self.count)
+            }
+            /// 可选在元数据读取期间推进 changeCount。
+            fn read_sensitive(&mut self) -> Result<bool, ()> {
+                let value = self.sensitive;
+                if self.change_on_sensitive && !self.started {
+                    self.started = true;
+                    self.count += 1;
+                    self.sensitive = true;
+                }
+                Ok(value)
+            }
+            /// 返回测试正文。
+            fn read_content(&mut self, _config: &MonitorConfig) -> Option<CapturedContent> {
+                self.content.clone()
+            }
+        }
+        let config = MonitorConfig::default();
+        let mut source = CountSource {
+            count: 5,
+            sensitive: false,
+            content: Some(CapturedContent::Text("normal".to_owned())),
+            change_on_sensitive: true,
+            started: false,
+        };
+        assert!(capture_guarded_snapshot(&mut source, &config).is_none());
+        let mut source = CountSource {
+            count: 5,
+            sensitive: true,
+            content: Some(CapturedContent::Text("secret".to_owned())),
+            change_on_sensitive: false,
+            started: false,
+        };
+        let event = capture_guarded_snapshot(&mut source, &config).expect("稳定敏感快照");
+        assert!(event.sensitive);
+        assert!(event.content.is_none());
     }
 }

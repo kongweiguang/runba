@@ -186,6 +186,12 @@ fn install_demo_host(cx: &mut App, view: &Entity<LauncherView>) -> Subscription 
                     item.title
                 );
             }
+            LauncherEvent::SetAlias { item_id, alias } => {
+                println!("[demo] 设置别名：{item_id} -> {alias:?}");
+            }
+            LauncherEvent::ReorderPinned { ordered_ids } => {
+                println!("[demo] 固定项重排：{ordered_ids:?}");
+            }
             LauncherEvent::RemoveRecent { item_id } => {
                 println!("[demo] 已从最近使用移除：{item_id}");
             }

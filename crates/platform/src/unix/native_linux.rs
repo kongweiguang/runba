@@ -419,14 +419,14 @@ impl X11Hotkey {
             spec.clone(),
             X11HotkeyAction::Toggle,
         )?;
-        if let Some(old) = self.global.take() {
-            if let Err(error) = Self::ungrab_binding(&self.connection, self.root, &old) {
-                let _ = Self::ungrab_binding(&self.connection, self.root, &new_binding);
-                self.global = Some(old);
-                return Err(X11RegisterError::Unavailable(format!(
-                    "无法释放旧快捷键，已保留原快捷键：{error}"
-                )));
-            }
+        if let Some(old) = self.global.take()
+            && let Err(error) = Self::ungrab_binding(&self.connection, self.root, &old)
+        {
+            let _ = Self::ungrab_binding(&self.connection, self.root, &new_binding);
+            self.global = Some(old);
+            return Err(X11RegisterError::Unavailable(format!(
+                "无法释放旧快捷键，已保留原快捷键：{error}"
+            )));
         }
         self.global = Some(new_binding);
         let _ = self.connection.flush();
