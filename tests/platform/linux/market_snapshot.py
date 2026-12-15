@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import zipfile
 
+EXPECTED_SEQUENCE = 2
 EXPECTED_IDS = {
     "runba.calculator",
     "runba.clipboard",
@@ -94,7 +95,7 @@ def locate_snapshot_root(extracted: Path) -> Path:
     raise RuntimeError("解包目录中未找到唯一测试市场根")
 
 
-# 校验签名目录与六款原始包：P03 schema/sequence、六个原 ID、P24k6 artifacts 布局与摘要。
+# 序号 1 已被旧试用版缓存。核对新快照中每款插件自己的清单，避免把套件版本当成包版本。
 def validate_snapshot(root: Path) -> dict:
     catalog_path = require_regular_file(root, "catalog.json")
     signature_path = require_regular_file(root, "catalog.json.minisig")
@@ -104,7 +105,7 @@ def validate_snapshot(root: Path) -> dict:
         raise RuntimeError("测试市场缺少普通 artifacts 目录")
     catalog_bytes = catalog_path.read_bytes()
     catalog = json.loads(catalog_bytes.decode("utf-8"))
-    if catalog.get("schemaVersion") != 1 or catalog.get("sequence") != 1:
+    if catalog.get("schemaVersion") != 1 or catalog.get("sequence") != EXPECTED_SEQUENCE:
         raise RuntimeError(
             f"目录基本信息不符：schema={catalog.get('schemaVersion')} sequence={catalog.get('sequence')}"
         )
@@ -126,10 +127,11 @@ def validate_snapshot(root: Path) -> dict:
         if len(versions) != 1:
             raise RuntimeError(f"{plugin_id} 应只有一个目录版本")
         version = versions[0]
-        if version.get("version") != "1.0.0":
-            raise RuntimeError(f"{plugin_id} 版本不是 1.0.0")
+        package_version = version["version"]
         download = version.get("download", {})
-        filename = f"{plugin_id}-1.0.0.runba"
+        filename = f"{plugin_id}-{package_version}.runba"
+        if "/" in filename or "\\" in filename or ":" in filename:
+            raise RuntimeError(f"{plugin_id} 版本包含路径分隔符")
         expected_url = f"https://cdn.runba.test/packages/{filename}"
         if download.get("url") != expected_url:
             raise RuntimeError(f"{plugin_id} 下载 URL 不符合测试快照约定")
@@ -138,17 +140,21 @@ def validate_snapshot(root: Path) -> dict:
         actual_sha = sha256_bytes(data)
         if download.get("size") != len(data) or download.get("sha256") != actual_sha:
             raise RuntimeError(f"{plugin_id} 包大小或 SHA-256 与目录不一致")
+        with zipfile.ZipFile(artifact) as package:
+            manifest = json.loads(package.read("plugin.json"))
+        if manifest.get("id") != plugin_id or manifest.get("version") != package_version:
+            raise RuntimeError(f"{plugin_id} 包内版本或 ID 与目录不一致")
         expected = expected_by_id.get(plugin_id)
         if expected is not None:
             if (
-                expected.get("version") != "1.0.0"
+                expected.get("version") != package_version
                 or expected.get("sha256") != actual_sha
                 or expected.get("size") != len(data)
                 or expected.get("artifact") != f"artifacts/{filename}"
             ):
                 raise RuntimeError(f"{plugin_id} 与 expected.json 不一致")
         packages[plugin_id] = {
-            "version": "1.0.0",
+            "version": package_version,
             "size": len(data),
             "sha256": actual_sha,
             "artifact": f"artifacts/{filename}",
@@ -175,7 +181,7 @@ def validate_snapshot(root: Path) -> dict:
     digest = directory_digest(root)
     return {
         "root": str(root.resolve()),
-        "sequence": 1,
+        "sequence": catalog["sequence"],
         "keyIdHex": key_id_hex,
         "pluginOrder": [plugin["id"] for plugin in plugins],
         "packages": packages,
@@ -188,7 +194,7 @@ def validate_snapshot(root: Path) -> dict:
 
 
 # 核对离线测试市场 ZIP 内嵌六包与插件仓最新 dist/artifacts 六包逐字节一致，
-# 避免旧六包或旧 ZIP 被误当作 P25f3 最新产物验收。
+# 旧产物可能保留在同一目录，按 ZIP 中每个原 ID 的唯一包与同名构建产物比对。
 def verify_zip_matches_artifacts(zip_path: Path, artifacts_dir: Path) -> dict:
     if not zip_path.is_file():
         raise RuntimeError(f"测试市场 ZIP 不存在：{zip_path.name}")
@@ -196,12 +202,19 @@ def verify_zip_matches_artifacts(zip_path: Path, artifacts_dir: Path) -> dict:
         raise RuntimeError(f"插件产物目录不存在：{artifacts_dir.name}")
     packages = {}
     with zipfile.ZipFile(zip_path) as archive:
-        names = {info.filename for info in archive.infolist() if not info.is_dir()}
+        names = [info.filename for info in archive.infolist() if not info.is_dir()]
+        catalogs = [name for name in names if Path(name).name == "catalog.json"]
+        if len(catalogs) != 1 or json.loads(archive.read(catalogs[0])).get("sequence") != EXPECTED_SEQUENCE:
+            raise RuntimeError("ZIP 缺少本次试用市场目录或序号不符")
         for plugin_id in sorted(EXPECTED_IDS):
-            filename = f"{plugin_id}-1.0.0.runba"
-            candidates = [name for name in names if name.endswith(f"artifacts/{filename}")]
+            candidates = [
+                name for name in names
+                if Path(name).parent.name == "artifacts"
+                and Path(name).name.startswith(f"{plugin_id}-") and name.endswith(".runba")
+            ]
             if len(candidates) != 1:
                 raise RuntimeError(f"ZIP 中 {plugin_id} 内嵌包条目数量不符：{candidates}")
+            filename = Path(candidates[0]).name
             zip_bytes = archive.read(candidates[0])
             artifact_path = artifacts_dir / filename
             if not artifact_path.is_file():
@@ -209,9 +222,13 @@ def verify_zip_matches_artifacts(zip_path: Path, artifacts_dir: Path) -> dict:
             artifact_bytes = artifact_path.read_bytes()
             if zip_bytes != artifact_bytes:
                 raise RuntimeError(f"ZIP 内嵌 {plugin_id} 包与最新 dist/artifacts 不一致")
+            with zipfile.ZipFile(artifact_path) as package:
+                manifest = json.loads(package.read("plugin.json"))
+            if manifest.get("id") != plugin_id or filename != f"{plugin_id}-{manifest['version']}.runba":
+                raise RuntimeError(f"{filename} 与原始包清单不符")
             digest = sha256_bytes(artifact_bytes)
             packages[plugin_id] = {
-                "version": "1.0.0",
+                "version": manifest["version"],
                 "size": len(artifact_bytes),
                 "sha256": digest,
                 "matchesDistArtifact": True,
@@ -224,7 +241,7 @@ def verify_zip_matches_artifacts(zip_path: Path, artifacts_dir: Path) -> dict:
     }
 
 
-# 核对插件中心 P24k6 缓存：根 state 原子指向 cacheGeneration 且该代三件完整一致。
+# 按已验证快照检查当前缓存代，避免重启后仍读取前一代目录。
 def check_cache(isolated_root: str, snapshot_root: str) -> dict:
     info = validate_snapshot(Path(snapshot_root))
     cache_dir = Path(isolated_root) / "runba-test" / "cache" / "plugin-center"
@@ -232,7 +249,7 @@ def check_cache(isolated_root: str, snapshot_root: str) -> dict:
     root_signature = require_regular_file(cache_dir, "catalog.json.minisig")
     state_path = require_regular_file(cache_dir, "state.json")
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    if state.get("lastSequence") != 1:
+    if state.get("lastSequence") != info["sequence"]:
         raise RuntimeError(f"缓存序号不符：{state.get('lastSequence')}")
     if state.get("lastDigest") != info["catalogSha256"]:
         raise RuntimeError("缓存 lastDigest 与快照目录摘要不一致")
@@ -241,7 +258,7 @@ def check_cache(isolated_root: str, snapshot_root: str) -> dict:
     if state.get("keyIdHex") != "D5BE4E41EF38FB79":
         raise RuntimeError(f"缓存 keyIdHex 不符：{state.get('keyIdHex')}")
     generation = state.get("cacheGeneration")
-    if not isinstance(generation, str) or not generation.startswith("seq-1-"):
+    if not isinstance(generation, str) or not generation.startswith(f"seq-{info['sequence']}-"):
         raise RuntimeError(f"缓存 cacheGeneration 缺失或格式不符：{generation!r}")
     generation_dir = cache_dir / "generations" / generation
     if not generation_dir.is_dir() or generation_dir.is_symlink():
@@ -267,7 +284,7 @@ def check_cache(isolated_root: str, snapshot_root: str) -> dict:
 
 
 # 核对真实产品从隔离测试市场安装后的注册表：六个原 ID、active、market-test、official=false、
-# 包摘要/大小/目录与缓存摘要匹配，并确认隔离根未产生 runba-production 或符号链接逃逸。
+# 逐包核对当前目录版本与注册表，防止旧包仍 active 时误判升级成功。
 def check_install(isolated_root: str, snapshot_root: str) -> dict:
     info = validate_snapshot(Path(snapshot_root))
     isolated = Path(isolated_root)
@@ -280,9 +297,9 @@ def check_install(isolated_root: str, snapshot_root: str) -> dict:
     for plugin_id in sorted(EXPECTED_IDS):
         record = plugins[plugin_id]
         expected = info["packages"][plugin_id]
-        if record.get("version") != "1.0.0" or record.get("state") != "active":
+        if record.get("version") != expected["version"] or record.get("state") != "active":
             raise RuntimeError(
-                f"{plugin_id} 未处于 active 1.0.0：{record.get('state')}/{record.get('version')}"
+                f"{plugin_id} 未处于 active {expected['version']}：{record.get('state')}/{record.get('version')}"
             )
         source = record.get("source", {})
         if source.get("kind") != "market-test" or source.get("official") is not False:
@@ -291,12 +308,12 @@ def check_install(isolated_root: str, snapshot_root: str) -> dict:
             )
         if source.get("publisher_id") != "runba":
             raise RuntimeError(f"{plugin_id} publisher_id 不符：{source.get('publisher_id')}")
-        if source.get("catalog_sequence") != 1 or source.get("catalog_digest") != info["catalogSha256"]:
+        if source.get("catalog_sequence") != info["sequence"] or source.get("catalog_digest") != info["catalogSha256"]:
             raise RuntimeError(f"{plugin_id} 目录来源摘要/序号不符")
         if record.get("package_sha256") != expected["sha256"] or record.get("package_size") != expected["size"]:
             raise RuntimeError(f"{plugin_id} 安装包摘要/大小与市场目录不一致")
         manifest = record.get("manifest", {})
-        if manifest.get("id") != plugin_id or manifest.get("version") != "1.0.0":
+        if manifest.get("id") != plugin_id or manifest.get("version") != expected["version"]:
             raise RuntimeError(f"{plugin_id} 清单身份不符")
         install_dir = record.get("install_dir", "")
         if not isinstance(install_dir, str) or not install_dir.startswith(plugin_id + "/versions/"):
@@ -308,14 +325,15 @@ def check_install(isolated_root: str, snapshot_root: str) -> dict:
             raise RuntimeError(f"{plugin_id} 安装目录缺少 plugin.json")
     if list(isolated.rglob("runba-production")):
         raise RuntimeError("隔离根出现 runba-production 目录")
+    versions = {pkg["version"] for pkg in info["packages"].values()}
     return {
         "pluginCount": len(plugins),
         "ids": sorted(plugins),
-        "version": "1.0.0",
+        "version": next(iter(versions)) if len(versions) == 1 else "mixed",
         "activeCount": len(plugins),
         "sourceKinds": ["market-test"],
         "officialFalseCount": len(plugins),
-        "catalogSequence": 1,
+        "catalogSequence": info["sequence"],
         "catalogDigest": info["catalogSha256"],
         "packageHashesMatch": True,
         "installDirsExist": True,

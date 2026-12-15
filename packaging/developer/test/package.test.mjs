@@ -4,12 +4,14 @@
 //! 无关文件；发生前置失败时不得清空/误删既有输出目录。
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   OWNED_OUTPUT_FILES,
+  assertPreviewCatalogCompatible,
   replaceGeneratedFiles,
   runPackaging,
 } from "../package.mjs";
@@ -50,6 +52,73 @@ function listRelative(root, rel = "") {
   }
   return out.sort();
 }
+
+/** 用原始目录字节模拟验签后得到的序号与摘要，避免 JSON 重序列化掩盖字节差异。 */
+function verifiedCatalog(bytes) {
+  return {
+    sequence: JSON.parse(bytes.toString("utf8")).sequence,
+    catalogSha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+}
+
+/** 首发和序号 1 升级均可打包；同序号必须允许原始目录不变的重打。 */
+test("试用目录基线缺失、序号递增及同字节重打允许通过", () => {
+  const tempRoot = makeTempRoot();
+  try {
+    const preview = path.join(tempRoot, "catalog.json");
+    const first = Buffer.from('{"schemaVersion":1,"sequence":1,"plugins":[]}\n');
+    const next = Buffer.from('{"schemaVersion":1,"sequence":2,"plugins":[]}\n');
+    assert.doesNotThrow(() => assertPreviewCatalogCompatible(verifiedCatalog(next), preview));
+    fs.writeFileSync(preview, first);
+    assert.doesNotThrow(() => assertPreviewCatalogCompatible(verifiedCatalog(next), preview));
+    fs.writeFileSync(preview, next);
+    assert.doesNotThrow(() => assertPreviewCatalogCompatible(verifiedCatalog(next), preview));
+    assert.deepEqual(fs.readFileSync(preview), next, "比较过程不应修改已分发目录");
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+/** 即使 JSON 语义相同，待签名的目录字节变化也会让客户端拒绝同序号目录。 */
+test("试用目录拒绝降序和同序号不同原始字节，并保留基线", () => {
+  const tempRoot = makeTempRoot();
+  try {
+    const preview = path.join(tempRoot, "catalog.json");
+    const published = Buffer.from('{"schemaVersion":1,"sequence":2,"plugins":[]}\n');
+    const sameSequence = Buffer.from('{"schemaVersion": 1, "sequence": 2, "plugins": []}\n');
+    const older = Buffer.from('{"schemaVersion":1,"sequence":1,"plugins":[]}\n');
+    fs.writeFileSync(preview, published);
+    assert.throws(() => assertPreviewCatalogCompatible(verifiedCatalog(sameSequence), preview), /相同但摘要不同/u);
+    assert.throws(() => assertPreviewCatalogCompatible(verifiedCatalog(older), preview), /拒绝回退/u);
+    assert.deepEqual(fs.readFileSync(preview), published);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+/** 重新检查基线时必须发现构建期间的新目录或损坏，避免把异常当作首次交付。 */
+test("试用目录变化或损坏时再次检查失败关闭", () => {
+  const tempRoot = makeTempRoot();
+  try {
+    const preview = path.join(tempRoot, "catalog.json");
+    const current = verifiedCatalog(Buffer.from('{"schemaVersion":1,"sequence":2,"plugins":[]}'));
+    fs.writeFileSync(preview, '{"schemaVersion":1,"sequence":1,"plugins":[]}');
+    assert.doesNotThrow(() => assertPreviewCatalogCompatible(current, preview));
+    fs.writeFileSync(preview, '{"schemaVersion":1,"sequence":2,"plugins":["changed"]}');
+    assert.throws(() => assertPreviewCatalogCompatible(current, preview), /相同但摘要不同/u);
+    for (const invalid of ["{", "null", "[]", '{"schemaVersion":1,"sequence":0}', '{"schemaVersion":1,"sequence":1.5}', '{"schemaVersion":2,"sequence":2}']) {
+      fs.writeFileSync(preview, invalid);
+      assert.throws(() => assertPreviewCatalogCompatible(current, preview), /已分发的试用目录/u);
+      assert.equal(fs.readFileSync(preview, "utf8"), invalid);
+    }
+    fs.rmSync(preview);
+    fs.mkdirSync(preview);
+    assert.throws(() => assertPreviewCatalogCompatible(current, preview), /无法读取已分发的试用目录/u);
+    assert.ok(fs.statSync(preview).isDirectory());
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
 
 test("replaceGeneratedFiles 成功时只替换自有文件并保留无关文件", () => {
   const tempRoot = makeTempRoot();

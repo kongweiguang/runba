@@ -22,11 +22,12 @@ const PLUGINS_ROOT = path.resolve(REPO_ROOT, "..", "runba-plugins");
 const PLUGIN_ARTIFACTS = path.join(PLUGINS_ROOT, "dist", "artifacts");
 const MARKET_REPORT = path.join(PLUGINS_ROOT, "dist", "reports", "official-market");
 const OUT_ROOT = path.join(REPO_ROOT, "dist", "developer");
+const PREVIEW_CATALOG = path.join(REPO_ROOT, "dist", "preview", "market", "catalog.json");
 const KIT_SOURCE_FILES = path.join(HERE, "kit-files");
 const MARKET_SOURCE_FILES = path.join(HERE, "market-files");
 
 const KIT_VERSION = "1.0.0";
-const PACKAGE_VERSION = "1.0.0";
+const SDK_PACKAGE_VERSION = "1.0.0";
 const KIT_NAME = "runba-developer-kit";
 const KIT_PREFIX = `${KIT_NAME}-${KIT_VERSION}`;
 const MARKET_NAME = "runba-offline-test-market";
@@ -573,9 +574,54 @@ function verifyCatalogSignatureMaterial(catalogBytes, signatureText, publicKeyTe
 }
 
 /**
+ * 已分发的试用目录可能被客户端缓存：序号必须递增，同序号只允许原始目录字节完全一致。
+ * 找不到旧目录视为首次交付；存在但无法读取或解析时失败关闭，避免丢失防回退依据。
+ * 候选序号和摘要必须来自已验签的 sourceInfo，不从未校验的输入自行推断。
+ */
+export function assertPreviewCatalogCompatible(sourceInfo, previewCatalogPath = PREVIEW_CATALOG) {
+  ensure(Number.isSafeInteger(sourceInfo.sequence) && sourceInfo.sequence >= 1, "候选测试市场序号非法");
+  ensure(/^[0-9a-f]{64}$/u.test(sourceInfo.catalogSha256), "候选测试市场摘要非法");
+
+  let previousBytes;
+  try {
+    previousBytes = fs.readFileSync(previewCatalogPath);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      // 悬空链接本身仍然存在，不能将损坏的已分发路径误判为首次交付。
+      try {
+        fs.lstatSync(previewCatalogPath);
+      } catch (statError) {
+        if (statError.code === "ENOENT") return;
+        throw statError;
+      }
+    }
+    throw new Error(`无法读取已分发的试用目录 ${previewCatalogPath}：${error.message}`);
+  }
+  let previous;
+  try {
+    previous = JSON.parse(previousBytes.toString("utf8"));
+  } catch {
+    throw new Error(`已分发的试用目录不是合法 JSON：${previewCatalogPath}`);
+  }
+  ensure(
+    previous !== null && typeof previous === "object" && !Array.isArray(previous) &&
+      previous.schemaVersion === 1 && Number.isSafeInteger(previous.sequence) && previous.sequence >= 1,
+    `已分发的试用目录版本或序号非法：${previewCatalogPath}`,
+  );
+  ensure(
+    sourceInfo.sequence >= previous.sequence,
+    `测试市场序号 ${sourceInfo.sequence} 低于已分发序号 ${previous.sequence}，拒绝回退`,
+  );
+  ensure(
+    sourceInfo.sequence !== previous.sequence || sourceInfo.catalogSha256 === sha256(previousBytes),
+    `测试市场序号 ${sourceInfo.sequence} 与已分发目录相同但摘要不同，请递增序号`,
+  );
+}
+
+/**
  * 读取原始官方插件产物与已签名测试市场报告并逐项交叉核对：签名、目录顺序/六包集合、
  * 目录下载摘要与大小、实际产物字节摘要、包内 plugin.json 的 ID/版本/运行时/权限/命令。
- * 校验通过后只返回内存字节与元数据，供后续原样复制进离线市场包。
+ * 新旧产物可以共存，按各自源码清单选包，避免旧报告与旧包相互吻合却无法升级。
  */
 function verifyMarketSource() {
   const catalogPath = path.join(MARKET_REPORT, "catalog.json");
@@ -590,6 +636,7 @@ function verifyMarketSource() {
   const publicKeyText = readText(publicKeyPath);
   const expected = readJson(expectedPath);
   const checked = verifyCatalogSignatureMaterial(catalogBytes, signatureText, publicKeyText);
+  ensure(checked.sequence >= 2, "试用市场已有序号 1 缓存，请重新生成递增的签名快照");
   ensure(expected.schemaVersion === 1, "expected.json schemaVersion 必须为 1");
   ensure(expected.sequence === checked.sequence, "expected.json sequence 与签名目录不一致");
   ensure(expected.catalogSha256 === checked.catalogSha256, "expected.json catalogSha256 不一致");
@@ -618,8 +665,13 @@ function verifyMarketSource() {
   for (const expectedPlugin of expected.plugins) {
     const catalogPlugin = catalogById.get(expectedPlugin.id);
     ensure(catalogPlugin !== undefined, `目录缺少插件 ${expectedPlugin.id}`);
-    const version = catalogPlugin.versions?.find((item) => item.version === expectedPlugin.version);
-    ensure(version !== undefined, `目录缺少 ${expectedPlugin.id}@${expectedPlugin.version}`);
+    const name = expectedPlugin.id.slice("runba.".length);
+    const source = readJson(path.join(PLUGINS_ROOT, "plugins", name, "plugin.json"));
+    ensure(source.id === expectedPlugin.id && source.version === expectedPlugin.version,
+      `${expectedPlugin.id} 源清单与市场报告不一致，请重新打包并生成测试快照`);
+    const version = catalogPlugin.versions?.[0];
+    ensure(version?.version === source.version && typeof source.version === "string",
+      `签名目录最新版本与源清单不一致：${source.id}@${source.version}`);
     ensure(version.runtime === expectedPlugin.runtime, `${expectedPlugin.id} 运行时不一致`);
     const catalogPermissions = [...version.permissions].sort(comparePaths);
     const expectedPermissions = [...expectedPlugin.permissions].sort(comparePaths);
@@ -627,7 +679,9 @@ function verifyMarketSource() {
       JSON.stringify(catalogPermissions) === JSON.stringify(expectedPermissions),
       `${expectedPlugin.id} 目录权限与 expected.json 不一致`,
     );
-    const artifactName = `${expectedPlugin.id}-${expectedPlugin.version}.runba`;
+    const artifactName = `${source.id}-${source.version}.runba`;
+    validateZipPath(artifactName);
+    ensure(!artifactName.includes("/"), "插件版本不能包含路径分隔符");
     ensure(expectedPlugin.artifact === `packages/${artifactName}`, `${expectedPlugin.id} artifact 路径不符`);
     ensure(version.download?.size === expectedPlugin.size, `${expectedPlugin.id} 目录大小不一致`);
     ensure(version.download?.sha256 === expectedPlugin.sha256, `${expectedPlugin.id} 目录摘要不一致`);
@@ -780,7 +834,7 @@ child.on("exit", (code, signal) => {
   );
 }
 
-/** 组装离线开发套件暂存目录：只按白名单复制已构建产品、模板、示例、Skill 与简明文档。 */
+/** 套件只收录白名单内容，SDK 各包按工具链版本校验，独立发布的插件不参与此约束。 */
 function buildKitStaging(workRoot) {
   const kitDir = path.join(workRoot, KIT_PREFIX);
   ensureDir(kitDir);
@@ -891,7 +945,7 @@ function buildKitStaging(workRoot) {
   const packages = {};
   for (const [expectedName, manifest] of Object.entries(manifests)) {
     ensure(manifest.name === expectedName, `分发清单名称不符：${manifest.name} != ${expectedName}`);
-    ensure(manifest.version === PACKAGE_VERSION, `${expectedName} 版本必须为 ${PACKAGE_VERSION}，实际 ${manifest.version}`);
+    ensure(manifest.version === SDK_PACKAGE_VERSION, `${expectedName} 版本必须为 ${SDK_PACKAGE_VERSION}，实际 ${manifest.version}`);
     packages[expectedName] = manifest.version;
   }
 
@@ -1123,7 +1177,7 @@ console.log(JSON.stringify({ contracts: true, sdk: true, uiTheme: true }));
 
 /**
  * 验证解包后的测试市场：重新独立验签、核对 P24k 隔离快照 artifacts/ 布局、六包字节
- * 摘要与 CLI inspect 报告，并确认检查前后包字节不变；只读，不安装到正式或用户环境。
+ * 摘要与 CLI inspect 报告。外层版本沿用套件，内部序号与原包版本须与签名目录相符。
  */
 function verifyMarketDirectory(marketDir, cliPath, env) {
   assertPayloadClean(marketDir, "解包后的离线测试市场", { allowRunba: true });
@@ -1135,6 +1189,7 @@ function verifyMarketDirectory(marketDir, cliPath, env) {
   const expected = readJson(path.join(marketDir, "expected.json"));
   const metadata = readJson(path.join(marketDir, "test-market.json"));
   const checked = verifyCatalogSignatureMaterial(catalogBytes, signatureText, publicKeyText);
+  ensure(metadata.version === KIT_VERSION && expected.sequence === checked.sequence, "离线市场套件版本或快照序号不符");
   ensure(metadata.testOnly === true && metadata.official === false, "离线市场元数据必须标记 testOnly=true/official=false");
   ensure(metadata.sequence === checked.sequence && metadata.catalogSha256 === checked.catalogSha256, "离线市场元数据与签名目录不一致");
   ensure(metadata.signatureSha256 === sha256(Buffer.from(signatureText, "utf8")), "离线市场签名摘要不一致");
@@ -1231,8 +1286,8 @@ function verifyMarketDirectory(marketDir, cliPath, env) {
   };
 }
 
-/** 验证解包后的单个模板工程：创建→检查→测试→开发一次→打包→静态检查，并可验证缺宿主错误。 */
-function verifyTemplate(cliPath, createPath, verifyRoot, env, templateName) {
+/** 脚手架应保留模板自身的插件版本，后续打包和回读以新工程清单为准。 */
+function verifyTemplate(cliPath, createPath, verifyRoot, env, templateName, templateVersion) {
   const projectId = `dev.p24d.${templateName}`;
   const projectDir = path.join(verifyRoot, "projects", `demo-${templateName}`);
   const createRun = expectOk(
@@ -1256,7 +1311,7 @@ function verifyTemplate(cliPath, createPath, verifyRoot, env, templateName) {
   const manifest = readJson(path.join(projectDir, "plugin.json"));
   ensure(
     manifest.id === projectId &&
-      manifest.version === PACKAGE_VERSION &&
+      manifest.version === templateVersion &&
       manifest.runtime === templateName,
     `${templateName} 生成清单不符`,
   );
@@ -1326,7 +1381,7 @@ function verifyTemplate(cliPath, createPath, verifyRoot, env, templateName) {
   const packReport = parseJsonReport(`pack ${templateName}`, packRun.stdout);
   ensure(packReport.ok === true && packReport.command === "pack", `pack ${templateName} 报告不符`);
   const packagePath = path.resolve(packReport.file);
-  const expectedFileName = `${projectId}-${PACKAGE_VERSION}.runba`;
+  const expectedFileName = `${projectId}-${manifest.version}.runba`;
   ensure(path.basename(packagePath) === expectedFileName, `pack ${templateName} 输出文件名不符：${packagePath}`);
   ensure(fs.existsSync(packagePath), `pack ${templateName} 未生成包文件`);
   const packageBytes = fs.readFileSync(packagePath);
@@ -1357,7 +1412,7 @@ function verifyTemplate(cliPath, createPath, verifyRoot, env, templateName) {
   const inspectReport = parseJsonReport(`inspect ${templateName}`, inspectRun.stdout);
   ensure(inspectReport.kind === "package", `inspect ${templateName} 未识别为包`);
   ensure(inspectReport.sha256 === packReport.sha256 && inspectReport.size === packReport.size, `inspect ${templateName} 摘要不一致`);
-  ensure(inspectReport.manifest.id === projectId && inspectReport.manifest.version === PACKAGE_VERSION, `inspect ${templateName} 清单不一致`);
+  ensure(inspectReport.manifest.id === projectId && inspectReport.manifest.version === manifest.version, `inspect ${templateName} 清单不一致`);
   ensure(inspectReport.manifest.runtime === templateName, `inspect ${templateName} 运行时不一致`);
 
   let missingHostError = null;
@@ -1394,7 +1449,7 @@ function verifyTemplate(cliPath, createPath, verifyRoot, env, templateName) {
   return {
     name: templateName,
     pluginId: projectId,
-    version: PACKAGE_VERSION,
+    version: manifest.version,
     create: true,
     check: true,
     checkDidNotWriteDist: true,
@@ -1449,7 +1504,7 @@ function verifyExamples(kitRoot, cliPath, verifyRoot, env, nshInfo) {
   return results;
 }
 
-/** 验证套件启动器版本与 Windows .cmd/PATH 集成，确保文档里的调用方式实际可用。 */
+/** 启动器和直接调用的 CLI 必须回报同一 SDK 版本，避免插件单独升级影响工具链校验。 */
 function verifyLaunchers(kitRoot, verifyRoot, env) {
   const binDir = path.join(kitRoot, "bin");
   const runbaVersion = expectOk(
@@ -1458,7 +1513,7 @@ function verifyLaunchers(kitRoot, verifyRoot, env) {
     [path.join(binDir, "runba.mjs"), "--version"],
     { cwd: verifyRoot, env },
   ).stdout.trim();
-  ensure(runbaVersion === `runba ${PACKAGE_VERSION}`, `套件 runba 启动器版本不符：${runbaVersion}`);
+  ensure(runbaVersion === `runba ${SDK_PACKAGE_VERSION}`, `套件 runba 启动器版本不符：${runbaVersion}`);
   const createVersion = expectOk(
     "套件 create 启动器版本",
     process.execPath,
@@ -1466,7 +1521,7 @@ function verifyLaunchers(kitRoot, verifyRoot, env) {
     { cwd: verifyRoot, env },
   ).stdout.trim();
   ensure(
-    createVersion === `create-runba-plugin ${PACKAGE_VERSION}`,
+    createVersion === `create-runba-plugin ${SDK_PACKAGE_VERSION}`,
     `套件 create 启动器版本不符：${createVersion}`,
   );
   const directVersion = expectOk(
@@ -1475,7 +1530,7 @@ function verifyLaunchers(kitRoot, verifyRoot, env) {
     [path.join(kitRoot, "sdk", "packages", "cli", "dist", "cli.js"), "--version"],
     { cwd: verifyRoot, env },
   ).stdout.trim();
-  ensure(directVersion === `runba ${PACKAGE_VERSION}`, `CLI 直调版本不符：${directVersion}`);
+  ensure(directVersion === `runba ${SDK_PACKAGE_VERSION}`, `CLI 直调版本不符：${directVersion}`);
 
   let windowsCmd = false;
   let pathResolution = false;
@@ -1489,7 +1544,7 @@ function verifyLaunchers(kitRoot, verifyRoot, env) {
       shell: true,
       timeout: 30000,
     });
-    ensure(cmdRun.status === 0 && (cmdRun.stdout ?? "").trim() === `runba ${PACKAGE_VERSION}`, `Windows runba.cmd 启动失败：${(cmdRun.stdout ?? "") + (cmdRun.stderr ?? "")}`);
+    ensure(cmdRun.status === 0 && (cmdRun.stdout ?? "").trim() === `runba ${SDK_PACKAGE_VERSION}`, `Windows runba.cmd 启动失败：${(cmdRun.stdout ?? "") + (cmdRun.stderr ?? "")}`);
     windowsCmd = true;
     const pathEnv = { ...env };
     const previousPath = pathEnv.Path ?? pathEnv.PATH ?? "";
@@ -1506,13 +1561,13 @@ function verifyLaunchers(kitRoot, verifyRoot, env) {
       shell: true,
       timeout: 30000,
     });
-    ensure(pathRun.status === 0 && (pathRun.stdout ?? "").trim() === `runba ${PACKAGE_VERSION}`, `PATH 解析 runba 失败：${(pathRun.stdout ?? "") + (pathRun.stderr ?? "")}`);
+    ensure(pathRun.status === 0 && (pathRun.stdout ?? "").trim() === `runba ${SDK_PACKAGE_VERSION}`, `PATH 解析 runba 失败：${(pathRun.stdout ?? "") + (pathRun.stderr ?? "")}`);
     pathResolution = true;
   }
   return { node: true, directCli: true, windowsCmd, pathResolution };
 }
 
-/** 对独立解包目录执行完整验证并返回可序列化证据，不把临时绝对路径写入交付物。 */
+/** 独立回读解包后的 SDK、模板和测试市场，分别核对版本以免不同发布周期相互约束。 */
 function verifyExtracted(kitRoot, marketDir, verifyRoot, nshInfo) {
   ensureDir(verifyRoot);
   const env = cleanVerificationEnv(nshInfo);
@@ -1554,7 +1609,7 @@ function verifyExtracted(kitRoot, marketDir, verifyRoot, nshInfo) {
   ensure(kitMeta.name === KIT_NAME && kitMeta.version === KIT_VERSION, "解包套件 kit.json 版本不符");
   for (const [packageName, relativeManifest] of Object.entries(PACKAGE_MANIFEST_PATH)) {
     const manifest = readJson(path.join(kitRoot, ...relativeManifest.split("/")));
-    ensure(manifest.name === packageName && manifest.version === PACKAGE_VERSION, `解包包清单不符：${relativeManifest}`);
+    ensure(manifest.name === packageName && manifest.version === SDK_PACKAGE_VERSION, `解包包清单不符：${relativeManifest}`);
   }
 
   const imports = verifyKitImports(kitRoot, verifyRoot, env);
@@ -1564,7 +1619,8 @@ function verifyExtracted(kitRoot, marketDir, verifyRoot, nshInfo) {
   const templateNames = nshInfo === null ? ["action", "script"] : ["action", "script", "nsh"];
   const templates = [];
   for (const templateName of templateNames) {
-    templates.push(verifyTemplate(cliPath, createPath, verifyRoot, env, templateName));
+    const template = readJson(path.join(kitRoot, "sdk", "templates", templateName, "plugin.json"));
+    templates.push(verifyTemplate(cliPath, createPath, verifyRoot, env, templateName, template.version));
   }
   const examples = verifyExamples(kitRoot, cliPath, verifyRoot, env, nshInfo);
   const market = verifyMarketDirectory(marketDir, cliPath, env);
@@ -1713,7 +1769,7 @@ export function replaceGeneratedFiles(outRoot, deliverables, options = {}) {
 /**
  * 完整打包入口：先在独立临时目录完成校验、组装、打包与解包验证，再在内存中生成
  * 报告/清单/校验和并通过 replaceGeneratedFiles 安全替换输出；任一步失败都不触碰
- * 既有输出目录，保留上一版与无关文件。
+ * 既有输出目录，保留上一版与无关文件。前后各核对试用入口，避免构建期间出现新基线。
  */
 export function runPackaging(options = {}) {
   const outRoot = options.outRoot === undefined ? OUT_ROOT : path.resolve(options.outRoot);
@@ -1728,6 +1784,7 @@ export function runPackaging(options = {}) {
   try {
     log("[1/6] 校验六款官方包、目录签名与测试市场快照来源...");
     const sourceInfo = verifyMarketSource();
+    assertPreviewCatalogCompatible(sourceInfo);
 
     log("[2/6] 组装开发套件与离线测试市场暂存目录...");
     const kitStaged = buildKitStaging(workRoot);
@@ -1850,6 +1907,7 @@ export function runPackaging(options = {}) {
       { name: "SHA256SUMS", data: Buffer.from(sumsText, "utf8") },
     ];
     if (options.failBeforeCommit === true) throw new Error("注入失败：提交前停止");
+    assertPreviewCatalogCompatible(sourceInfo);
 
     log("[5/6] 安全替换交付物（保留上一版失败回滚与无关文件）...");
     replaceGeneratedFiles(outRoot, deliverables, {

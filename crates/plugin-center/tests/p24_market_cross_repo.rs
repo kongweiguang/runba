@@ -35,7 +35,7 @@ fn reference_dir(env_name: &str, relative: &str) -> PathBuf {
 
 /// 把官方报告文件与六个真实 `.runba` 包复制到隔离工作区，形成隔离快照所需根。
 ///
-/// 任一目录、固定文件或六包数量不满足都立即失败并提示缺失输入，避免静默跳过跨仓验收。
+/// 原始产物目录可保留旧版。只按 P03 目录选取本次六包，验签仍由后台完成。
 fn copy_official_snapshot(env: &TestEnv) -> PathBuf {
     let report_dir = reference_dir("RUNBA_OFFICIAL_MARKET_REPORT_DIR", OFFICIAL_REPORT_REL);
     let artifacts_dir = reference_dir(
@@ -63,21 +63,20 @@ fn copy_official_snapshot(env: &TestEnv) -> PathBuf {
         );
         fs::copy(&source, snapshot.join(name)).expect("复制官方市场参考文件");
     }
-    let mut copied = 0usize;
-    for entry in fs::read_dir(&artifacts_dir).expect("读取官方包参考目录") {
-        let path = entry.expect("读取包目录项").path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("runba") {
-            let name = path.file_name().expect("包文件名");
-            fs::copy(&path, snapshot.join("artifacts").join(name)).expect("复制官方包");
-            copied += 1;
-        }
+    let catalog = runba_contracts::decode_catalog(
+        &fs::read(snapshot.join("catalog.json")).expect("读取官方目录"),
+    )
+    .expect("验证 P03 目录结构、排序和版本");
+    assert_eq!(catalog.plugins.len(), 6);
+    for plugin in catalog.plugins {
+        let version = plugin.versions.first().expect("目录缺少可安装版本");
+        let name = format!("{}-{}.runba", plugin.id.as_str(), version.version.as_str());
+        fs::copy(
+            artifacts_dir.join(&name),
+            snapshot.join("artifacts").join(&name),
+        )
+        .unwrap_or_else(|error| panic!("复制官方包 {name} 失败：{error}"));
     }
-    assert_eq!(
-        copied,
-        6,
-        "官方包参考目录 {} 应恰好包含六个 .runba 包，实际 {copied} 个",
-        artifacts_dir.display()
-    );
     snapshot
 }
 
@@ -125,7 +124,7 @@ fn download_count(env: &TestEnv) -> usize {
         .unwrap_or(0)
 }
 
-/// 显式跨仓验收：官方真实快照刷新、测试来源非官方投影与六款真实包安装。
+/// 新试用快照必须越过已缓存的首版序号，并保持六款真实包的非官方测试来源。
 #[test]
 #[ignore = "显式真实跨仓验收：读取 ../runba-plugins/dist 参考产物，使用 -- --ignored 运行"]
 fn isolated_snapshot_real_official_market_installs_all_six_plugins() {
@@ -155,7 +154,7 @@ fn isolated_snapshot_real_official_market_installs_all_six_plugins() {
     let outcome = backend
         .refresh_catalog(&cancel, &mut |_, _| {})
         .expect("刷新真实官方签名快照");
-    assert_eq!(outcome.sequence, 1);
+    assert_eq!(outcome.sequence, 2);
     assert_eq!(outcome.sequence, expected["sequence"].as_u64().unwrap_or(0));
     assert_eq!(
         outcome.key_id_hex,
@@ -206,7 +205,10 @@ fn isolated_snapshot_real_official_market_installs_all_six_plugins() {
             prepared.report.source.publisher_id.as_deref(),
             Some("runba")
         );
-        assert_eq!(prepared.report.source.catalog_sequence, Some(1));
+        assert_eq!(
+            prepared.report.source.catalog_sequence,
+            Some(outcome.sequence)
+        );
         assert_eq!(&prepared.report.package.sha256, expected_sha);
         let approval = InstallApproval {
             approved_permissions: prepared.report.required_approval.clone(),
@@ -252,7 +254,7 @@ fn isolated_snapshot_real_official_market_installs_all_six_plugins() {
     );
 }
 
-/// 显式跨仓验收：真实官方快照上坏签名、降序与错误摘要拒绝及恢复。
+/// 对已验签的新目录注入坏签名、旧序号与错误摘要，确认缓存和包校验没有随升级放宽。
 #[test]
 #[ignore = "显式真实跨仓验收：读取 ../runba-plugins/dist 参考产物，使用 -- --ignored 运行"]
 fn isolated_snapshot_rejects_bad_signature_rollback_and_wrong_digest() {
@@ -260,9 +262,17 @@ fn isolated_snapshot_rejects_bad_signature_rollback_and_wrong_digest() {
     let snapshot_dir = copy_official_snapshot(&env);
     let catalog_path = snapshot_dir.join("catalog.json");
     let signature_path = snapshot_dir.join("catalog.json.minisig");
+    let catalog = runba_contracts::decode_catalog(&fs::read(&catalog_path).expect("读取目录"))
+        .expect("解析官方目录");
+    let calculator = catalog
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id.as_str() == "runba.calculator")
+        .expect("缺少计算稿纸");
+    let version = calculator.versions[0].version.as_str();
     let artifact_path = snapshot_dir
         .join("artifacts")
-        .join("runba.calculator-1.0.0.runba");
+        .join(format!("runba.calculator-{version}.runba"));
     let original_catalog = fs::read(&catalog_path).expect("读取原始目录");
     let original_signature = fs::read(&signature_path).expect("读取原始签名");
     let original_artifact = fs::read(&artifact_path).expect("读取原始计算稿纸包");
@@ -274,7 +284,7 @@ fn isolated_snapshot_rejects_bad_signature_rollback_and_wrong_digest() {
         PluginCenterBackend::open(env.paths(), ManagerConfig::default(), lifecycle, market)
             .expect("打开后台");
     let cancel = CancelToken::new();
-    backend
+    let outcome = backend
         .refresh_catalog(&cancel, &mut |_, _| {})
         .expect("首次刷新真实快照");
     let cached_catalog = fs::read(env.cache_dir().join("catalog.json")).expect("读取缓存目录");
@@ -288,18 +298,19 @@ fn isolated_snapshot_rejects_bad_signature_rollback_and_wrong_digest() {
         .refresh_catalog(&cancel, &mut |_, _| {})
         .expect_err("坏签名必须拒绝");
     assert_eq!(error.code, "catalog-invalid");
-    assert_eq!(backend.current_catalog().expect("保留旧快照").sequence(), 1);
+    assert_eq!(
+        backend.current_catalog().expect("保留旧快照").sequence(),
+        outcome.sequence
+    );
     assert_eq!(download_count(&env), 0);
     assert_eq!(
         fs::read(env.cache_dir().join("catalog.json")).expect("缓存目录未被覆盖"),
         cached_catalog
     );
-    assert_eq!(cached_sequence(&env.cache_dir()), 1);
+    assert_eq!(cached_sequence(&env.cache_dir()), outcome.sequence);
     assert!(backend.market_status().refresh_error.is_some());
-    fs::write(&catalog_path, &original_catalog).expect("恢复原始目录");
-    fs::write(&signature_path, &original_signature).expect("恢复原始签名");
 
-    // 使用与官方报告相同的测试种子 16 签发合法的 seq=2，再恢复 seq=1 验证降序被拒绝。
+    // 用原测试签名器构造合法低序号，排除因签名无效而误判为拒绝回退。
     let signer = TestMarket::new(16);
     assert_eq!(
         signer.key_ring.entries()[0].key_id_hex(),
@@ -308,26 +319,21 @@ fn isolated_snapshot_rejects_bad_signature_rollback_and_wrong_digest() {
     );
     let mut catalog_value: serde_json::Value =
         serde_json::from_slice(&original_catalog).expect("解析原始目录");
-    catalog_value["sequence"] = serde_json::json!(2);
-    let mut catalog2 = serde_json::to_vec_pretty(&catalog_value).expect("序列化 seq=2 目录");
-    catalog2.push(b'\n');
-    let signature2 = signer.sign_catalog(&catalog2, 2);
-    fs::write(&catalog_path, &catalog2).expect("写入 seq=2 目录");
-    fs::write(&signature_path, signature2.as_bytes()).expect("写入 seq=2 签名");
-    let outcome = backend
-        .refresh_catalog(&cancel, &mut |_, _| {})
-        .expect("合法 seq=2 应通过");
-    assert_eq!(outcome.sequence, 2);
-    assert_eq!(cached_sequence(&env.cache_dir()), 2);
-
-    fs::write(&catalog_path, &original_catalog).expect("恢复 seq=1 目录");
-    fs::write(&signature_path, &original_signature).expect("恢复 seq=1 签名");
+    catalog_value["sequence"] = serde_json::json!(1);
+    let older = serde_json::to_vec(&catalog_value).expect("序列化旧序号目录");
+    fs::write(&catalog_path, &older).expect("写入旧序号目录");
+    fs::write(&signature_path, signer.sign_catalog(&older, 1)).expect("写入旧序号签名");
     let error = backend
         .refresh_catalog(&cancel, &mut |_, _| {})
         .expect_err("序号降序必须拒绝");
     assert_eq!(error.code, "catalog-invalid");
-    assert_eq!(backend.current_catalog().expect("保留 seq=2").sequence(), 2);
-    assert_eq!(cached_sequence(&env.cache_dir()), 2);
+    assert_eq!(
+        backend.current_catalog().expect("保留新快照").sequence(),
+        outcome.sequence
+    );
+    assert_eq!(cached_sequence(&env.cache_dir()), outcome.sequence);
+    fs::write(&catalog_path, &original_catalog).expect("恢复原始目录");
+    fs::write(&signature_path, &original_signature).expect("恢复原始签名");
 
     // 错误摘要：替换为同长度篡改包，下载复核必须失败且清理临时文件。
     let mut corrupted_artifact = original_artifact.clone();
@@ -335,7 +341,7 @@ fn isolated_snapshot_rejects_bad_signature_rollback_and_wrong_digest() {
     assert_eq!(corrupted_artifact.len(), original_artifact.len());
     fs::write(&artifact_path, &corrupted_artifact).expect("写入同长度篡改包");
     let error = backend
-        .prepare_market_install("runba.calculator", "1.0.0", &cancel, &mut |_, _| {})
+        .prepare_market_install("runba.calculator", version, &cancel, &mut |_, _| {})
         .expect_err("包摘要不符必须拒绝");
     assert_eq!(error.code, "package-digest-mismatch");
     assert_eq!(download_count(&env), 0, "摘要失败后不得残留临时包");
@@ -344,7 +350,7 @@ fn isolated_snapshot_rejects_bad_signature_rollback_and_wrong_digest() {
     // 恢复原始包后同一隔离配置应重新通过预检，丢弃预检也清理临时文件。
     fs::write(&artifact_path, &original_artifact).expect("恢复原始包");
     let prepared = backend
-        .prepare_market_install("runba.calculator", "1.0.0", &cancel, &mut |_, _| {})
+        .prepare_market_install("runba.calculator", version, &cancel, &mut |_, _| {})
         .expect("恢复原始包后预检成功");
     assert!(!prepared.report.source.official);
     assert!(
@@ -354,7 +360,10 @@ fn isolated_snapshot_rejects_bad_signature_rollback_and_wrong_digest() {
             .iter()
             .any(|warning| warning.contains("隔离测试快照来源"))
     );
-    assert_eq!(prepared.report.source.catalog_sequence, Some(2));
+    assert_eq!(
+        prepared.report.source.catalog_sequence,
+        Some(outcome.sequence)
+    );
     backend.discard_preflight(&prepared.report.preflight_id);
     assert_eq!(download_count(&env), 0);
 }

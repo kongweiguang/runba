@@ -17,8 +17,9 @@ BIN_DIR="$TARGET_DIR/release"
 EVIDENCE_DIR="${P23_EVIDENCE_DIR:-$SCRIPT_DIR/evidence}"
 KEEP_WORK="${P23_KEEP_WORK:-0}"
 PLUGIN_REPO="${P23_PLUGIN_REPO:-/mnt/c/kong/personal-projects/runba/code/runba-plugins}"
-CALCULATOR_PACKAGE="$PLUGIN_REPO/dist/artifacts/runba.calculator-1.0.0.runba"
 CALCULATOR_PLUGIN_JSON="$PLUGIN_REPO/plugins/calculator/plugin.json"
+CALCULATOR_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$CALCULATOR_PLUGIN_JSON")"
+CALCULATOR_PACKAGE="$PLUGIN_REPO/dist/artifacts/runba.calculator-$CALCULATOR_VERSION.runba"
 OFFICIAL_MARKET_ZIP="${P25_MARKET_ZIP:-$REPO/dist/developer/runba-offline-test-market-1.0.0.zip}"
 SIGNATURE_MODULE="/mnt/c/kong/personal-projects/runba/code/runba-market/scripts/signature.mjs"
 CLI_JS="$REPO/sdk/packages/cli/dist/cli.js"
@@ -457,15 +458,16 @@ start_market_app() {
   log "启动隔离 runba --test-market pid=$APP_PID profile=$profile iso=$iso"
 }
 
-# 判断测试市场插件已在注册表 active 且版本 1.0.0，供安装轮询使用。
+# 按解包时核验过的版本轮询，避免把旧版 active 记录当成本次安装成功。
 market_plugin_active() {
-  python3 - "$1" "$2" <<'PY'
+  python3 - "$1" "$2" "$WORK/logs/market-info.json" <<'PY'
 import json, sys
-iso, plugin_id = sys.argv[1:3]
+iso, plugin_id, info = sys.argv[1:4]
+version = json.load(open(info, encoding="utf-8"))["packages"][plugin_id]["version"]
 try:
     registry = json.load(open(f"{iso}/runba-test/data/plugins/registry.json", encoding="utf-8"))
     record = registry.get("plugins", {}).get(plugin_id)
-    ok = bool(record and record.get("version") == "1.0.0" and record.get("state") == "active")
+    ok = bool(record and record.get("version") == version and record.get("state") == "active")
 except Exception:
     ok = False
 sys.exit(0 if ok else 1)
@@ -935,21 +937,21 @@ market_summary="$WORK/logs/market-summary.json"
 install_json="$WORK/install.json"
 install_log="$WORK/logs/seed-market.err.log"
 "$SEED_BIN" --market-dir "$market_dir" --isolated-root "$ISO_PLUGIN" \
-  --worker-bin "$WORKER_BIN" --plugin-id "runba.calculator" --version "1.0.0" \
+  --worker-bin "$WORKER_BIN" --plugin-id "runba.calculator" --version "$CALCULATOR_VERSION" \
   >"$install_json" 2>"$install_log" || \
   fail plugin_install "签名市场隔离安装失败：$(tail -n 3 "$install_log" 2>/dev/null)"
-python3 - "$install_json" "$plugin_sha" "$ISO_PLUGIN" <<'PY' || fail plugin_install "安装回执校验失败"
+python3 - "$install_json" "$plugin_sha" "$ISO_PLUGIN" "$CALCULATOR_VERSION" <<'PY' || fail plugin_install "安装回执校验失败"
 import json,sys
-path,expected_sha,iso=sys.argv[1:4]
+path,expected_sha,iso,version=sys.argv[1:5]
 report=json.load(open(path,encoding='utf-8'))
 assert report['ok'] is True
 pre=report['preflight']; rec=report['receipt']
-assert pre['id']=='runba.calculator' and pre['version']=='1.0.0'
+assert pre['id']=='runba.calculator' and pre['version']==version
 assert pre['packageSha256']==expected_sha, (pre['packageSha256'], expected_sha)
 assert 'linux' in pre['platforms']
 assert pre['official'] is True and pre['publisherId']=='runba'
 assert pre['sourceKind']=='market', pre['sourceKind']
-assert rec['pluginId']=='runba.calculator' and rec['version']=='1.0.0'
+assert rec['pluginId']=='runba.calculator' and rec['version']==version
 assert rec['state']=='active', rec['state']
 assert rec['healthChecked'] is True
 assert rec['official'] is True
@@ -958,7 +960,7 @@ assert rec['installDir'].startswith(iso) and rec['dataDir'].startswith(iso)
 assert report['market']['sequence']==1
 print('install_ok', pre['id'], pre['version'], pre['packageSha256'])
 PY
-pass plugin_install "临时签名市场经 P16 预检/P11 事务安装原版 runba.calculator 1.0.0（sha256=$plugin_sha，official=true，health_checked=true）"
+pass plugin_install "临时签名市场经 P16 预检/P11 事务安装原版 runba.calculator $CALCULATOR_VERSION（sha256=$plugin_sha，official=true，health_checked=true）"
 
 start_isolated_app "p23l-plugin" "$ISO_PLUGIN" "Ctrl+Alt+Space" "$WORK/logs/plugin-app.log"
 wait_hotkey_logged "$WORK/logs/plugin-app.log" || fail plugin_hotkey "插件场景快捷键未注册"
@@ -1122,7 +1124,7 @@ for plugin_id in json.load(open(sys.argv[1], encoding='utf-8'))['pluginOrder']:
 PY
 )
 [ "${#market_plugin_ids[@]}" -eq 6 ] || fail official_market_unpack "快照插件数量不是六款"
-pass official_market_snapshot_verified "离线测试市场 ZIP sha256=$market_zip_sha 安全解包，P24k6 artifacts/ 布局、目录签名、六原 ID 与包摘要通过：sequence=1 keyId=$MARKET_KEY_ID catalog=$MARKET_CATALOG_SHA digest=$MARKET_SNAPSHOT_DIGEST plugins=$MARKET_PLUGIN_IDS"
+pass official_market_snapshot_verified "离线测试市场 ZIP sha256=$market_zip_sha 安全解包，P24k6 artifacts/ 布局、目录签名、六原 ID 与包摘要通过：sequence=2 keyId=$MARKET_KEY_ID catalog=$MARKET_CATALOG_SHA digest=$MARKET_SNAPSHOT_DIGEST plugins=$MARKET_PLUGIN_IDS"
 
 MARKET_PROFILE="p25l-market"
 start_market_app "$MARKET_PROFILE" "$ISO_MARKET" "Ctrl+Alt+Space" "$WORK/logs/market-app.log" "$MARKET_ROOT"
@@ -1195,7 +1197,7 @@ for plugin_id in "${market_plugin_ids[@]}"; do
   fi
   [ "$plugin_ok" -eq 1 ] || fail official_market_install "插件中心安装 $plugin_id 超时；registry=$(head -c 400 "$ISO_MARKET/runba-test/data/plugins/registry.json" 2>/dev/null)"
   sleep 0.35
-  log "插件中心安装 $plugin_id 1.0.0 完成（$((install_index + 1))/${#market_plugin_ids[@]}）"
+  log "插件中心安装 $plugin_id 完成（$((install_index + 1))/${#market_plugin_ids[@]}）"
   install_index=$((install_index + 1))
 done
 sleep 0.6
@@ -1204,7 +1206,7 @@ scrot "$WORK/shots/official-market-installed.png" >/dev/null 2>&1 || fail offici
 python3 "$SCRIPT_DIR/market_snapshot.py" check-install "$ISO_MARKET" "$MARKET_ROOT" \
   >"$WORK/logs/market-install.json" 2>"$WORK/logs/market-install.err" || \
   fail official_market_install_verify "六款安装注册表校验失败：$(cat "$WORK/logs/market-install.err" 2>/dev/null)"
-pass official_market_install_six "真实插件中心窗口经显式 --test-market 安装六款原 ID 包全部 active 1.0.0：$(tr '\n' ' ' <"$WORK/logs/market-install.json")"
+pass official_market_install_six "真实插件中心窗口经显式 --test-market 安装六款原 ID 包全部 active 且版本与目录一致：$(tr '\n' ' ' <"$WORK/logs/market-install.json")"
 python3 "$SCRIPT_DIR/market_snapshot.py" check-cache "$ISO_MARKET" "$MARKET_ROOT" \
   >"$WORK/logs/market-cache-after-install.json" 2>"$WORK/logs/market-cache-after-install.err" || \
   fail official_market_cache_after_install "安装后 P24k6 缓存代数校验失败：$(cat "$WORK/logs/market-cache-after-install.err" 2>/dev/null)"
@@ -1952,7 +1954,7 @@ report={
     'runba-script-worker':{'path':'release/runba-script-worker','sha256':worker_sha},
     'runba-p23-seed-market':{'path':'release/runba-p23-seed-market','sha256':seed_sha},
   },
-  'pluginPackage':{'id':'runba.calculator','version':'1.0.0','sha256':plugin_sha},
+  'pluginPackage':{'id':'runba.calculator','version':read_json(os.path.join(work,'logs','market-summary.json'))['version'],'sha256':plugin_sha},
   'officialMarket':official_market,
   'openFile':open_file,
   'environment':{
