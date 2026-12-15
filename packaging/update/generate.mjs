@@ -39,7 +39,7 @@ function usage() {
   process.stdout.write(
     [
       "Usage: node packaging/update/generate.mjs --out <dir> --version <x.y.z> --sequence <n> --private-key <file>",
-      "       (--artifacts-dir <dir> [--linux-format deb|appimage] | --artifact <target=path> [--artifact ...])",
+      "       (--artifacts-dir <dir> | --artifact <target=path> [--artifact ...])",
       "       [--base-url <https://...>] [--public-key-sha256 <sha256>] [--notes-zh <text>] [--notes-en <text>]",
       "       [--public-key-out <file>]",
       "",
@@ -62,7 +62,6 @@ function parseArgs(argv) {
     privateKey: "",
     notesZh: undefined,
     notesEn: undefined,
-    linuxFormat: "deb",
     artifacts: [],
     publicKeyOut: "",
   };
@@ -96,7 +95,6 @@ function parseArgs(argv) {
       "private-key": "privateKey",
       "notes-zh": "notesZh",
       "notes-en": "notesEn",
-      "linux-format": "linuxFormat",
       "public-key-out": "publicKeyOut",
     };
     if (!(key in mapping)) throw new Error(`未知参数：--${key}`);
@@ -117,8 +115,8 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
-/** 自动发现当前版本对应的发行安装包：Windows setup.exe、macOS dmg、Linux deb/AppImage。 */
-function discoverArtifacts(artifactsDir, version, linuxFormat) {
+/** 自动发现当前版本对应的发行安装包：Windows setup.exe、macOS dmg、Linux DEB（正式仅安装版）。 */
+function discoverArtifacts(artifactsDir, version) {
   if (!fs.existsSync(artifactsDir) || !fs.statSync(artifactsDir).isDirectory()) {
     throw new Error(`制品目录不存在或不是目录：${artifactsDir}`);
   }
@@ -126,12 +124,7 @@ function discoverArtifacts(artifactsDir, version, linuxFormat) {
   const patterns = [
     ["windows", new RegExp(`^Runba-${versionText}-windows-(x64|arm64)-setup\\.exe$`, "u")],
     ["macos", new RegExp(`^Runba-${versionText}-macos-(x64|arm64)\\.dmg$`, "u")],
-    [
-      "linux",
-      linuxFormat === "appimage"
-        ? new RegExp(`^Runba-${versionText}-linux-(x64|arm64)\\.AppImage$`, "u")
-        : new RegExp(`^Runba-${versionText}-linux-(x64|arm64)\\.deb$`, "u"),
-    ],
+    ["linux", new RegExp(`^Runba-${versionText}-linux-(x64|arm64)\\.deb$`, "u")],
   ];
   const matched = new Map();
   for (const fileName of listRegularFiles(artifactsDir)) {
@@ -213,9 +206,6 @@ function main() {
   const version = validateVersion(options.version);
   if (!/^(0|[1-9]\d*)$/u.test(options.sequence)) throw new Error("--sequence 必须是规范正整数");
   const sequence = validateSequence(Number(options.sequence), "--sequence");
-  if (!["deb", "appimage"].includes(options.linuxFormat)) {
-    throw new Error("--linux-format 只支持 deb 或 appimage");
-  }
   if (options.artifacts.length > 0 && options.artifactsDir) {
     throw new Error("--artifacts-dir 与 --artifact 只能二选一");
   }
@@ -224,7 +214,7 @@ function main() {
   }
   const matched = options.artifacts.length > 0
     ? collectExplicitArtifacts(options.artifacts)
-    : discoverArtifacts(path.resolve(options.artifactsDir), version, options.linuxFormat);
+    : discoverArtifacts(path.resolve(options.artifactsDir), version);
   const keyPair = loadKeyPair(path.resolve(privateKeyPath));
   if (KNOWN_TEST_PUBLIC_KEY_FINGERPRINTS.includes(keyPair.fingerprintSha256)) {
     throw new Error("私钥对应仓库公开测试公钥，拒绝生成正式更新清单");

@@ -111,7 +111,7 @@ function Invoke-Capture([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMs
 }
 
 # 创建一套合成“三件先签、打包、setup 后签”的临时发行目录与签名夹具；所有文件均为短小测试数据。
-function New-SyntheticRelease([string]$CaseDir) {
+function New-SyntheticRelease([string]$CaseDir, [switch]$InstallerOnly) {
     $dist = Join-Path $CaseDir 'dist'
     $payload = Join-Path $CaseDir 'payload'
     New-Item -ItemType Directory -Path $dist, $payload -Force | Out-Null
@@ -127,24 +127,29 @@ function New-SyntheticRelease([string]$CaseDir) {
         [System.IO.File]::WriteAllBytes((Join-Path $payload $name), $payloadData[$name])
     }
     # 合成便携 ZIP：三件与载荷目录一致，Runba.portable 为 0 字节，含内部 SHA256SUMS。
-    $readmeBytes = [System.Text.Encoding]::UTF8.GetBytes("Runba synthetic README for signing gate tests`n")
-    $innerLines = [System.Collections.Generic.List[string]]::new()
-    foreach ($name in $payloadData.Keys) {
-        $innerLines.Add("$(Get-BytesSha256 $payloadData[$name])  $name")
+    $zipPath = ''
+    $zipItem = $null
+    $zipSha = ''
+    if (-not $InstallerOnly) {
+        $readmeBytes = [System.Text.Encoding]::UTF8.GetBytes("Runba synthetic README for signing gate tests`n")
+        $innerLines = [System.Collections.Generic.List[string]]::new()
+        foreach ($name in $payloadData.Keys) {
+            $innerLines.Add("$(Get-BytesSha256 $payloadData[$name])  $name")
+        }
+        $emptyBytes = [byte[]]@()
+        $innerLines.Add("$(Get-BytesSha256 $emptyBytes)  Runba.portable")
+        $innerLines.Add("$(Get-BytesSha256 $readmeBytes)  README.txt")
+        $innerSumsBytes = [System.Text.Encoding]::UTF8.GetBytes(($innerLines -join "`n") + "`n")
+        $zipEntries = [ordered]@{}
+        foreach ($name in $payloadData.Keys) { $zipEntries[$name] = $payloadData[$name] }
+        $zipEntries['Runba.portable'] = $emptyBytes
+        $zipEntries['README.txt'] = $readmeBytes
+        $zipEntries['SHA256SUMS.txt'] = $innerSumsBytes
+        $zipPath = Join-Path $dist $zipName
+        New-SyntheticZip $zipPath $zipEntries
+        $zipItem = Get-Item -LiteralPath $zipPath
+        $zipSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    $emptyBytes = [byte[]]@()
-    $innerLines.Add("$(Get-BytesSha256 $emptyBytes)  Runba.portable")
-    $innerLines.Add("$(Get-BytesSha256 $readmeBytes)  README.txt")
-    $innerSumsBytes = [System.Text.Encoding]::UTF8.GetBytes(($innerLines -join "`n") + "`n")
-    $zipEntries = [ordered]@{}
-    foreach ($name in $payloadData.Keys) { $zipEntries[$name] = $payloadData[$name] }
-    $zipEntries['Runba.portable'] = $emptyBytes
-    $zipEntries['README.txt'] = $readmeBytes
-    $zipEntries['SHA256SUMS.txt'] = $innerSumsBytes
-    $zipPath = Join-Path $dist $zipName
-    New-SyntheticZip $zipPath $zipEntries
-    $zipItem = Get-Item -LiteralPath $zipPath
-    $zipSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
     # 预签名 setup 与清单、SHA256SUMS 一致；随后把 setup 文件替换为“测试夹具中的签名后字节”，
     # 复现 package -> setup 外部签名 后清单仍记录签名前哈希的真实过渡状态。
@@ -166,6 +171,15 @@ function New-SyntheticRelease([string]$CaseDir) {
         }
         $inputSigs += [ordered]@{ name = $name; authenticodeStatus = 'Valid' }
     }
+    $artifacts = [ordered]@{
+        setup = [ordered]@{ name = $setupName; size = $preSignSize; sha256 = $preSignSha; authenticodeStatus = 'NotSigned' }
+    }
+    if (-not $InstallerOnly) {
+        $artifacts['portableZip'] = [ordered]@{
+            name = $zipName; size = [int64]$zipItem.Length; sha256 = $zipSha
+            entries = @('runba.exe', 'runba-script-worker.exe', 'runba-plugin-host.exe', 'Runba.portable', 'README.txt', 'SHA256SUMS.txt')
+        }
+    }
     $manifest = [ordered]@{
         schemaVersion = 1
         product = 'Runba'
@@ -178,13 +192,7 @@ function New-SyntheticRelease([string]$CaseDir) {
         reportedBinaryVersion = '1.0.0'
         binaries = $binaries
         inputSignatureStatus = $inputSigs
-        artifacts = [ordered]@{
-            setup = [ordered]@{ name = $setupName; size = $preSignSize; sha256 = $preSignSha; authenticodeStatus = 'NotSigned' }
-            portableZip = [ordered]@{
-                name = $zipName; size = [int64]$zipItem.Length; sha256 = $zipSha
-                entries = @('runba.exe', 'runba-script-worker.exe', 'runba-plugin-host.exe', 'Runba.portable', 'README.txt', 'SHA256SUMS.txt')
-            }
-        }
+        artifacts = $artifacts
         signing = [ordered]@{
             performed = $false
             verified = $false
@@ -196,7 +204,12 @@ function New-SyntheticRelease([string]$CaseDir) {
     $manifestPath = Join-Path $dist $manifestName
     Write-Utf8NoBom $manifestPath (($manifest | ConvertTo-Json -Depth 16) + "`n")
     $sumsPath = Join-Path $dist 'SHA256SUMS.txt'
-    Write-Utf8NoBom $sumsPath ("$preSignSha  $setupName`n$zipSha  $zipName`n")
+    if ($InstallerOnly) {
+        Write-Utf8NoBom $sumsPath ("$preSignSha  $setupName`n")
+    }
+    else {
+        Write-Utf8NoBom $sumsPath ("$preSignSha  $setupName`n$zipSha  $zipName`n")
+    }
 
     $signedBytes = [System.Text.Encoding]::UTF8.GetBytes("RUNBA-TEST-SETUP-SIGNED-$CaseDir")
     [System.IO.File]::WriteAllBytes($setupPath, $signedBytes)
@@ -244,7 +257,7 @@ function New-SyntheticRelease([string]$CaseDir) {
         signedSetupSha = $signedSha
         signedSetupSize = $signedSize
         zipSha = $zipSha
-        zipSize = [int64]$zipItem.Length
+        zipSize = if ($null -ne $zipItem) { [int64]$zipItem.Length } else { 0 }
         payloadData = $payloadData
     }
 }
@@ -405,6 +418,36 @@ try {
     }
     catch {
         Add-TestResult 'positive_p24x2_refresh_then_seal' $false ("异常：$($_.Exception.Message)")
+    }
+
+    # 正向 3：P26gh3 正式仅安装版（无 portableZip）刷新/封存/校验，并拒绝残留便携 ZIP。
+    try {
+        $caseF = New-SyntheticRelease (Join-Path $script:TempRoot 'positive-formal-installer-only') -InstallerOnly
+        $refreshScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'release\windows-refresh-hashes.ps1'
+        $refreshF = Invoke-PwshScript -ScriptPath $refreshScript -Arguments @('-ArtifactsDir', $caseF.dist, '-Version', '1.0.0', '-Arch', 'x64') -TimeoutMs 60000
+        $manifestF = Get-Content -LiteralPath $caseF.manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $noPortableProp = ($null -eq $manifestF.artifacts.PSObject.Properties['portableZip'])
+        $sumLinesF = @(Get-Content -LiteralPath $caseF.sumsPath -Encoding UTF8 | Where-Object { $_.Trim() -ne '' })
+        $refreshOkF = ($refreshF.exitCode -eq 0) -and ([string]$manifestF.artifacts.setup.sha256 -eq $caseF.signedSetupSha) -and $noPortableProp -and ($sumLinesF.Count -eq 1)
+        $sealF = Invoke-SigningGate $caseF -Seal
+        $verifyF = Invoke-SigningGate $caseF -VerifyOnly
+        $manifestSealedF = Get-Content -LiteralPath $caseF.manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $sumLinesSealedF = @(Get-Content -LiteralPath $caseF.sumsPath -Encoding UTF8 | Where-Object { $_.Trim() -ne '' })
+        $sealOkF = ([string]$manifestSealedF.signing.verifiedBy -eq 'packaging/windows/signing-gate.ps1') -and
+            ($manifestSealedF.signing.performed -eq $true) -and
+            ($null -eq $manifestSealedF.artifacts.PSObject.Properties['portableZip']) -and
+            ($sumLinesSealedF.Count -eq 1)
+        $staleZip = Join-Path $caseF.dist $caseF.zipName
+        [System.IO.File]::WriteAllBytes($staleZip, [byte[]]@(1, 2, 3))
+        $staleVerify = Invoke-SigningGate $caseF -VerifyOnly
+        $staleRejected = ($staleVerify.exitCode -ne 0) -and (($staleVerify.stdout + "`n" + $staleVerify.stderr) -match '仍包含便携 ZIP|不得包含便携 ZIP')
+        Remove-Item -LiteralPath $staleZip -Force
+        $okF = $refreshOkF -and ($sealF.exitCode -eq 0) -and $sealOkF -and ($verifyF.exitCode -eq 0) -and $staleRejected
+        $detailF = if ($okF) { '正式仅安装版 refresh/seal/verify 通过且拒绝残留便携 ZIP（单行 SHA256SUMS）' } else { "refresh=$($refreshF.exitCode) refreshOk=$refreshOkF seal=$($sealF.exitCode) sealOk=$sealOkF verify=$($verifyF.exitCode) staleRejected=$staleRejected out=$($sealF.stdout.Trim()) $($sealF.stderr.Trim())" }
+        Add-TestResult 'positive_formal_installer_only_refresh_seal_verify' $okF $detailF
+    }
+    catch {
+        Add-TestResult 'positive_formal_installer_only_refresh_seal_verify' $false ("异常：$($_.Exception.Message)")
     }
 
     # 负向矩阵：每个用例单独合成并只变异一个条件；失败封存后清单与 SHA256SUMS 必须逐字节不变。

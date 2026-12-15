@@ -151,13 +151,14 @@ fn is_safe_handoff_filename(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// 按当前宿主操作系统校验安装包扩展名，与清单 v1 的目标平台约束保持一致。
+/// 按当前宿主操作系统校验安装包扩展名，仅接受生产安装版类型（Windows .exe / macOS .dmg /
+/// Linux .deb），与更新清单 v1 的 TargetPlatform::allows_file_name 及 Node 发布侧 TARGETS 一致。
 fn handoff_extension_allowed_for_current_os(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     match std::env::consts::OS {
-        "windows" => lower.ends_with(".exe") || lower.ends_with(".msi"),
-        "macos" => lower.ends_with(".dmg") || lower.ends_with(".pkg"),
-        "linux" => lower.ends_with(".deb") || lower.ends_with(".appimage"),
+        "windows" => lower.ends_with(".exe"),
+        "macos" => lower.ends_with(".dmg"),
+        "linux" => lower.ends_with(".deb"),
         _ => false,
     }
 }
@@ -3016,6 +3017,47 @@ mod tests {
                 "{label} 应拒绝"
             );
         }
+    }
+
+    /// 安装交接后缀白名单必须只接受生产安装版格式（Windows .exe / macOS .dmg / Linux .deb），
+    /// 与更新清单 v1 的 TargetPlatform::allows_file_name 及 Node 发布侧 TARGETS 保持一致。
+    #[test]
+    fn installer_handoff_extension_contract_matches_installer_only_contract() {
+        let valid = handoff_test_filename();
+        assert!(
+            handoff_extension_allowed_for_current_os(&valid),
+            "合法生产安装版应允许：{valid}"
+        );
+        let legacy = if cfg!(windows) {
+            "Runba-2.0.0-candidate.msi"
+        } else if cfg!(target_os = "macos") {
+            "Runba-2.0.0-candidate.pkg"
+        } else {
+            "Runba-2.0.0-candidate.AppImage"
+        };
+        for name in [
+            legacy,
+            "Runba-2.0.0-candidate.appimage",
+            "Runba-2.0.0-candidate.zip",
+            "Runba-setup.sh",
+        ] {
+            assert!(
+                !handoff_extension_allowed_for_current_os(name),
+                "非安装版后缀应拒绝：{name}"
+            );
+        }
+        // 协议入口也必须拒绝当前平台历史上的非安装后缀，避免只靠上层清单约束。
+        let request = UpdateHandoffRequest {
+            version: "2.0.0".to_owned(),
+            filename: legacy.to_owned(),
+            size: 7,
+            sha256: "a".repeat(64),
+        };
+        let encoded = encode_update_handoff_request(&request);
+        assert!(
+            read_update_handoff_request(&mut encoded.as_bytes()).is_err(),
+            "内部交接协议必须拒绝历史非安装版后缀"
+        );
     }
 
     /// 受控暂存解析必须只接受暂存版本目录内的普通文件且类型/大小/摘要匹配，拒绝目录外与伪造字段。

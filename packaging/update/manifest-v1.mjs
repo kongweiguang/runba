@@ -64,14 +64,15 @@ export function normalizeFingerprintHex(value, label = "公钥指纹") {
   return value.toLowerCase();
 }
 
-/** 六个发行目标及其允许的安装包扩展名，与宿主 Rust 校验保持同一张表。 */
+/** 六个发行目标及其允许的安装包扩展名；生产仅安装版：Windows setup.exe（.exe）、
+ * macOS DMG（.dmg）、Linux DEB（.deb），与宿主 Rust 更新清单与交接校验保持同一张表。 */
 export const TARGETS = Object.freeze({
-  "windows-x64": Object.freeze({ os: "windows", ext: [".exe", ".msi"] }),
-  "windows-arm64": Object.freeze({ os: "windows", ext: [".exe", ".msi"] }),
-  "macos-x64": Object.freeze({ os: "macos", ext: [".dmg", ".pkg"] }),
-  "macos-arm64": Object.freeze({ os: "macos", ext: [".dmg", ".pkg"] }),
-  "linux-x64": Object.freeze({ os: "linux", ext: [".deb", ".appimage"] }),
-  "linux-arm64": Object.freeze({ os: "linux", ext: [".deb", ".appimage"] }),
+  "windows-x64": Object.freeze({ os: "windows", ext: [".exe"] }),
+  "windows-arm64": Object.freeze({ os: "windows", ext: [".exe"] }),
+  "macos-x64": Object.freeze({ os: "macos", ext: [".dmg"] }),
+  "macos-arm64": Object.freeze({ os: "macos", ext: [".dmg"] }),
+  "linux-x64": Object.freeze({ os: "linux", ext: [".deb"] }),
+  "linux-arm64": Object.freeze({ os: "linux", ext: [".deb"] }),
 });
 
 /** 校验断言；失败即抛出带上下文的错误，避免发布工具带着半成品继续写出。 */

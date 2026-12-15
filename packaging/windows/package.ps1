@@ -1,7 +1,8 @@
 # @author kongweiguang
 # Runba Windows 发行打包 v1。
 # 契约：只接收已编译的 Release runba.exe / runba-script-worker.exe / runba-plugin-host.exe，
-# 校验三件 PE 架构与 runba --version，生成 x64/arm64 安装包、便携 ZIP、SHA256SUMS 与清单；
+# 校验三件 PE 架构与 runba --version；local-test 生成安装包、便携 ZIP、SHA256SUMS 与清单，
+# formal-release 仅生成安装版 setup.exe、SHA256SUMS 与清单（P26gh3 正式发行仅安装版）。
 # 不调用 Cargo，不签名，不读写用户系统数据；输出先写入临时目录，成功后整体替换 OutDir。
 
 [CmdletBinding()]
@@ -10,6 +11,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OutDir,
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][ValidateSet('x64', 'arm64')][string]$Arch,
+    [ValidateSet('local-test', 'formal-release')][string]$ReleaseMode = 'local-test',
     [string]$IsccPath = ''
 )
 
@@ -317,34 +319,37 @@ try {
     $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("runba-p24w-package-" + [Guid]::NewGuid().ToString('N').Substring(0, 12))
     if ($stageDir -match '\\target\\soak(\\|$)') { throw '临时目录不得位于 target/soak' }
     New-Item -ItemType Directory -Path $stageDir | Out-Null
-    $portableDir = Join-Path $stageDir 'portable'
-    New-Item -ItemType Directory -Path $portableDir | Out-Null
+    $installerOnly = ($ReleaseMode -eq 'formal-release')
+    if (-not $installerOnly) {
+        $portableDir = Join-Path $stageDir 'portable'
+        New-Item -ItemType Directory -Path $portableDir | Out-Null
 
-    foreach ($payload in $payloads) {
-        Copy-Item -LiteralPath $payload.path -Destination (Join-Path $portableDir $payload.name) -Force
+        foreach ($payload in $payloads) {
+            Copy-Item -LiteralPath $payload.path -Destination (Join-Path $portableDir $payload.name) -Force
+        }
+        $filesDir = Join-Path $PSScriptRoot 'files'
+        # 便携模式只由 exe 同级空普通文件 Runba.portable 触发；不再生成 Runba.cmd 或覆盖环境变量。
+        $portableMarker = Join-Path $portableDir 'Runba.portable'
+        [System.IO.File]::WriteAllBytes($portableMarker, [byte[]]@())
+        if ((Get-Item -LiteralPath $portableMarker).Length -ne 0) { throw 'Runba.portable 必须为 0 字节空文件' }
+        Copy-Item -LiteralPath (Join-Path $filesDir 'README.txt') -Destination (Join-Path $portableDir 'README.txt') -Force
+
+        $portableEntryNames = @('runba.exe', 'runba-script-worker.exe', 'runba-plugin-host.exe', 'Runba.portable', 'README.txt')
+        $innerSumLines = [System.Collections.Generic.List[string]]::new()
+        foreach ($name in $portableEntryNames) {
+            $path = Join-Path $portableDir $name
+            $innerSumLines.Add("$(Get-Sha256Hex $path)  $name")
+        }
+        $innerSumsPath = Join-Path $portableDir 'SHA256SUMS.txt'
+        [System.IO.File]::WriteAllText($innerSumsPath, (($innerSumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+        $portableEntryNames += 'SHA256SUMS.txt'
+
+        $zipName = "Runba-$Version-windows-$Arch-portable.zip"
+        $zipPath = Join-Path $stageDir $zipName
+        Write-Step "生成便携 ZIP：$zipName"
+        New-PortableZip -ZipPath $zipPath -EntryNames $portableEntryNames -SourceDirectory $portableDir
+        Test-PortableZipEntries -ZipPath $zipPath -ExpectedNames $portableEntryNames
     }
-    $filesDir = Join-Path $PSScriptRoot 'files'
-    # 便携模式只由 exe 同级空普通文件 Runba.portable 触发；不再生成 Runba.cmd 或覆盖环境变量。
-    $portableMarker = Join-Path $portableDir 'Runba.portable'
-    [System.IO.File]::WriteAllBytes($portableMarker, [byte[]]@())
-    if ((Get-Item -LiteralPath $portableMarker).Length -ne 0) { throw 'Runba.portable 必须为 0 字节空文件' }
-    Copy-Item -LiteralPath (Join-Path $filesDir 'README.txt') -Destination (Join-Path $portableDir 'README.txt') -Force
-
-    $portableEntryNames = @('runba.exe', 'runba-script-worker.exe', 'runba-plugin-host.exe', 'Runba.portable', 'README.txt')
-    $innerSumLines = [System.Collections.Generic.List[string]]::new()
-    foreach ($name in $portableEntryNames) {
-        $path = Join-Path $portableDir $name
-        $innerSumLines.Add("$(Get-Sha256Hex $path)  $name")
-    }
-    $innerSumsPath = Join-Path $portableDir 'SHA256SUMS.txt'
-    [System.IO.File]::WriteAllText($innerSumsPath, (($innerSumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
-    $portableEntryNames += 'SHA256SUMS.txt'
-
-    $zipName = "Runba-$Version-windows-$Arch-portable.zip"
-    $zipPath = Join-Path $stageDir $zipName
-    Write-Step "生成便携 ZIP：$zipName"
-    New-PortableZip -ZipPath $zipPath -EntryNames $portableEntryNames -SourceDirectory $portableDir
-    Test-PortableZipEntries -ZipPath $zipPath -ExpectedNames $portableEntryNames
 
     $setupBaseName = "Runba-$Version-windows-$Arch-setup"
     $issPath = Join-Path $PSScriptRoot 'runba.iss'
@@ -380,8 +385,24 @@ try {
     $setupSignature = Get-AuthenticodeSignature -LiteralPath $setupPath
     $setupSignatureStatus = $setupSignature.Status.ToString()
     $setupSha = Get-Sha256Hex $setupPath
-    $zipSha = Get-Sha256Hex $zipPath
+    $zipSha = if ($installerOnly) { '' } else { Get-Sha256Hex $zipPath }
 
+    $artifacts = [ordered]@{
+        setup = [ordered]@{
+            name = "$setupBaseName.exe"
+            size = [int64](Get-Item -LiteralPath $setupPath).Length
+            sha256 = $setupSha
+            authenticodeStatus = $setupSignatureStatus
+        }
+    }
+    if (-not $installerOnly) {
+        $artifacts['portableZip'] = [ordered]@{
+            name = $zipName
+            size = [int64](Get-Item -LiteralPath $zipPath).Length
+            sha256 = $zipSha
+            entries = $portableEntryNames
+        }
+    }
     $manifestName = "Runba-$Version-windows-$Arch-manifest.json"
     $manifest = [ordered]@{
         schemaVersion = 1
@@ -405,20 +426,7 @@ try {
             }
         })
         inputSignatureStatus = $signatureStates
-        artifacts = [ordered]@{
-            setup = [ordered]@{
-                name = "$setupBaseName.exe"
-                size = [int64](Get-Item -LiteralPath $setupPath).Length
-                sha256 = $setupSha
-                authenticodeStatus = $setupSignatureStatus
-            }
-            portableZip = [ordered]@{
-                name = $zipName
-                size = [int64](Get-Item -LiteralPath $zipPath).Length
-                sha256 = $zipSha
-                entries = $portableEntryNames
-            }
-        }
+        artifacts = $artifacts
         signing = [ordered]@{
             performed = $false
             verified = $false
@@ -437,10 +445,18 @@ try {
 
     $sumsName = 'SHA256SUMS.txt'
     $sumsPath = Join-Path $stageDir $sumsName
-    $sumsText = "$setupSha  $setupBaseName.exe`n$zipSha  $zipName`n"
+    $sumsText = if ($installerOnly) {
+        "$setupSha  $setupBaseName.exe`n"
+    } else {
+        "$setupSha  $setupBaseName.exe`n$zipSha  $zipName`n"
+    }
     [System.IO.File]::WriteAllText($sumsPath, $sumsText, [System.Text.UTF8Encoding]::new($false))
 
-    $outputNames = @("$setupBaseName.exe", $zipName, $manifestName, $sumsName)
+    $outputNames = if ($installerOnly) {
+        @("$setupBaseName.exe", $manifestName, $sumsName)
+    } else {
+        @("$setupBaseName.exe", $zipName, $manifestName, $sumsName)
+    }
     $parent = Split-Path -Parent $outFull
     if ($parent -and (-not (Test-Path -LiteralPath $parent -PathType Container))) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
@@ -475,7 +491,9 @@ try {
 
     Write-Step "完成：$outFull"
     Write-Host "setup:   $setupBaseName.exe  sha256=$setupSha"
-    Write-Host "portable: $zipName  sha256=$zipSha"
+    if (-not $installerOnly) {
+        Write-Host "portable: $zipName  sha256=$zipSha"
+    }
     Write-Host "manifest: $manifestName"
     Write-Host "checksums: $sumsName"
     Write-Host "signing: 未执行签名（setup Authenticode=$setupSignatureStatus）"

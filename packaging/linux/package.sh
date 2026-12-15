@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # @author kongweiguang
 # P24g Linux 发行打包 v1：接收已编译 Release 三件二进制目录，核对架构、动态依赖、
-# 版本与 sidecar 布局后生成 AppImage、DEB 与 SHA-256 校验文件。构建过程只在调用者
-# 给定的 OutDir 和自身临时目录写入，不编译 Rust、不安装系统依赖、不写入用户数据、
-# 不启动或终止 Runba 会话。用法：
-#   bash packaging/linux/package.sh <BinDir绝对路径> <OutDir绝对路径> <version> <x64|arm64>
+# 版本与 sidecar 布局；local-test 生成 AppImage、DEB 与校验文件，formal-release 仅生成
+# DEB、.deb.sha256 与 SHA256SUMS（P26gh3 正式发行仅安装版）。构建过程只在调用者给定的
+# OutDir 和自身临时目录写入，不编译 Rust、不安装系统依赖、不写入用户数据、不启动或终止
+# Runba 会话。用法：
+#   bash packaging/linux/package.sh <BinDir绝对路径> <OutDir绝对路径> <version> <x64|arm64> [local-test|formal-release]
 set -euo pipefail
 umask 022
 
@@ -14,6 +15,7 @@ ICON_SIZES=(16 32 48 64 128 256 512)
 REQUIRED_BINS=(runba runba-plugin-host runba-script-worker)
 FIXED_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
 WORK=""
+MODE=""
 
 # 统一前缀日志，方便主控把打包输出直接归档为证据；不把敏感值或用户路径写入日志。
 log() {
@@ -29,7 +31,7 @@ die() {
 # 用法错误单独返回 2，与 package 执行失败（1）区分，避免测试把参数错误当打包失败。
 usage_error() {
   printf '[linux-package] 用法错误：%s\n' "$*" >&2
-  printf '用法：bash packaging/linux/package.sh <BinDir绝对路径> <OutDir绝对路径> <version> <x64|arm64>\n' >&2
+  printf '用法：bash packaging/linux/package.sh <BinDir绝对路径> <OutDir绝对路径> <version> <x64|arm64> [local-test|formal-release]\n' >&2
   exit 2
 }
 
@@ -54,22 +56,30 @@ check_required_tools() {
   local help_text
   help_text="$(dpkg-deb --help 2>&1 || true)"
   grep -Fq -- '--root-owner-group' <<<"$help_text" || die "当前 dpkg-deb 不支持 --root-owner-group，无法在非 root 下生成 root 归属 DEB"
-  bash -n "$SCRIPT_DIR/fetch-appimagetool.sh" || die "fetch-appimagetool.sh 语法检查失败"
+  if [ "$MODE" = "local-test" ]; then
+    bash -n "$SCRIPT_DIR/fetch-appimagetool.sh" || die "fetch-appimagetool.sh 语法检查失败"
+  fi
   bash -n "$SCRIPT_DIR/publish-release.sh" || die "publish-release.sh 语法检查失败"
   sh -n "$SCRIPT_DIR/deb/postinst" || die "deb/postinst 语法检查失败"
   sh -n "$SCRIPT_DIR/deb/postrm" || die "deb/postrm 语法检查失败"
 }
 
-# 解析并校验四个位置参数，同时把 x64/arm64 映射到 ELF、Debian 和 AppImage 架构名；
-# 版本格式限定为带三段数字的 SemVer 形式，避免把非法字符写入 DEB 控制文件或文件名。
+# 解析并校验四个必需位置参数与可选第五个模式参数，同时把 x64/arm64 映射到
+# ELF、Debian 和 AppImage 架构名；版本格式限定为带三段数字的 SemVer 形式，避免把
+# 非法字符写入 DEB 控制文件或文件名。
 parse_arguments() {
-  if [ "$#" -ne 4 ]; then
-    usage_error "需要 4 个参数，实际 $# 个"
+  if [ "$#" -ne 4 ] && [ "$#" -ne 5 ]; then
+    usage_error "需要 4 或 5 个参数，实际 $# 个"
   fi
   BIN_DIR="${1%/}"
   OUT_DIR="${2%/}"
   VERSION="$3"
   ARCH="$4"
+  MODE="${5:-local-test}"
+  case "$MODE" in
+    local-test|formal-release) ;;
+    *) usage_error "模式只允许 local-test 或 formal-release：$MODE" ;;
+  esac
   case "$BIN_DIR" in
     /*) ;;
     *) usage_error "BinDir 必须是绝对路径：$1" ;;
@@ -456,41 +466,69 @@ build_deb() {
   log "deb=OK path=$DEB_OUT sha256=$(sha256sum "$DEB_OUT" | awk '{print $1}')"
 }
 
-# 先在 WORK 暂存区生成并校验完整五件，再交给 publish-release.sh 在 OutDir 建
-# 事务目录、备份旧集、逐项替换并回读校验；中途失败由发布器整组回滚旧产物，
-# 只有全部成功才提交并清理备份，避免逐文件替换留下新旧混合集合。
+# 正式模式仅把 DEB、.deb.sha256 与单行 SHA256SUMS 三件交给整组发布器；本地测试保留
+# 含 AppImage 的五件历史路径。发布器在同一事务内备份、逐项替换并按实际校验文件回读。
 publish_artifacts() {
   local stage="$WORK/publish-stage"
   rm -rf -- "$stage"
   mkdir -p "$stage"
-  cp -- "$APPIMAGE_OUT" "$stage/$APPIMAGE_NAME"
-  cp -- "$DEB_OUT" "$stage/$DEB_NAME"
-  chmod 0755 "$stage/$APPIMAGE_NAME"
-  chmod 0644 "$stage/$DEB_NAME"
-  (
-    cd "$stage"
-    sha256sum "$APPIMAGE_NAME" >"${APPIMAGE_NAME}.sha256"
-    sha256sum "$DEB_NAME" >"${DEB_NAME}.sha256"
-    cat "${APPIMAGE_NAME}.sha256" "${DEB_NAME}.sha256" >SHA256SUMS
-    chmod 0644 "${APPIMAGE_NAME}.sha256" "${DEB_NAME}.sha256" SHA256SUMS
-    sha256sum -c "${APPIMAGE_NAME}.sha256" >/dev/null
-    sha256sum -c "${DEB_NAME}.sha256" >/dev/null
-    sha256sum -c SHA256SUMS >/dev/null
-  ) || die "暂存产物自校验失败"
+  if [ "$MODE" = "formal-release" ]; then
+    if [ -d "$OUT_DIR" ]; then
+      local stale
+      stale="$(find "$OUT_DIR" -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.AppImage.sha256' \) -print -quit)"
+      [ -z "$stale" ] || die "正式发行目录已存在 AppImage 或 AppImage 校验文件：$stale；请清理旧本地测试产物后重试"
+    fi
+    cp -- "$DEB_OUT" "$stage/$DEB_NAME"
+    chmod 0644 "$stage/$DEB_NAME"
+    (
+      cd "$stage"
+      sha256sum "$DEB_NAME" >"${DEB_NAME}.sha256"
+      cp "${DEB_NAME}.sha256" SHA256SUMS
+      chmod 0644 "${DEB_NAME}.sha256" SHA256SUMS
+      sha256sum -c "${DEB_NAME}.sha256" >/dev/null
+      sha256sum -c SHA256SUMS >/dev/null
+    ) || die "暂存产物自校验失败"
+  else
+    cp -- "$APPIMAGE_OUT" "$stage/$APPIMAGE_NAME"
+    cp -- "$DEB_OUT" "$stage/$DEB_NAME"
+    chmod 0755 "$stage/$APPIMAGE_NAME"
+    chmod 0644 "$stage/$DEB_NAME"
+    (
+      cd "$stage"
+      sha256sum "$APPIMAGE_NAME" >"${APPIMAGE_NAME}.sha256"
+      sha256sum "$DEB_NAME" >"${DEB_NAME}.sha256"
+      cat "${APPIMAGE_NAME}.sha256" "${DEB_NAME}.sha256" >SHA256SUMS
+      chmod 0644 "${APPIMAGE_NAME}.sha256" "${DEB_NAME}.sha256" SHA256SUMS
+      sha256sum -c "${APPIMAGE_NAME}.sha256" >/dev/null
+      sha256sum -c "${DEB_NAME}.sha256" >/dev/null
+      sha256sum -c SHA256SUMS >/dev/null
+    ) || die "暂存产物自校验失败"
+  fi
   local publish_log="$WORK/publish.log"
   if ! bash "$SCRIPT_DIR/publish-release.sh" "$stage" "$OUT_DIR" >"$publish_log" 2>&1; then
     cat "$publish_log" >&2
     die "整组发布失败，详见发布日志"
   fi
   cat "$publish_log"
-  if ! (cd "$OUT_DIR" && sha256sum -c "${APPIMAGE_NAME}.sha256" "${DEB_NAME}.sha256" SHA256SUMS) >"$WORK/final-checksum.log" 2>&1; then
-    cat "$WORK/final-checksum.log" >&2
-    die "最终校验文件回读失败"
+  if [ "$MODE" = "formal-release" ]; then
+    if ! (cd "$OUT_DIR" && sha256sum -c "${DEB_NAME}.sha256" SHA256SUMS) >"$WORK/final-checksum.log" 2>&1; then
+      cat "$WORK/final-checksum.log" >&2
+      die "最终校验文件回读失败"
+    fi
+    log "out_dir=$OUT_DIR"
+    log "artifact=$DEB_NAME sha256=$(sha256sum "$OUT_DIR/$DEB_NAME" | awk '{print $1}') size=$(stat -c %s "$OUT_DIR/$DEB_NAME")"
+    log "checksums=SHA256SUMS,${DEB_NAME}.sha256"
+    log "mode=formal-release installer_only=true"
+  else
+    if ! (cd "$OUT_DIR" && sha256sum -c "${APPIMAGE_NAME}.sha256" "${DEB_NAME}.sha256" SHA256SUMS) >"$WORK/final-checksum.log" 2>&1; then
+      cat "$WORK/final-checksum.log" >&2
+      die "最终校验文件回读失败"
+    fi
+    log "out_dir=$OUT_DIR"
+    log "artifact=$APPIMAGE_NAME sha256=$(sha256sum "$OUT_DIR/$APPIMAGE_NAME" | awk '{print $1}') size=$(stat -c %s "$OUT_DIR/$APPIMAGE_NAME")"
+    log "artifact=$DEB_NAME sha256=$(sha256sum "$OUT_DIR/$DEB_NAME" | awk '{print $1}') size=$(stat -c %s "$OUT_DIR/$DEB_NAME")"
+    log "checksums=SHA256SUMS,${APPIMAGE_NAME}.sha256,${DEB_NAME}.sha256"
   fi
-  log "out_dir=$OUT_DIR"
-  log "artifact=$APPIMAGE_NAME sha256=$(sha256sum "$OUT_DIR/$APPIMAGE_NAME" | awk '{print $1}') size=$(stat -c %s "$OUT_DIR/$APPIMAGE_NAME")"
-  log "artifact=$DEB_NAME sha256=$(sha256sum "$OUT_DIR/$DEB_NAME" | awk '{print $1}') size=$(stat -c %s "$OUT_DIR/$DEB_NAME")"
-  log "checksums=SHA256SUMS,${APPIMAGE_NAME}.sha256,${DEB_NAME}.sha256"
 }
 
 # 主流程按固定顺序校验输入、核对版本与架构、准备工具、构建并验证两种包，最后发布；
@@ -499,23 +537,31 @@ main() {
   parse_arguments "$@"
   check_required_tools
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/runba-p24g-package-XXXXXX")"
-  log "bin_dir=$BIN_DIR out_dir=$OUT_DIR version=$VERSION arch=$ARCH"
+  log "bin_dir=$BIN_DIR out_dir=$OUT_DIR version=$VERSION arch=$ARCH mode=$MODE"
   desktop-file-validate "$ASSETS_DIR/runba.desktop" || die "desktop 资源校验失败"
   grep -Fq 'Exec=runba %f' "$ASSETS_DIR/runba.desktop" || die "desktop 资源缺少单文件 %f 打开入口"
   grep -Fq 'application/x-runba' "$ASSETS_DIR/runba.xml" || die "MIME 定义缺少 application/x-runba"
-  bash -n "$SCRIPT_DIR/AppRun" || die "AppRun 语法检查失败"
+  if [ "$MODE" = "local-test" ]; then
+    bash -n "$SCRIPT_DIR/AppRun" || die "AppRun 语法检查失败"
+  fi
   validate_input_binaries
   local host_arch
   host_arch="$(uname -m)"
   if [ "$host_arch" != "$HOST_ARCH" ]; then
-    die "当前主机架构 $host_arch 与目标架构 $ARCH（$HOST_ARCH）不一致；AppImage 运行时与版本验证需在同架构主机打包"
+    die "当前主机架构 $host_arch 与目标架构 $ARCH（$HOST_ARCH）不一致；包内 --version 验证需在同架构主机执行"
   fi
   check_runba_version "$BIN_DIR/runba" "input"
+  if [ "$MODE" = "formal-release" ]; then
+    build_deb
+    publish_artifacts
+    log "PASS version=$VERSION arch=$ARCH mode=formal-release deb=$DEB_NAME"
+    return 0
+  fi
   resolve_appimagetool
   build_appimage
   build_deb
   publish_artifacts
-  log "PASS version=$VERSION arch=$ARCH appimage=$APPIMAGE_NAME deb=$DEB_NAME"
+  log "PASS version=$VERSION arch=$ARCH mode=local-test appimage=$APPIMAGE_NAME deb=$DEB_NAME"
 }
 
 main "$@"

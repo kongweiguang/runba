@@ -252,7 +252,10 @@ test("清单结构与签名验证拒绝浮点整数、未知字段、非法 URL 
     `{"schemaVersion":1,"sequence":1,"version":"2.0.0","artifacts":{"windows-x64":{"url":"https://updates.runba.dev/a.exe","size":1.0,"sha256":"${"a".repeat(64)}"}}}`,
     `{"schemaVersion":1,"sequence":1,"version":"2.0.0","artifacts":{"windows-x64":{"url":"https://updates.runba.dev/a.exe","size":${MAX_ARTIFACT_BYTES + 1},"sha256":"${"a".repeat(64)}"}}}`,
     `{"schemaVersion":1,"sequence":1,"version":"2.0.0","artifacts":{"linux-x64":{"url":"https://updates.runba.dev/a.exe","size":1,"sha256":"${"a".repeat(64)}"}}}`,
+    `{"schemaVersion":1,"sequence":1,"version":"2.0.0","artifacts":{"linux-x64":{"url":"https://updates.runba.dev/a.AppImage","size":1,"sha256":"${"a".repeat(64)}"}}}`,
     `{"schemaVersion":1,"sequence":1,"version":"2.0.0","notes":{"fr-FR":"x"},"artifacts":{"windows-x64":{"url":"https://updates.runba.dev/a.exe","size":1,"sha256":"${"a".repeat(64)}"}}}`,
+    `{"schemaVersion":1,"sequence":1,"version":"2.0.0","artifacts":{"windows-x64":{"url":"https://updates.runba.dev/a.msi","size":1,"sha256":"${"a".repeat(64)}"}}}`,
+    `{"schemaVersion":1,"sequence":1,"version":"2.0.0","artifacts":{"macos-x64":{"url":"https://updates.runba.dev/a.pkg","size":1,"sha256":"${"a".repeat(64)}"}}}`,
   ];
   for (const text of invalidManifests) {
     assert.throws(() => parseManifestBytes(Buffer.from(text, "utf8")), /清单|制品|URL|notes|字段|版本|大小|摘要|扩展名|数量|出现|字面量|目标/u);

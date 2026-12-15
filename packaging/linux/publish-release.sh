@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # @author kongweiguang
-# P24g Linux 发行产物整组发布器：先在 OutDir 内构造完整事务目录并备份旧五件，再
+# P24g Linux 发行产物整组发布器：先在 OutDir 内构造完整事务目录并备份旧集（正式三件或本地测试五件），再
 # 逐项原子替换；任一步失败按清单逆序恢复旧集合并删除事务目录，避免新旧混合产物。
+# P26gh3 正式安装版只允许 DEB/.deb.sha256/SHA256SUMS，本地测试保留含 AppImage 的五件。
 # 启动时先恢复上次异常中断遗留的未提交事务；固定文件名目录无法提供跨文件系统
 # 级原子快照，因此不承诺 SIGKILL/断电时 OutDir 在恢复前立即一致，文档如实说明。
 set -euo pipefail
@@ -13,6 +14,7 @@ TXN_DIR=""
 APP_NAME=""
 DEB_NAME=""
 STAGE_FILES=()
+HAS_APPIMAGE=0
 
 # 统一前缀日志，便于 package.sh 把整组发布过程写入构建证据。
 log() {
@@ -56,8 +58,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# 校验暂存目录恰好包含约定五件普通文件且自身校验和通过；在触碰 OutDir 前拒绝
-# 非普通文件、隐藏文件、路径穿越或多余文件，防止把不完整集合带入事务。
+# 校验暂存目录是两种合法集合之一：
+# - 正式安装版 3 件：Runba-<ver>-linux-<arch>.deb、.deb.sha256、SHA256SUMS（不含 AppImage）；
+# - 本地测试 5 件：AppImage、DEB、两者 .sha256 与 SHA256SUMS。
+# 同时拒绝非普通文件、隐藏文件、路径穿越、多余文件并回读校验和。
 validate_stage() {
   local stage="$1"
   [ -d "$stage" ] || die "StageDir 不存在或不是目录：$stage"
@@ -65,7 +69,10 @@ validate_stage() {
   bad="$(find "$stage" -mindepth 1 -maxdepth 1 ! -type f -print -quit)"
   [ -z "$bad" ] || die "StageDir 包含非普通文件：$bad"
   mapfile -t STAGE_FILES < <(find "$stage" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
-  [ "${#STAGE_FILES[@]}" -eq 5 ] || die "StageDir 必须恰好包含 5 个文件，实际 ${#STAGE_FILES[@]}"
+  local count="${#STAGE_FILES[@]}"
+  if [ "$count" -ne 3 ] && [ "$count" -ne 5 ]; then
+    die "StageDir 必须恰好包含 3 个正式安装版文件（DEB/.deb.sha256/SHA256SUMS）或 5 个本地测试文件（含 AppImage），实际 $count"
+  fi
   local name app_count=0 deb_count=0
   for name in "${STAGE_FILES[@]}"; do
     case "$name" in
@@ -82,17 +89,27 @@ validate_stage() {
         ;;
     esac
   done
-  [ "$app_count" -eq 1 ] || die "StageDir 必须恰好包含一个 .AppImage，实际 $app_count"
   [ "$deb_count" -eq 1 ] || die "StageDir 必须恰好包含一个 .deb，实际 $deb_count"
   local expected actual
-  expected="$(printf '%s\n' "$APP_NAME" "${APP_NAME}.sha256" "$DEB_NAME" "${DEB_NAME}.sha256" SHA256SUMS | LC_ALL=C sort)"
   actual="$(printf '%s\n' "${STAGE_FILES[@]}" | LC_ALL=C sort)"
-  [ "$expected" = "$actual" ] || die "StageDir 文件集合不是约定的 AppImage/DEB/两个 .sha256/SHA256SUMS"
+  if [ "$count" -eq 5 ]; then
+    [ "$app_count" -eq 1 ] || die "StageDir 必须恰好包含一个 .AppImage，实际 $app_count"
+    expected="$(printf '%s\n' "$APP_NAME" "${APP_NAME}.sha256" "$DEB_NAME" "${DEB_NAME}.sha256" SHA256SUMS | LC_ALL=C sort)"
+    [ "$expected" = "$actual" ] || die "StageDir 文件集合不是约定的 AppImage/DEB/两个 .sha256/SHA256SUMS"
+    HAS_APPIMAGE=1
+  else
+    [ "$app_count" -eq 0 ] || die "正式 StageDir 不得包含 AppImage，实际 $app_count"
+    expected="$(printf '%s\n' "$DEB_NAME" "${DEB_NAME}.sha256" SHA256SUMS | LC_ALL=C sort)"
+    [ "$expected" = "$actual" ] || die "正式 StageDir 文件集合不是约定的 DEB/.deb.sha256/SHA256SUMS"
+    HAS_APPIMAGE=0
+  fi
+  local checksum_files=(SHA256SUMS "${DEB_NAME}.sha256")
+  if [ "$HAS_APPIMAGE" -eq 1 ]; then
+    checksum_files+=("${APP_NAME}.sha256")
+  fi
   (
     cd "$stage"
-    sha256sum -c SHA256SUMS >/dev/null
-    sha256sum -c "${APP_NAME}.sha256" >/dev/null
-    sha256sum -c "${DEB_NAME}.sha256" >/dev/null
+    sha256sum -c "${checksum_files[@]}" >/dev/null
   ) || die "StageDir 自带校验文件回读失败"
 }
 
@@ -266,7 +283,11 @@ publish_group() {
       rollback_or_die "替换目标失败：$name"
     fi
   done
-  if ! (cd "$OUT_DIR" && sha256sum -c "${APP_NAME}.sha256" "${DEB_NAME}.sha256" SHA256SUMS) >"$TXN_DIR/verify.log" 2>&1; then
+  local checksum_files=(SHA256SUMS "${DEB_NAME}.sha256")
+  if [ "$HAS_APPIMAGE" -eq 1 ]; then
+    checksum_files+=("${APP_NAME}.sha256")
+  fi
+  if ! (cd "$OUT_DIR" && sha256sum -c "${checksum_files[@]}") >"$TXN_DIR/verify.log" 2>&1; then
     cat "$TXN_DIR/verify.log" >&2
     rollback_or_die "发布后校验文件回读失败"
   fi
@@ -276,8 +297,8 @@ publish_group() {
   log "published_group files=${STAGE_FILES[*]}"
 }
 
-# 主流程检查参数、校验暂存五件、恢复旧事务、预检目标槽位并执行整组替换；
-# 成功时只留下新五件，失败时恢复旧五件且不留 .runba-p24g-txn-* 目录。
+# 主流程检查参数、校验暂存件数（正式三件或本地测试五件）、恢复旧事务、预检目标槽位并执行整组替换；
+# 成功时只留下新集合，失败时恢复旧集合并且不留 .runba-p24g-txn-* 目录。
 main() {
   if [ "$#" -ne 2 ]; then
     usage_error "需要 StageDir 与 OutDir 两个绝对路径"
@@ -295,6 +316,10 @@ main() {
   [ -n "$STAGE_DIR" ] || usage_error "StageDir 不能是根目录"
   [ -n "$OUT_DIR" ] || usage_error "OutDir 不能是根目录"
   validate_stage "$STAGE_DIR"
+  if [ "$HAS_APPIMAGE" -eq 0 ] && [ -d "$OUT_DIR" ]; then
+    stale="$(find "$OUT_DIR" -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.AppImage.sha256' \) -print -quit)"
+    [ -z "$stale" ] || die "正式发布目标目录存在 AppImage 或 AppImage 校验文件：$stale；拒绝发布正式三件"
+  fi
   if [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; then
     die "OutDir 已存在但不是目录：$OUT_DIR"
   fi

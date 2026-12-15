@@ -1,16 +1,18 @@
 # @author kongweiguang
 # Runba Windows 正式签名门禁（只读公开 Authenticode 信息；不调用签名工具、不接触私钥或证书存储）。
 #
-# 正式发行顺序：
+# 正式发行顺序（P26gh3：正式包仅安装版 setup.exe + 清单 + SHA256SUMS，不再生成便携 ZIP）：
 #   1) 三件 exe 先由受控执行器签名（Valid + 可信时间戳 + 指定签名者）；
-#   2) package.ps1 用已签三件生成安装包、便携 ZIP、清单与 SHA256SUMS（setup 此时未签）；
-#   3) setup.exe 再由受控执行器签名（不修改 ZIP/三件载荷）；
+#   2) package.ps1 -ReleaseMode formal-release 用已签三件只生成安装包 setup.exe、清单与 SHA256SUMS（setup 此时未签）；
+#   3) setup.exe 再由受控执行器签名（不修改三件载荷）；
 #   4) 运行本脚本 -SealAfterExternalSigning：验证 setup 与三件载荷均已签有效、签名者与时间戳一致，
-#      并核对 ZIP 内三件、载荷目录与清单摘要一致后，才把签名后 setup 哈希与验证元数据封存到
-#      清单和 SHA256SUMS。默认正式校验（不带 -SealAfterExternalSigning）只接受已封存且一致的状态。
+#      并核对载荷目录与清单摘要一致后，才把签名后 setup 哈希与验证元数据封存到清单和 SHA256SUMS。
+#      默认正式校验（不带 -SealAfterExternalSigning）只接受已封存且一致的状态。
+# - 为兼容本地测试/preview 与既有隔离夹具，清单保留 portableZip 时仍按旧规则校验便携 ZIP；
+#   正式清单不含 portableZip 时按仅安装版校验并拒绝目录中残留便携 ZIP。
 # - P24x2 windows-refresh-hashes.ps1 可先把 setup 哈希刷新为签名后值再交给本门禁；本脚本同时支持
 #   “未刷新（清单与 SHA256SUMS 仍一致记录签名前 setup 哈希）”与“已刷新到签名后哈希且尚未封存”两种
-#   合法过渡状态，二者都必须满足签名/时间戳/ZIP/载荷/清单一致性，避免封存哈希循环依赖。
+#   合法过渡状态，二者都必须满足签名/时间戳/载荷/清单一致性，避免封存哈希循环依赖。
 # - -TestSignatureFixturePath 仅用于隔离临时目录模拟正反测试，拒绝非 TEMP 产物/载荷/夹具；
 #   模拟不会接触真实密钥或证书，也不是正式签名证据。
 # - -AllowUnsignedLocalTest 仅核对本地未签名构建如实标记，不要求也不接受伪造签名。
@@ -135,14 +137,23 @@ function Resolve-GatePaths {
     if ([string]$manifest.artifacts.setup.name -cne $expectedSetupName) {
         throw "清单 setup 文件名不符：期望 $expectedSetupName，实际 $($manifest.artifacts.setup.name)"
     }
-    if ([string]$manifest.artifacts.portableZip.name -cne $expectedZipName) {
-        throw "清单 portableZip 文件名不符：期望 $expectedZipName，实际 $($manifest.artifacts.portableZip.name)"
-    }
+    $hasPortable = ($null -ne $manifest.artifacts) -and ($null -ne $manifest.artifacts.PSObject.Properties['portableZip'])
     $setupPath = Join-Path $artifacts $expectedSetupName
-    $zipPath = Join-Path $artifacts $expectedZipName
     $sumsPath = Join-Path $artifacts 'SHA256SUMS.txt'
+    $zipPath = ''
+    $zipName = ''
+    if ($hasPortable) {
+        if ([string]$manifest.artifacts.portableZip.name -cne $expectedZipName) {
+            throw "清单 portableZip 文件名不符：期望 $expectedZipName，实际 $($manifest.artifacts.portableZip.name)"
+        }
+        $zipPath = Join-Path $artifacts $expectedZipName
+        $zipName = $expectedZipName
+        Get-RegularFileItem $zipPath 'Windows 便携 ZIP' | Out-Null
+    }
+    elseif (Test-Path -LiteralPath (Join-Path $artifacts $expectedZipName)) {
+        throw "清单为正式安装版（无 portableZip），但产物目录仍包含便携 ZIP：$expectedZipName"
+    }
     Get-RegularFileItem $setupPath 'Windows 安装包' | Out-Null
-    Get-RegularFileItem $zipPath 'Windows 便携 ZIP' | Out-Null
     Get-RegularFileItem $sumsPath 'SHA256SUMS.txt' | Out-Null
     return [pscustomobject]@{
         artifacts = $artifacts
@@ -154,7 +165,8 @@ function Resolve-GatePaths {
         setupPath = $setupPath
         setupName = $expectedSetupName
         zipPath = $zipPath
-        zipName = $expectedZipName
+        zipName = $zipName
+        hasPortable = $hasPortable
         sumsPath = $sumsPath
     }
 }
@@ -396,6 +408,7 @@ function Test-SignedState([object]$Paths, [string]$Subject, [string]$Thumbprint,
     $issues = [System.Collections.Generic.List[string]]::new()
     $records = [ordered]@{}
     $manifest = $Paths.manifest
+    $hasPortable = [bool]$Paths.hasPortable
     $expectedNames = @('runba.exe', 'runba-script-worker.exe', 'runba-plugin-host.exe')
     $expectedEntries = @('runba.exe', 'runba-script-worker.exe', 'runba-plugin-host.exe', 'Runba.portable', 'README.txt', 'SHA256SUMS.txt')
     if ([string]::IsNullOrWhiteSpace($Subject)) { $issues.Add('ExpectedSubject 不能为空') }
@@ -455,9 +468,11 @@ function Test-SignedState([object]$Paths, [string]$Subject, [string]$Thumbprint,
         }
     }
 
-    # 校验便携 ZIP 文件哈希、条目集合、空 Runba.portable、内部校验和以及条目内容与清单/ZIP/载荷一致。
+    # 校验便携 ZIP 文件哈希、条目集合、空 Runba.portable、内部校验和以及条目内容与清单/ZIP/载荷一致；
+    # 正式安装版清单不含 portableZip 时跳过本段，由 Resolve-GatePaths 拒绝目录残留便携 ZIP。
     $zipState = $null
     $zipItem = $null
+    if ($hasPortable) {
     try {
         $zipItem = Get-RegularFileItem $Paths.zipPath 'Windows 便携 ZIP'
         $zipSha = Get-Sha256Hex $Paths.zipPath
@@ -506,18 +521,26 @@ function Test-SignedState([object]$Paths, [string]$Subject, [string]$Thumbprint,
     catch {
         $issues.Add("便携 ZIP 校验失败：$($_.Exception.Message)")
     }
+    }
 
-    # 校验 SHA256SUMS 必须恰好两项且与当前 ZIP 一致；setup 哈希按未封存/已封存状态分别校验。
+    # 校验 SHA256SUMS：本地测试清单列出 setup 与便携 ZIP 两项；正式安装版只列出 setup 一项。
     $sumMap = @{}
     try { $sumMap = Read-SumsMap $Paths.sumsPath }
     catch { $issues.Add($_.Exception.Message) }
     if ($sumMap.Count -gt 0) {
-        if (($sumMap.Count -ne 2) -or (-not $sumMap.ContainsKey($Paths.setupName)) -or (-not $sumMap.ContainsKey($Paths.zipName))) {
-            $issues.Add('SHA256SUMS.txt 必须恰好列出 setup 与 portable zip 两项')
+        if ($hasPortable) {
+            if (($sumMap.Count -ne 2) -or (-not $sumMap.ContainsKey($Paths.setupName)) -or (-not $sumMap.ContainsKey($Paths.zipName))) {
+                $issues.Add('SHA256SUMS.txt 必须恰好列出 setup 与 portable zip 两项')
+            }
+            if ($sumMap.ContainsKey($Paths.zipName) -and (Test-Path -LiteralPath $Paths.zipPath -PathType Leaf)) {
+                if ($sumMap[$Paths.zipName] -ne (Get-Sha256Hex $Paths.zipPath)) {
+                    $issues.Add('SHA256SUMS 与当前便携 ZIP 哈希不一致')
+                }
+            }
         }
-        if ($sumMap.ContainsKey($Paths.zipName) -and (Test-Path -LiteralPath $Paths.zipPath -PathType Leaf)) {
-            if ($sumMap[$Paths.zipName] -ne (Get-Sha256Hex $Paths.zipPath)) {
-                $issues.Add('SHA256SUMS 与当前便携 ZIP 哈希不一致')
+        else {
+            if (($sumMap.Count -ne 1) -or (-not $sumMap.ContainsKey($Paths.setupName))) {
+                $issues.Add('正式安装版 SHA256SUMS.txt 必须恰好列出 setup 一项（不含便携 ZIP）')
             }
         }
     }
@@ -593,8 +616,8 @@ function Test-SignedState([object]$Paths, [string]$Subject, [string]$Thumbprint,
         records = $records
         setupSha256 = $setupSha
         setupSize = $setupSize
-        zipSha256 = if (Test-Path -LiteralPath $Paths.zipPath -PathType Leaf) { Get-Sha256Hex $Paths.zipPath } else { '' }
-        zipSize = if (Test-Path -LiteralPath $Paths.zipPath -PathType Leaf) { [int64](Get-RegularFileItem $Paths.zipPath 'Windows 便携 ZIP').Length } else { 0 }
+        zipSha256 = if ($hasPortable -and (Test-Path -LiteralPath $Paths.zipPath -PathType Leaf)) { Get-Sha256Hex $Paths.zipPath } else { '' }
+        zipSize = if ($hasPortable -and (Test-Path -LiteralPath $Paths.zipPath -PathType Leaf)) { [int64](Get-RegularFileItem $Paths.zipPath 'Windows 便携 ZIP').Length } else { 0 }
         sealedState = $sealedState
     }
 }
@@ -602,8 +625,14 @@ function Test-SignedState([object]$Paths, [string]$Subject, [string]$Thumbprint,
 # 将验证通过的签名后 setup 哈希与公开验证元数据事务式写回清单与 SHA256SUMS；失败恢复原字节。
 function Seal-VerifiedArtifacts([object]$Paths, [object]$Verification) {
     if (-not $Verification.ok) { throw '签名状态验证未通过，拒绝封存' }
+    $hasPortable = [bool]$Paths.hasPortable
     if ($Verification.sealedState) {
-        Write-Host '[signing-gate] 清单已封存且当前签名/哈希/ZIP/载荷全部一致，幂等通过'
+        if ($hasPortable) {
+            Write-Host '[signing-gate] 清单已封存且当前签名/哈希/ZIP/载荷全部一致，幂等通过'
+        }
+        else {
+            Write-Host '[signing-gate] 正式安装版清单已封存且当前签名/哈希/载荷全部一致，幂等通过'
+        }
         return
     }
     $manifest = $Paths.manifest
@@ -612,8 +641,10 @@ function Seal-VerifiedArtifacts([object]$Paths, [object]$Verification) {
     Set-ObjectProp $manifest.artifacts.setup 'size' ([int64]$Verification.setupSize)
     Set-ObjectProp $manifest.artifacts.setup 'sha256' $Verification.setupSha256
     Set-ObjectProp $manifest.artifacts.setup 'authenticodeStatus' 'Valid'
-    Set-ObjectProp $manifest.artifacts.portableZip 'size' ([int64]$Verification.zipSize)
-    Set-ObjectProp $manifest.artifacts.portableZip 'sha256' $Verification.zipSha256
+    if ($hasPortable) {
+        Set-ObjectProp $manifest.artifacts.portableZip 'size' ([int64]$Verification.zipSize)
+        Set-ObjectProp $manifest.artifacts.portableZip 'sha256' $Verification.zipSha256
+    }
     Set-ObjectProp $manifest.signing 'performed' $true
     Set-ObjectProp $manifest.signing 'verified' $true
     Set-ObjectProp $manifest.signing 'verifiedBy' 'packaging/windows/signing-gate.ps1'
@@ -624,7 +655,12 @@ function Seal-VerifiedArtifacts([object]$Paths, [object]$Verification) {
     Set-ObjectProp $manifest.signing 'timestampPresent' $true
     Set-ObjectProp $manifest.signing 'timestampSubject' $setupSig.timeStamperSubject
     Set-ObjectProp $manifest.signing 'timestampThumbprint' $setupSig.timeStamperThumbprint
-    Set-ObjectProp $manifest.signing 'note' '外部代码签名已由独立签名门禁验证（setup 后签、三件载荷先签；全部 Valid、含时间戳、签名者主题/指纹匹配，ZIP/载荷/清单一致）；本脚本不执行签名，也不接触私钥或证书存储。'
+    $sealNote = if ($hasPortable) {
+        '外部代码签名已由独立签名门禁验证（setup 后签、三件载荷先签；全部 Valid、含时间戳、签名者主题/指纹匹配，ZIP/载荷/清单一致）；本脚本不执行签名，也不接触私钥或证书存储。'
+    } else {
+        '外部代码签名已由独立签名门禁验证（正式仅安装版：setup 后签、三件载荷先签；全部 Valid、含时间戳、签名者主题/指纹匹配，载荷/清单一致）；本脚本不执行签名，也不接触私钥或证书存储。'
+    }
+    Set-ObjectProp $manifest.signing 'note' $sealNote
     foreach ($binary in @($manifest.binaries)) {
         Set-ObjectProp $binary 'authenticodeStatus' 'Valid'
     }
@@ -635,7 +671,11 @@ function Seal-VerifiedArtifacts([object]$Paths, [object]$Verification) {
         Set-ObjectProp $manifest.signing 'testFixture' $true
     }
     $manifestJson = ($manifest | ConvertTo-Json -Depth 16) + "`n"
-    $sumsText = "$($Verification.setupSha256)  $($Paths.setupName)`n$($Verification.zipSha256)  $($Paths.zipName)`n"
+    $sumsText = if ($hasPortable) {
+        "$($Verification.setupSha256)  $($Paths.setupName)`n$($Verification.zipSha256)  $($Paths.zipName)`n"
+    } else {
+        "$($Verification.setupSha256)  $($Paths.setupName)`n"
+    }
     $manifestBackup = [System.IO.File]::ReadAllBytes($Paths.manifestPath)
     $sumsBackup = [System.IO.File]::ReadAllBytes($Paths.sumsPath)
     try {
@@ -643,11 +683,14 @@ function Seal-VerifiedArtifacts([object]$Paths, [object]$Verification) {
         Write-AtomicUtf8 -Path $Paths.sumsPath -Text $sumsText
         $readback = Get-Content -LiteralPath $Paths.manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $readbackSums = Read-SumsMap $Paths.sumsPath
-        if (([string]$readback.artifacts.setup.sha256 -ne $Verification.setupSha256) -or
-            ([string]$readback.signing.verifiedBy -ne 'packaging/windows/signing-gate.ps1') -or
-            ($readback.signing.performed -ne $true) -or
-            ($readbackSums[$Paths.setupName] -ne $Verification.setupSha256) -or
-            ($readbackSums[$Paths.zipName] -ne $Verification.zipSha256)) {
+        $readbackOk = ([string]$readback.artifacts.setup.sha256 -eq $Verification.setupSha256) -and
+            ([string]$readback.signing.verifiedBy -eq 'packaging/windows/signing-gate.ps1') -and
+            ($readback.signing.performed -eq $true) -and
+            ($readbackSums[$Paths.setupName] -eq $Verification.setupSha256)
+        if ($hasPortable) {
+            $readbackOk = $readbackOk -and ($readbackSums[$Paths.zipName] -eq $Verification.zipSha256)
+        }
+        if (-not $readbackOk) {
             throw '封存后回读清单/SHA256SUMS 不一致'
         }
     }
@@ -656,7 +699,12 @@ function Seal-VerifiedArtifacts([object]$Paths, [object]$Verification) {
         try { Restore-AtomicBytes $Paths.sumsPath $sumsBackup } catch { }
         throw
     }
-    Write-Host "[signing-gate] 已封存签名后 setup 哈希与验证元数据：setup=$($Verification.setupSha256) zip=$($Verification.zipSha256)"
+    if ($hasPortable) {
+        Write-Host "[signing-gate] 已封存签名后 setup 哈希与验证元数据：setup=$($Verification.setupSha256) zip=$($Verification.zipSha256)"
+    }
+    else {
+        Write-Host "[signing-gate] 已封存签名后 setup 哈希与验证元数据（正式仅安装版）：setup=$($Verification.setupSha256)"
+    }
 }
 
 # 本地未签名模式：核对清单/校验和/安装包三处都如实标记未签名且哈希一致，不要求也不接受伪造签名。
@@ -714,7 +762,8 @@ try {
         foreach ($issue in $verification.issues) { Write-Host "[signing-gate][FAIL] $issue" }
         exit 1
     }
-    Write-Host '[signing-gate] 正式签名校验通过：setup 与三件载荷均 Valid、带时间戳且签名者匹配；ZIP/载荷/清单一致，清单已封存'
+    $scopeText = if ([bool]$paths.hasPortable) { 'ZIP/载荷/清单一致' } else { '载荷/清单一致（正式仅安装版，无便携 ZIP）' }
+    Write-Host "[signing-gate] 正式签名校验通过：setup 与三件载荷均 Valid、带时间戳且签名者匹配；$scopeText，清单已封存"
     exit 0
 }
 catch {

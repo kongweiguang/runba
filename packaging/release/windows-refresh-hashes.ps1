@@ -6,6 +6,8 @@
 #   验证通过后才由 -SealAfterExternalSigning 写入签名元数据；安装器在 package.ps1 之后
 #   才被外部签名，因此必须先把签名后 setup 的大小/SHA-256 重算写回清单与 SHA256SUMS，
 #   再交给 signing-gate 校验封存。脚本不改变 setup/zip/exe 字节，不读取证书或私钥。
+# - P26gh3 正式发行仅安装版：正式清单不含 portableZip 时只刷新 setup 与单行 SHA256SUMS，
+#   并拒绝目录中残留的便携 ZIP；本地测试清单仍保留 setup+便携 ZIP 双项刷新。
 
 [CmdletBinding()]
 param(
@@ -47,28 +49,51 @@ try {
     $zipPath = Join-Path $artifacts $zipName
     $manifestPath = Join-Path $artifacts $manifestName
     $sumsPath = Join-Path $artifacts 'SHA256SUMS.txt'
-    foreach ($path in @($setupPath, $zipPath, $manifestPath, $sumsPath)) {
+    foreach ($path in @($setupPath, $manifestPath, $sumsPath)) {
         $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         if ($null -eq $item -or $item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
             throw "缺少普通非重解析点文件：$(Split-Path -Leaf $path)"
         }
     }
     $setupSha = Get-Sha256Hex $setupPath
-    $zipSha = Get-Sha256Hex $zipPath
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ([string]$manifest.product -ne 'Runba' -or [string]$manifest.version -ne $Version -or [string]$manifest.arch -ne $Arch) {
         throw 'Windows 清单 product/version/arch 不一致'
     }
-    if ([string]$manifest.artifacts.portableZip.name -ne $zipName -or [string]$manifest.artifacts.portableZip.sha256 -ne $zipSha) {
-        throw '便携包文件名或哈希与清单不一致，拒绝刷新'
+    $portableProp = if ($null -ne $manifest.artifacts) { $manifest.artifacts.PSObject.Properties['portableZip'] } else { $null }
+    $hasPortable = ($null -ne $portableProp)
+    $zipSha = ''
+    if ($hasPortable) {
+        $zipItem = Get-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $zipItem -or $zipItem.PSIsContainer -or (($zipItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "缺少普通非重解析点文件：$zipName"
+        }
+        $zipSha = Get-Sha256Hex $zipPath
+        if ([string]$manifest.artifacts.portableZip.name -ne $zipName -or [string]$manifest.artifacts.portableZip.sha256 -ne $zipSha) {
+            throw '便携包文件名或哈希与清单不一致，拒绝刷新'
+        }
+    }
+    else {
+        if (Test-Path -LiteralPath $zipPath) {
+            throw '正式安装版清单不含 portableZip，但产物目录仍存在便携 ZIP，拒绝刷新'
+        }
     }
     $manifest.artifacts.setup.size = [int64](Get-Item -LiteralPath $setupPath).Length
     $manifest.artifacts.setup.sha256 = $setupSha
     $manifestJson = ($manifest | ConvertTo-Json -Depth 16) + "`n"
     Write-AtomicUtf8 -Path $manifestPath -Text $manifestJson
-    $sumsText = "$setupSha  $setupName`n$zipSha  $zipName`n"
+    $sumsText = if ($hasPortable) {
+        "$setupSha  $setupName`n$zipSha  $zipName`n"
+    } else {
+        "$setupSha  $setupName`n"
+    }
     Write-AtomicUtf8 -Path $sumsPath -Text $sumsText
-    Write-Host "[windows-refresh] 已重算签名后 setup 哈希并写回清单与 SHA256SUMS：sha256=$setupSha zip=$zipSha"
+    if ($hasPortable) {
+        Write-Host "[windows-refresh] 已重算签名后 setup 哈希并写回清单与 SHA256SUMS：sha256=$setupSha zip=$zipSha"
+    }
+    else {
+        Write-Host "[windows-refresh] 已重算签名后 setup 哈希并写回正式安装版清单与 SHA256SUMS：sha256=$setupSha（仅安装版）"
+    }
     exit 0
 }
 catch {

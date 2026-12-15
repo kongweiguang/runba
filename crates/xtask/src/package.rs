@@ -517,13 +517,15 @@ fn build_step(root: &Path, target: PackageTarget) -> Step {
 }
 
 /// 构造平台发行接口 v1 打包命令；Windows 使用 `pwsh -NoProfile -File` 命名参数，
-/// Linux/macOS 使用位置参数，路径一律传绝对路径以满足脚本契约。
+/// Linux/macOS 使用位置参数，路径一律传绝对路径以满足脚本契约。正式模式额外把
+/// `formal-release` 传给 Windows（-ReleaseMode）与 Linux（第五个位置参数），本地测试保持旧参数。
 fn package_step(
     root: &Path,
     target: PackageTarget,
     bin_dir: &Path,
     out_dir: &Path,
     version: &str,
+    mode: PackageMode,
 ) -> Step {
     let script = root.join(target.platform.packaging_script());
     let script_text = script.to_string_lossy().into_owned();
@@ -531,7 +533,7 @@ fn package_step(
     let out_text = out_dir.to_string_lossy().into_owned();
     match target.platform {
         Platform::Windows => {
-            let args = vec![
+            let mut args = vec![
                 "-NoProfile".to_owned(),
                 "-File".to_owned(),
                 script_text,
@@ -544,9 +546,26 @@ fn package_step(
                 "-Arch".to_owned(),
                 target.arch.id().to_owned(),
             ];
+            if mode == PackageMode::FormalRelease {
+                args.push("-ReleaseMode".to_owned());
+                args.push("formal-release".to_owned());
+            }
             Step::new_owned(root, "pwsh", args)
         }
-        Platform::Linux | Platform::Macos => {
+        Platform::Linux => {
+            let mut args = vec![
+                script_text,
+                bin_text,
+                out_text,
+                version.to_owned(),
+                target.arch.id().to_owned(),
+            ];
+            if mode == PackageMode::FormalRelease {
+                args.push("formal-release".to_owned());
+            }
+            Step::new_owned(root, "bash", args)
+        }
+        Platform::Macos => {
             let args = vec![
                 script_text,
                 bin_text,
@@ -1230,30 +1249,76 @@ fn validate_mode_environment(
     }
 }
 
-/// 返回平台发行 v1 应产出的固定文件名清单，用于打包后回读，避免脚本退出 0 但文件缺失。
-fn expected_output_files(target: PackageTarget, version: &str) -> Vec<String> {
+/// 返回平台发行 v1 应产出的固定文件名清单，用于打包后回读：正式仅为安装版
+/// （Windows setup.exe、Linux DEB、macOS DMG 与必要校验/清单），本地测试保留便携 ZIP/AppImage。
+fn expected_output_files(target: PackageTarget, version: &str, mode: PackageMode) -> Vec<String> {
     let platform = target.platform.id();
     let arch = target.arch.id();
     match target.platform {
-        Platform::Windows => vec![
-            format!("Runba-{version}-{platform}-{arch}-setup.exe"),
-            format!("Runba-{version}-{platform}-{arch}-portable.zip"),
-            format!("Runba-{version}-{platform}-{arch}-manifest.json"),
-            "SHA256SUMS.txt".to_owned(),
-        ],
-        Platform::Linux => vec![
-            format!("Runba-{version}-{platform}-{arch}.AppImage"),
-            format!("Runba-{version}-{platform}-{arch}.deb"),
-            format!("Runba-{version}-{platform}-{arch}.AppImage.sha256"),
-            format!("Runba-{version}-{platform}-{arch}.deb.sha256"),
-            "SHA256SUMS".to_owned(),
-        ],
+        Platform::Windows => {
+            if mode == PackageMode::FormalRelease {
+                vec![
+                    format!("Runba-{version}-{platform}-{arch}-setup.exe"),
+                    format!("Runba-{version}-{platform}-{arch}-manifest.json"),
+                    "SHA256SUMS.txt".to_owned(),
+                ]
+            } else {
+                vec![
+                    format!("Runba-{version}-{platform}-{arch}-setup.exe"),
+                    format!("Runba-{version}-{platform}-{arch}-portable.zip"),
+                    format!("Runba-{version}-{platform}-{arch}-manifest.json"),
+                    "SHA256SUMS.txt".to_owned(),
+                ]
+            }
+        }
+        Platform::Linux => {
+            if mode == PackageMode::FormalRelease {
+                vec![
+                    format!("Runba-{version}-{platform}-{arch}.deb"),
+                    format!("Runba-{version}-{platform}-{arch}.deb.sha256"),
+                    "SHA256SUMS".to_owned(),
+                ]
+            } else {
+                vec![
+                    format!("Runba-{version}-{platform}-{arch}.AppImage"),
+                    format!("Runba-{version}-{platform}-{arch}.deb"),
+                    format!("Runba-{version}-{platform}-{arch}.AppImage.sha256"),
+                    format!("Runba-{version}-{platform}-{arch}.deb.sha256"),
+                    "SHA256SUMS".to_owned(),
+                ]
+            }
+        }
         Platform::Macos => vec![
             format!("Runba-{version}-{platform}-{arch}.dmg"),
             format!("Runba-{version}-{platform}-{arch}.dmg.sha256"),
             format!("Runba-{version}-{platform}-{arch}.manifest.json"),
         ],
     }
+}
+
+/// 正式模式下拒绝输出目录残留便携 ZIP、AppImage 或单独 app 压缩包，防止只在下载页过滤。
+fn ensure_formal_installer_only_outputs(
+    target: PackageTarget,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let entries = fs::read_dir(out_dir)
+        .map_err(|error| format!("无法读取输出目录 {}: {error}", out_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("遍历输出目录失败: {error}"))?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let forbidden = match target.platform {
+            Platform::Windows => name.ends_with("-portable.zip"),
+            Platform::Linux => name.ends_with(".appimage") || name.ends_with(".appimage.sha256"),
+            Platform::Macos => name.ends_with(".app.zip"),
+        };
+        if forbidden {
+            return Err(format!(
+                "正式安装版输出不得包含非安装版产物：{}",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 解析标准 `sha256sum`/`shasum -a 256` 校验文件并回读实际文件摘要；拒绝绝对路径、分隔符、
@@ -1370,13 +1435,14 @@ fn verify_packaged_outputs(
     target: PackageTarget,
     out_dir: &Path,
     version: &str,
+    mode: PackageMode,
 ) -> Result<(), String> {
     let metadata = fs::symlink_metadata(out_dir)
         .map_err(|error| format!("打包脚本未产出输出目录 {}: {error}", out_dir.display()))?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
         return Err(format!("输出目录不是普通目录：{}", out_dir.display()));
     }
-    for name in expected_output_files(target, version) {
+    for name in expected_output_files(target, version, mode) {
         let path = out_dir.join(&name);
         let meta = fs::symlink_metadata(&path)
             .map_err(|error| format!("缺少预期发行产物 {name}: {error}"))?;
@@ -1385,6 +1451,9 @@ fn verify_packaged_outputs(
         }
     }
     ensure_no_loose_plugin_payload(out_dir)?;
+    if mode == PackageMode::FormalRelease {
+        ensure_formal_installer_only_outputs(target, out_dir)?;
+    }
     match target.platform {
         Platform::Windows => {
             verify_checksum_file(out_dir, "SHA256SUMS.txt")?;
@@ -1393,12 +1462,14 @@ fn verify_packaged_outputs(
             verify_checksum_file(out_dir, "SHA256SUMS")?;
             verify_checksum_file(
                 out_dir,
-                &format!("Runba-{version}-linux-{}.AppImage.sha256", target.arch.id()),
-            )?;
-            verify_checksum_file(
-                out_dir,
                 &format!("Runba-{version}-linux-{}.deb.sha256", target.arch.id()),
             )?;
+            if mode == PackageMode::LocalTest {
+                verify_checksum_file(
+                    out_dir,
+                    &format!("Runba-{version}-linux-{}.AppImage.sha256", target.arch.id()),
+                )?;
+            }
         }
         Platform::Macos => {
             verify_checksum_file(
@@ -1689,7 +1760,7 @@ fn execute_package(
     {
         return Err(PackageFailure::new(2, "输出目录解析异常".to_owned()));
     }
-    let step = package_step(root, target, &bin_dir, &out_dir, &version);
+    let step = package_step(root, target, &bin_dir, &out_dir, &version, options.mode);
     log_line(&format!(
         "[xtask] 调用发行接口 v1 打包（{}）：{}",
         if built_from_source {
@@ -1700,7 +1771,7 @@ fn execute_package(
         step.display
     ));
     run_step(&step).map_err(|failure| map_step_failure("平台打包入口", failure))?;
-    verify_packaged_outputs(target, &out_dir, &version)
+    verify_packaged_outputs(target, &out_dir, &version, options.mode)
         .map_err(|message| PackageFailure::new(1, format!("发行产物回读失败：{message}")))?;
 
     match (options.mode, target.platform) {
@@ -2064,7 +2135,14 @@ mod tests {
 
         let bin_dir = root.join("target").join("release");
         let out_linux = root.join("dist").join("linux-x64");
-        let linux = package_step(root, target, &bin_dir, &out_linux, "1.0.0");
+        let linux = package_step(
+            root,
+            target,
+            &bin_dir,
+            &out_linux,
+            "1.0.0",
+            PackageMode::LocalTest,
+        );
         assert_eq!(linux.program, "bash");
         assert_eq!(
             linux.args,
@@ -2089,6 +2167,7 @@ mod tests {
             &bin_dir,
             &out_windows,
             "1.0.0",
+            PackageMode::LocalTest,
         );
         assert_eq!(windows.program, "pwsh");
         assert_eq!(
@@ -2120,6 +2199,7 @@ mod tests {
             &bin_dir,
             &out_macos,
             "1.0.0",
+            PackageMode::LocalTest,
         );
         assert_eq!(macos.program, "bash");
         assert_eq!(
@@ -2133,6 +2213,41 @@ mod tests {
                 "1.0.0".to_owned(),
                 "x64".to_owned()
             ]
+        );
+
+        let linux_formal = package_step(
+            root,
+            target,
+            &bin_dir,
+            &out_linux,
+            "1.0.0",
+            PackageMode::FormalRelease,
+        );
+        assert_eq!(
+            linux_formal.args.last().map(String::as_str),
+            Some("formal-release")
+        );
+        let windows_formal = package_step(
+            root,
+            PackageTarget {
+                platform: Platform::Windows,
+                arch: Arch::Arm64,
+            },
+            &bin_dir,
+            &out_windows,
+            "1.0.0",
+            PackageMode::FormalRelease,
+        );
+        assert_eq!(
+            windows_formal.args.last().map(String::as_str),
+            Some("formal-release")
+        );
+        assert_eq!(
+            windows_formal
+                .args
+                .get(windows_formal.args.len() - 2)
+                .map(String::as_str),
+            Some("-ReleaseMode")
         );
     }
 

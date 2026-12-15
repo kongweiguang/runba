@@ -1,6 +1,11 @@
 # @author kongweiguang
 # P24x2 正式发行认证流程：仅 workflow_dispatch 且显式确认、通过受保护的 formal-release
-# 环境审批并提供独立授权令牌后执行；权限仅 contents: read，不执行推送/发布/上传 Release。
+# 环境审批并提供独立授权令牌后执行；默认权限仅 contents: read，不执行推送/发布/上传 Release。
+# P26gh2 仅在显式勾选 create_github_release_draft 后才在末尾用最小权限创建不公开的 GitHub Release 草稿；
+# 草稿上传后回读校验，禁止覆盖已有 Release，不自动公开，仍需发布负责人人工复核。
+# P26gh3 正式发行仅安装版：Windows setup.exe、Linux DEB、macOS DMG；不生成或发布 portable、AppImage、单独 app 压缩包。
+# P26gh4 需接触预置签名/公证/更新私钥工具的 formal-package 与 update-sign 改到受控 self-hosted runner；
+# 仍仅 workflow_dispatch 显式确认（confirm_formal_release 默认 false），不获取/不物化凭据，不自动执行。
 #
 # 可执行签名交接（仅在受控执行器可用）：
 # - Windows：xtask --build-only -> windows-sign.ps1 先签三件 exe -> xtask --prebuilt 打包
@@ -21,6 +26,15 @@ on:
         required: true
         type: boolean
         default: false
+      create_github_release_draft:
+        description: "仅在正式签名/认证通过后，显式选择创建不公开的 GitHub Release 草稿；默认关闭"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "create_github_release_draft 为 true 时必填：已存在且指向本次提交的 vX.Y.Z 标签"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -60,7 +74,13 @@ jobs:
     name: formal-package (${{ matrix.platform }}-${{ matrix.arch }})
     needs: preflight
     if: github.event_name == 'workflow_dispatch' && inputs.confirm_formal_release == true
-    runs-on: ${{ matrix.runner }}
+    # P26gh4：正式打包矩阵全部运行在受控 self-hosted runner；证书/HSM/钥匙串/公证 API 密钥
+    # 与签名/打包工具预置在受控环境，工作流只传路径/身份/公开配置，不获取、不物化私钥内容。
+    runs-on:
+      - self-hosted
+      - ${{ matrix.platform }}
+      - ${{ matrix.arch }}
+      - runba-formal-release
     environment: formal-release
     timeout-minutes: 180
     permissions:
@@ -71,22 +91,16 @@ jobs:
         include:
           - platform: windows
             arch: x64
-            runner: windows-2025
           - platform: windows
             arch: arm64
-            runner: windows-11-arm
           - platform: linux
             arch: x64
-            runner: ubuntu-22.04
           - platform: linux
             arch: arm64
-            runner: ubuntu-22.04-arm
           - platform: macos
             arch: x64
-            runner: macos-15-intel
           - platform: macos
             arch: arm64
-            runner: macos-15
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -135,7 +149,6 @@ jobs:
           for size in 16 32 48 64 128 256 512; do
             test -s "packaging/linux/icons/runba-${size}.png"
           done
-          bash packaging/linux/fetch-appimagetool.sh /var/tmp/runba-p24g-tools "${MATRIX_ARCH}"
 
       - name: Ensure and preflight Inno Setup 6 on Windows
         if: matrix.platform == 'windows'
@@ -409,7 +422,13 @@ jobs:
     name: controlled update-manifest signing handoff (P24u)
     needs: package-formal
     if: github.event_name == 'workflow_dispatch' && inputs.confirm_formal_release == true
-    runs-on: ubuntu-22.04
+    # P26gh4：更新清单签名改到受控 Linux x64 self-hosted runner；更新私钥文件由受控环境
+    # 预置在 RUNBA_UPDATE_PRIVATE_KEY_PATH 指向位置，工作流不读取/不写入/不上传私钥内容。
+    runs-on:
+      - self-hosted
+      - linux
+      - x64
+      - runba-formal-update-sign
     environment: formal-release
     timeout-minutes: 60
     permissions:
@@ -513,3 +532,147 @@ jobs:
           path: release-attestation.json
           if-no-files-found: error
           retention-days: 30
+
+  release-draft:
+    name: manual GitHub Release draft handoff (no public publish)
+    needs: attest
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_formal_release == true && inputs.create_github_release_draft == true
+    runs-on: ubuntu-22.04
+    environment: formal-release
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate opt-in release tag, version and commit
+        shell: bash
+        env:
+          REQUESTED_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node packaging/release/release-check.mjs version)"
+          TAG="${REQUESTED_RELEASE_TAG}"
+          if [[ -z "$TAG" || "$TAG" != "v$VERSION" ]]; then
+            echo "::error title=Invalid release tag::release_tag must equal v${VERSION}; got '${TAG}'."
+            exit 1
+          fi
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          if [[ "$HEAD_COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "::error title=Commit mismatch::Checkout HEAD does not match GITHUB_SHA."
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error title=Missing release tag::Create and push ${TAG} before dispatching this draft handoff."
+            exit 1
+          fi
+          TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
+          if [[ "$TAG_COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "::error title=Tag commit mismatch::${TAG} points to ${TAG_COMMIT}, not ${GITHUB_SHA}."
+            exit 1
+          fi
+          echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+      - name: Download verified Windows candidate bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: runba-formal-windows-*
+          path: staging
+          merge-multiple: true
+
+      - name: Download verified Linux candidate bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: runba-formal-linux-*
+          path: staging
+          merge-multiple: true
+
+      - name: Download verified macOS candidate bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: runba-formal-macos-*
+          path: staging
+          merge-multiple: true
+
+      - name: Download signed update manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: runba-update-formal
+          path: staging/release-update
+
+      - name: Download formal attestation report
+        uses: actions/download-artifact@v4
+        with:
+          name: runba-formal-attestation
+          path: staging/attestation
+
+      - name: Validate attestation and stage verified release assets
+        run: |
+          set -euo pipefail
+          node packaging/release/release-check.mjs draft-prepare \
+            --dist staging/dist \
+            --update-manifest-dir staging/release-update \
+            --attestation staging/attestation/release-attestation.json \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --commit "$GITHUB_SHA" \
+            --out release-draft
+
+      - name: Refuse to overwrite an existing GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error title=Release already exists::GitHub Release for ${RELEASE_TAG} already exists; refusing to overwrite or replace assets."
+            exit 1
+          fi
+
+      - name: Create unpublished GitHub Release draft and upload verified assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" \
+            --verify-tag \
+            --draft \
+            --title "Runba ${RELEASE_TAG}" \
+            --notes-file release-draft/release-notes.md \
+            release-draft/assets/*
+
+      - name: Read back draft metadata and uploaded assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,assets > release-view.json
+          mkdir -p uploaded
+          gh release download "$RELEASE_TAG" --dir uploaded
+          node packaging/release/release-check.mjs draft-verify \
+            --assets-dir uploaded \
+            --staged-dir release-draft/assets \
+            --release-view release-view.json \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --commit "$GITHUB_SHA"
+
+      - name: Record unpublished draft result
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "已创建不公开的 GitHub Release 草稿 ${RELEASE_TAG} 并回读校验；草稿未发布，需人工复核后决定是否公开。" >> "$GITHUB_STEP_SUMMARY"

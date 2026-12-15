@@ -656,7 +656,8 @@ verify_developer_id_signature() {
 	fi
 }
 
-# 打包 app ZIP 供 notarytool 首先公证应用本体，使后续 DMG 内应用可被 staple 离线校验。
+# 打包 app ZIP 供 notarytool 首先公证应用本体，使后续 DMG 内应用可被 staple 离线校验；
+# 该 ZIP 只存在于 OutDir 隐藏暂存目录供公证提交，不进入 OUTPUT_LIST，不作为独立 app 压缩包发布。
 zip_app_for_notary() {
 	ditto -c -k --keepParent "$APP_DIR" "$STAGE/Runba.app.zip" || die "创建公证 ZIP 失败"
 	if [ ! -f "$STAGE/Runba.app.zip" ]; then

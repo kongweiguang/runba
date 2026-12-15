@@ -4,8 +4,9 @@
 # 为什么需要独立证据：
 # - signing-gate.ps1 封存后的 manifest 布尔字段不能单独作为可信证明；该脚本重新对 setup
 #   与三件载荷调用 Get-AuthenticodeSignature，核对 Valid、可信时间戳、签名者主题/指纹、
-#   文件哈希、SHA256SUMS 与便携 ZIP（空 Runba.portable、无 Runba.cmd、无插件载荷），
-#   把实际观测值写成供 release-check.mjs 与发布审计复核的结构化证据。
+#   文件哈希与只列 setup 的 SHA256SUMS，把实际观测值写成供 release-check.mjs 与发布审计
+#   复核的结构化证据。
+# - P26gh3 正式发行仅安装版：拒绝含 portableZip 的清单或残留便携 ZIP，证据声明 installerOnly=true。
 # - 脚本只读产物并写 EvidencePath，不修改清单/包、不访问证书存储私钥，不执行发布。
 
 [CmdletBinding()]
@@ -21,7 +22,6 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
 
 # 输出验证阶段日志，不打印绝对用户路径或凭据。
 function Write-EvidenceLog([string]$Message) {
@@ -84,53 +84,6 @@ function Get-VerifiedSignature([string]$Path, [string]$Label, [string]$Thumbprin
     }
 }
 
-# 解析并核对便携 ZIP：固定 6 条目、Runba.portable 为空、无 Runba.cmd、无插件载荷。
-function Get-PortableZipEvidence([string]$ZipPath, [string[]]$ExpectedEntries) {
-    $stream = [System.IO.File]::Open($ZipPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-    try {
-        $archive = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Read, $false)
-        try {
-            $names = [System.Collections.Generic.List[string]]::new()
-            $portableLength = -1
-            foreach ($entry in $archive.Entries) {
-                $name = $entry.FullName
-                if ([string]::IsNullOrWhiteSpace($name) -or $name.Contains('/') -or $name.Contains('\') -or
-                    $name.Contains(':') -or $name.Contains('..') -or $name -notmatch '^[A-Za-z0-9._-]+$') {
-                    throw "便携 ZIP 条目名非法：$name"
-                }
-                if ($name.ToLowerInvariant().EndsWith('.runba') -or $name.ToLowerInvariant() -like 'plugin*') {
-                    throw "便携 ZIP 不应包含插件载荷：$name"
-                }
-                $names.Add($name)
-                if ($name -eq 'Runba.portable') { $portableLength = [int64]$entry.Length }
-            }
-            $expectedSorted = @($ExpectedEntries | Sort-Object)
-            $actualSorted = @($names | Sort-Object)
-            if ($expectedSorted.Count -ne $actualSorted.Count) {
-                throw "便携 ZIP 条目数量不符：期望 $($expectedSorted.Count)，实际 $($actualSorted.Count)"
-            }
-            for ($i = 0; $i -lt $expectedSorted.Count; $i++) {
-                if ($expectedSorted[$i] -cne $actualSorted[$i]) {
-                    throw "便携 ZIP 条目集合不符：期望 $($expectedSorted -join ', ')，实际 $($actualSorted -join ', ')"
-                }
-            }
-            if ($portableLength -ne 0) { throw '便携 ZIP 中 Runba.portable 必须存在且为 0 字节' }
-            if ($names -contains 'Runba.cmd') { throw '便携 ZIP 不得再包含 Runba.cmd' }
-            return [ordered]@{
-                entries = @($actualSorted)
-                portableMarkerEmpty = $true
-                runbaCmdAbsent = $true
-            }
-        }
-        finally {
-            $archive.Dispose()
-        }
-    }
-    finally {
-        $stream.Dispose()
-    }
-}
-
 try {
     $thumb = Get-NormalizedThumbprint $ExpectedThumbprint
     if ($thumb -notmatch '^[0-9A-F]{40,64}$' -or ($thumb.Length % 2 -ne 0)) {
@@ -146,10 +99,9 @@ try {
     if (-not (Test-Path -LiteralPath $payloads -PathType Container)) { throw "载荷目录不存在：$payloads" }
 
     $setupName = "Runba-$Version-windows-$Arch-setup.exe"
-    $zipName = "Runba-$Version-windows-$Arch-portable.zip"
     $manifestName = "Runba-$Version-windows-$Arch-manifest.json"
+    $portablePath = Join-Path $artifacts "Runba-$Version-windows-$Arch-portable.zip"
     $setupPath = Join-Path $artifacts $setupName
-    $zipPath = Join-Path $artifacts $zipName
     $manifestPath = Join-Path $artifacts $manifestName
     $sumsPath = Join-Path $artifacts 'SHA256SUMS.txt'
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -165,27 +117,28 @@ try {
     if (($null -ne $testFixtureProp) -and ($testFixtureProp.Value -eq $true)) {
         throw 'Windows 正式模式拒绝签名测试夹具封存的清单'
     }
+    $portableProp = if ($null -ne $manifest.artifacts) { $manifest.artifacts.PSObject.Properties['portableZip'] } else { $null }
+    if ($null -ne $portableProp) {
+        throw 'Windows 正式证据拒绝包含 portableZip 的清单；正式包仅允许安装版 setup.exe'
+    }
+    if (Test-Path -LiteralPath $portablePath) {
+        throw 'Windows 正式产物目录不得包含便携 ZIP'
+    }
 
     $setupSha = Get-Sha256Hex $setupPath
-    $zipSha = Get-Sha256Hex $zipPath
     $manifestSha = Get-Sha256Hex $manifestPath
     $sums = Read-SumsMap $sumsPath
-    if ($sums.Count -ne 2 -or -not $sums.ContainsKey($setupName) -or -not $sums.ContainsKey($zipName)) {
-        throw 'SHA256SUMS.txt 必须恰好列出 setup 与 portable zip'
+    if ($sums.Count -ne 1 -or -not $sums.ContainsKey($setupName)) {
+        throw 'SHA256SUMS.txt 必须恰好列出正式安装版 setup 一项'
     }
-    if ($sums[$setupName] -ne $setupSha -or $sums[$zipName] -ne $zipSha) {
-        throw 'SHA256SUMS.txt 与当前签名后安装包/便携包摘要不一致'
+    if ($sums[$setupName] -ne $setupSha) {
+        throw 'SHA256SUMS.txt 与当前签名后安装包摘要不一致'
     }
     if ([string]$manifest.artifacts.setup.name -ne $setupName -or [string]$manifest.artifacts.setup.sha256 -ne $setupSha -or
         [int64]$manifest.artifacts.setup.size -ne (Get-Item -LiteralPath $setupPath).Length -or
         [string]$manifest.artifacts.setup.authenticodeStatus -ne 'Valid') {
         throw '清单 setup 名称/大小/摘要/签名状态与当前文件不一致'
     }
-    if ([string]$manifest.artifacts.portableZip.name -ne $zipName -or [string]$manifest.artifacts.portableZip.sha256 -ne $zipSha -or
-        [int64]$manifest.artifacts.portableZip.size -ne (Get-Item -LiteralPath $zipPath).Length) {
-        throw '清单 portableZip 名称/大小/摘要与当前文件不一致'
-    }
-
     $setupSignature = Get-VerifiedSignature $setupPath 'setup' $thumb
     if ([string]$manifest.signing.signerSubject -ne $setupSignature.signerSubject -or
         (Get-NormalizedThumbprint ([string]$manifest.signing.signerThumbprint)) -ne $setupSignature.signerThumbprint -or
@@ -219,20 +172,6 @@ try {
         }
     }
 
-    $expectedZipEntries = @('runba.exe', 'runba-script-worker.exe', 'runba-plugin-host.exe', 'Runba.portable', 'README.txt', 'SHA256SUMS.txt')
-    $zipEvidence = Get-PortableZipEvidence $zipPath $expectedZipEntries
-    $manifestEntries = @($manifest.artifacts.portableZip.entries)
-    $manifestSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    foreach ($entryName in $manifestEntries) { [void]$manifestSet.Add([string]$entryName) }
-    if ($manifestEntries.Count -ne $expectedZipEntries.Count -or $manifestSet.Count -ne $expectedZipEntries.Count) {
-        throw '清单便携包条目数或集合与 ZIP 不一致'
-    }
-    foreach ($zipEntry in $zipEvidence.entries) {
-        if (-not $manifestSet.Contains([string]$zipEntry)) {
-            throw "清单便携包条目缺少 ZIP 条目：$zipEntry"
-        }
-    }
-
     $evidence = [ordered]@{
         schemaVersion = 1
         tool = 'packaging/release/windows-evidence.ps1'
@@ -252,14 +191,7 @@ try {
             timestampThumbprint = $setupSignature.timestampThumbprint
         }
         binaries = $binaryEvidence
-        portableZip = [ordered]@{
-            name = $zipName
-            size = [int64](Get-Item -LiteralPath $zipPath).Length
-            sha256 = $zipSha
-            entries = @($zipEvidence.entries)
-            portableMarkerEmpty = $zipEvidence.portableMarkerEmpty
-            runbaCmdAbsent = $zipEvidence.runbaCmdAbsent
-        }
+        installerOnly = $true
     }
     $evidenceFull = [System.IO.Path]::GetFullPath($EvidencePath)
     if ($evidenceFull -match '\\target\\soak(\\|$)') { throw '证据输出不得位于 target/soak' }

@@ -154,8 +154,9 @@ function makeStoredZip(entries) {
   return Buffer.concat([...localChunks, central, end]);
 }
 
-/** 构造 Windows 测试/正式合成产物与正式 Independent Authenticode 证据文件。 */
+/** 构造 Windows 测试/正式合成产物与正式 Independent Authenticode 证据文件；正式仅安装版。 */
 function makeWindowsFixture(dir, mode, arch = "x64") {
+  const formal = mode === "formal";
   const setupName = `Runba-${VERSION}-windows-${arch}-setup.exe`;
   const portableName = `Runba-${VERSION}-windows-${arch}-portable.zip`;
   const manifestName = `Runba-${VERSION}-windows-${arch}-manifest.json`;
@@ -167,12 +168,17 @@ function makeWindowsFixture(dir, mode, arch = "x64") {
     "README.txt",
     "SHA256SUMS.txt",
   ];
-  const zip = makeStoredZip(entryNames.map((name) => ({ name, data: name === "Runba.portable" ? Buffer.alloc(0) : Buffer.from(`fixture-${name}`) })));
+  const zip = formal
+    ? null
+    : makeStoredZip(entryNames.map((name) => ({ name, data: name === "Runba.portable" ? Buffer.alloc(0) : Buffer.from(`fixture-${name}`) })));
   const setup = Buffer.from(`fixture-windows-setup-${arch}`);
   fs.writeFileSync(path.join(dir, setupName), setup);
-  fs.writeFileSync(path.join(dir, portableName), zip);
-  fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), `${sha256(setup)}  ${setupName}\n${sha256(zip)}  ${portableName}\n`, "utf8");
-  const formal = mode === "formal";
+  if (!formal) {
+    fs.writeFileSync(path.join(dir, portableName), zip);
+    fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), `${sha256(setup)}  ${setupName}\n${sha256(zip)}  ${portableName}\n`, "utf8");
+  } else {
+    fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), `${sha256(setup)}  ${setupName}\n`, "utf8");
+  }
   const binaries = ["runba.exe", "runba-script-worker.exe", "runba-plugin-host.exe"].map((name) => ({
     name,
     size: 12,
@@ -180,6 +186,22 @@ function makeWindowsFixture(dir, mode, arch = "x64") {
     peMachine: arch === "x64" ? "0x8664" : "0xAA64",
     authenticodeStatus: formal ? "Valid" : "NotSigned",
   }));
+  const artifacts = {
+    setup: {
+      name: setupName,
+      size: setup.length,
+      sha256: sha256(setup),
+      authenticodeStatus: formal ? "Valid" : "NotSigned",
+    },
+  };
+  if (!formal) {
+    artifacts.portableZip = {
+      name: portableName,
+      size: zip.length,
+      sha256: sha256(zip),
+      entries: entryNames,
+    };
+  }
   const manifest = {
     schemaVersion: 1,
     product: "Runba",
@@ -187,20 +209,7 @@ function makeWindowsFixture(dir, mode, arch = "x64") {
     arch,
     generator: "packaging/windows/package.ps1",
     binaries,
-    artifacts: {
-      setup: {
-        name: setupName,
-        size: setup.length,
-        sha256: sha256(setup),
-        authenticodeStatus: formal ? "Valid" : "NotSigned",
-      },
-      portableZip: {
-        name: portableName,
-        size: zip.length,
-        sha256: sha256(zip),
-        entries: entryNames,
-      },
-    },
+    artifacts,
     signing: formal
       ? {
           performed: true,
@@ -227,6 +236,7 @@ function makeWindowsFixture(dir, mode, arch = "x64") {
       version: VERSION,
       arch,
       generatedAtUtc: "2026-12-15T00:00:00.000Z",
+      installerOnly: true,
       manifest: { name: manifestName, sha256: sha256(manifestBytes) },
       setup: {
         name: setupName,
@@ -250,14 +260,6 @@ function makeWindowsFixture(dir, mode, arch = "x64") {
         timestampSubject: "CN=Timestamp Test",
         timestampThumbprint: "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
       })),
-      portableZip: {
-        name: portableName,
-        size: zip.length,
-        sha256: sha256(zip),
-        entries: [...entryNames].sort(),
-        portableMarkerEmpty: true,
-        runbaCmdAbsent: true,
-      },
     };
     fs.writeFileSync(path.join(dir, evidenceName), `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
   }
@@ -350,14 +352,19 @@ function makeMacosFixture(dir, mode, arch = "arm64") {
   };
 }
 
-/** 构造 Linux 合成产物与三份校验文件，字段与 packaging/linux/package.sh 输出一致。 */
-function makeLinuxFixture(dir, arch = "x64") {
+/** 构造 Linux 合成产物与校验文件；测试保留 AppImage+DEB，正式仅 DEB 与校验文件。 */
+function makeLinuxFixture(dir, arch = "x64", mode = "test") {
+  const formal = mode === "formal";
   const appImageName = `Runba-${VERSION}-linux-${arch}.AppImage`;
   const debName = `Runba-${VERSION}-linux-${arch}.deb`;
-  fs.writeFileSync(path.join(dir, appImageName), Buffer.from(`fixture-linux-appimage-${arch}`));
   fs.writeFileSync(path.join(dir, debName), Buffer.from(`fixture-linux-deb-${arch}`));
-  writeChecksum(dir, `${appImageName}.sha256`, [appImageName]);
   writeChecksum(dir, `${debName}.sha256`, [debName]);
+  if (formal) {
+    writeChecksum(dir, "SHA256SUMS", [debName]);
+    return { appImageName, debName };
+  }
+  fs.writeFileSync(path.join(dir, appImageName), Buffer.from(`fixture-linux-appimage-${arch}`));
+  writeChecksum(dir, `${appImageName}.sha256`, [appImageName]);
   writeChecksum(dir, "SHA256SUMS", [appImageName, debName]);
   return { appImageName, debName };
 }
@@ -476,16 +483,23 @@ test("preflight 测试模式拒绝所有正式变量，正式模式校验 P24k2 
   assert.ok(!formalOk.stdout.includes(update.publicKeyText.split("\n")[1]));
 });
 
-test("Linux artifacts 回读校验和，正式模式必须由外部签名 P24u 更新清单覆盖且拒绝篡改", (t) => {
+test("Linux artifacts 区分测试 AppImage+DEB 与正式仅 DEB，正式模式由外部签名 P24u 更新清单覆盖且拒绝篡改或 AppImage", (t) => {
+  const testWork = makeTempDir(t, "linux-test");
+  const testDir = path.join(testWork, "linux-x64");
+  fs.mkdirSync(testDir, { recursive: true });
+  const testFixture = makeLinuxFixture(testDir);
+  const testArgs = ["artifacts", "--platform", "linux", "--arch", "x64", "--dir", testDir, "--version", VERSION, "--mode", "test"];
+  const testOk = runCli(testArgs);
+  assert.equal(testOk.code, 0, testOk.stderr);
+  assert.ok(testFixture.appImageName.endsWith(".AppImage"));
+
   const work = makeTempDir(t, "linux");
   const dist = path.join(work, "linux-x64");
   fs.mkdirSync(dist, { recursive: true });
-  const { debName, appImageName } = makeLinuxFixture(dist);
+  const { debName } = makeLinuxFixture(dist, "x64", "formal");
   const { env, update } = makeFormalEnv();
   const manifest = writeUpdateManifest(work, update, { "linux-x64": path.join(dist, debName) });
   const baseArgs = ["artifacts", "--platform", "linux", "--arch", "x64", "--dir", dist, "--version", VERSION];
-  const testOk = runCli([...baseArgs, "--mode", "test"]);
-  assert.equal(testOk.code, 0, testOk.stderr);
   const missingManifest = runCli([...baseArgs, "--mode", "formal"], env);
   assert.notEqual(missingManifest.code, 0);
   assert.match(missingManifest.stderr, /update-manifest-dir/u);
@@ -495,24 +509,36 @@ test("Linux artifacts 回读校验和，正式模式必须由外部签名 P24u �
   assert.equal(report.signing.mode, "external-signed-update-manifest");
   assert.equal(report.signing.fingerprintSha256, update.fingerprintSha256);
   assert.equal(report.signing.artifact.fileName, debName);
-  assert.ok(report.files.some((file) => file.name === appImageName));
+  assert.equal(report.files.length, 3);
+  assert.ok(report.files.some((file) => file.name === debName));
+  assert.ok(!report.files.some((file) => file.name.endsWith(".AppImage")));
+
+  // 正式目录出现 AppImage 时必须失败关闭，不能只靠下载页过滤。
+  const appName = `Runba-${VERSION}-linux-x64.AppImage`;
+  fs.writeFileSync(path.join(dist, appName), Buffer.from("legacy-appimage"), "utf8");
+  const appPresent = runCli([...baseArgs, "--mode", "formal", "--update-manifest-dir", manifest.dir], env);
+  assert.notEqual(appPresent.code, 0);
+  assert.match(appPresent.stderr, /AppImage/u);
+  fs.rmSync(path.join(dist, appName));
 
   // 篡改制品后，即使校验文件本身一致也会被签名更新清单摘要拒绝。
   fs.appendFileSync(path.join(dist, debName), "tampered");
   writeChecksum(dist, `${debName}.sha256`, [debName]);
-  writeChecksum(dist, "SHA256SUMS", [appImageName, debName]);
+  writeChecksum(dist, "SHA256SUMS", [debName]);
   const tamperedArtifact = runCli([...baseArgs, "--mode", "formal", "--update-manifest-dir", manifest.dir], env);
   assert.notEqual(tamperedArtifact.code, 0);
   assert.match(tamperedArtifact.stderr, /大小|SHA-256|摘要|校验/u);
 
   // 篡改签名清单字节后必须验签失败，而不是只看布尔标记。
-  const { debName: deb2, appImageName: app2 } = makeLinuxFixture(dist);
-  writeUpdateManifest(work, update, { "linux-x64": path.join(dist, deb2) });
-  fs.appendFileSync(path.join(manifest.dir, MANIFEST_FILE_NAME), " ");
-  const tamperedManifest = runCli([...baseArgs, "--mode", "formal", "--update-manifest-dir", manifest.dir], env);
+  const fresh = makeTempDir(t, "linux-signature");
+  const freshDist = path.join(fresh, "linux-x64");
+  fs.mkdirSync(freshDist, { recursive: true });
+  const { debName: deb2 } = makeLinuxFixture(freshDist, "x64", "formal");
+  const freshManifest = writeUpdateManifest(fresh, update, { "linux-x64": path.join(freshDist, deb2) });
+  fs.appendFileSync(path.join(freshManifest.dir, MANIFEST_FILE_NAME), " ");
+  const tamperedManifest = runCli(["artifacts", "--platform", "linux", "--arch", "x64", "--dir", freshDist, "--version", VERSION, "--mode", "formal", "--update-manifest-dir", freshManifest.dir], env);
   assert.notEqual(tamperedManifest.code, 0);
   assert.match(tamperedManifest.stderr, /签名|不匹配/u);
-  assert.ok(app2.length > 0 && deb2.length > 0);
 });
 
 test("Windows 测试 ZIP 必须含空 Runba.portable 且无 Runba.cmd；正式模式拒绝仅凭布尔标记", (t) => {
@@ -558,6 +584,13 @@ test("Windows 测试 ZIP 必须含空 Runba.portable 且无 Runba.cmd；正式�
   const formalOk = runCli([...formalArgs, "--windows-evidence", formalFixture.evidencePath], env);
   assert.equal(formalOk.code, 0, formalOk.stderr);
 
+  // 正式目录出现便携 ZIP 必须失败关闭，不能只靠发布时过滤。
+  fs.writeFileSync(path.join(formalDir, formalFixture.portableName), Buffer.from("legacy-portable"), "utf8");
+  const portablePresent = runCli([...formalArgs, "--windows-evidence", formalFixture.evidencePath], env);
+  assert.notEqual(portablePresent.code, 0);
+  assert.match(portablePresent.stderr, /不得包含便携 ZIP|portable/u);
+  fs.rmSync(path.join(formalDir, formalFixture.portableName));
+
   const evidence = JSON.parse(fs.readFileSync(formalFixture.evidencePath, "utf8"));
   evidence.setup.status = "NotSigned";
   fs.writeFileSync(formalFixture.evidencePath, JSON.stringify(evidence), "utf8");
@@ -583,6 +616,13 @@ test("macOS artifacts 区分 local-test 与 formal-release，正式模式要求�
   const formalOk = runCli([...formalArgs, "--macos-evidence", formalFixture.evidencePath], makeFormalEnv().env);
   assert.equal(formalOk.code, 0, formalOk.stderr);
 
+  // 正式目录出现单独 app 压缩包必须失败关闭。
+  fs.writeFileSync(path.join(formalDir, "Runba.app.zip"), "legacy-app-zip", "utf8");
+  const appArchive = runCli([...formalArgs, "--macos-evidence", formalFixture.evidencePath], makeFormalEnv().env);
+  assert.notEqual(appArchive.code, 0);
+  assert.match(appArchive.stderr, /app 压缩包/u);
+  fs.rmSync(path.join(formalDir, "Runba.app.zip"));
+
   const evidence = JSON.parse(fs.readFileSync(formalFixture.evidencePath, "utf8"));
   evidence.app.icon.magic = "nope";
   fs.writeFileSync(formalFixture.evidencePath, JSON.stringify(evidence), "utf8");
@@ -600,9 +640,9 @@ test("update-sign 在受控临时测试密钥下生成 P24u 签名清单并可 u
     for (const arch of ["x64", "arm64"]) {
       const dir = path.join(dist, `${platform}-${arch}`);
       fs.mkdirSync(dir, { recursive: true });
-      if (platform === "windows") makeWindowsFixture(dir, "test", arch);
-      else if (platform === "macos") makeMacosFixture(dir, "test", arch);
-      else makeLinuxFixture(dir, arch);
+      if (platform === "windows") makeWindowsFixture(dir, "formal", arch);
+      else if (platform === "macos") makeMacosFixture(dir, "formal", arch);
+      else makeLinuxFixture(dir, arch, "formal");
     }
   }
   const { env, update } = makeFormalEnv();
@@ -670,7 +710,7 @@ test("attest 要求六目标正式证据与覆盖全部制品的签名更新清�
         const fixture = makeMacosFixture(dir, "formal", arch);
         primary[`${platform}-${arch}`] = path.join(dir, fixture.dmgName);
       } else {
-        const fixture = makeLinuxFixture(dir, arch);
+        const fixture = makeLinuxFixture(dir, arch, "formal");
         primary[`${platform}-${arch}`] = path.join(dir, fixture.debName);
       }
     }
@@ -727,4 +767,201 @@ test("bundle 在报告可选时仍整理 dist 并在有报告时复制报告目�
   assert.equal(withReport.code, 0, withReport.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, "release-reports", "linux-x64.json"), "utf8")), { ok: true });
   assert.ok(fs.existsSync(path.join(out, "release-reports", "windows-x64-authenticode.json")));
+});
+
+test("draft-prepare/draft-verify 校验版本提交对应、正式认证门槛与回读一致性，拒绝公开或篡改", (t) => {
+  const work = makeTempDir(t, "release-draft");
+  const dist = path.join(work, "dist");
+  const primary = {};
+  for (const platform of ["windows", "macos", "linux"]) {
+    for (const arch of ["x64", "arm64"]) {
+      const dir = path.join(dist, `${platform}-${arch}`);
+      fs.mkdirSync(dir, { recursive: true });
+      if (platform === "windows") {
+        const fixture = makeWindowsFixture(dir, "formal", arch);
+        primary[`${platform}-${arch}`] = path.join(dir, fixture.setupName);
+      } else if (platform === "macos") {
+        const fixture = makeMacosFixture(dir, "formal", arch);
+        primary[`${platform}-${arch}`] = path.join(dir, fixture.dmgName);
+      } else {
+        const fixture = makeLinuxFixture(dir, arch, "formal");
+        primary[`${platform}-${arch}`] = path.join(dir, fixture.debName);
+      }
+    }
+  }
+  const { env, update } = makeFormalEnv();
+  const manifest = writeUpdateManifest(work, update, primary);
+  const attestationPath = path.join(work, "release-attestation.json");
+  const attested = runCli(
+    ["attest", "--dist", dist, "--update-manifest-dir", manifest.dir, "--version", VERSION, "--out", attestationPath],
+    env,
+  );
+  assert.equal(attested.code, 0, attested.stderr);
+  const commit = "a".repeat(40);
+  const tag = `v${VERSION}`;
+  const out = path.join(work, "release-draft");
+  const prepareArgs = [
+    "draft-prepare",
+    "--dist", dist,
+    "--update-manifest-dir", manifest.dir,
+    "--attestation", attestationPath,
+    "--version", VERSION,
+    "--tag", tag,
+    "--commit", commit,
+    "--out", out,
+  ];
+  const prepared = runCli(prepareArgs);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const assetsDir = path.join(out, "assets");
+  const draftManifest = JSON.parse(fs.readFileSync(path.join(assetsDir, "release-draft.json"), "utf8"));
+  assert.equal(draftManifest.kind, "github-release-draft-handoff");
+  assert.equal(draftManifest.version, VERSION);
+  assert.equal(draftManifest.tag, tag);
+  assert.equal(draftManifest.commit, commit);
+  const assetNames = draftManifest.assets.map((item) => item.name);
+  assert.ok(assetNames.includes(`Runba-${VERSION}-windows-x64-setup.exe`));
+  assert.ok(assetNames.includes(`Runba-${VERSION}-linux-arm64.deb`));
+  assert.ok(assetNames.includes(`Runba-${VERSION}-macos-arm64.dmg`));
+  assert.ok(!assetNames.some((name) => name.endsWith("-portable.zip") || name.endsWith(".AppImage") || name.endsWith(".app.zip")));
+  assert.ok(assetNames.includes(`Runba-${VERSION}-windows-x64-authenticode.json`));
+  assert.ok(assetNames.includes("update-manifest.json"));
+  assert.ok(assetNames.includes("release-attestation.json"));
+  assert.ok(fs.existsSync(path.join(out, "release-notes.md")));
+  assert.equal(fs.readdirSync(assetsDir).length, draftManifest.assets.length + 2);
+
+  const uploaded = path.join(work, "uploaded");
+  fs.mkdirSync(uploaded, { recursive: true });
+  for (const name of fs.readdirSync(assetsDir)) {
+    fs.copyFileSync(path.join(assetsDir, name), path.join(uploaded, name));
+  }
+  const releaseViewPath = path.join(work, "release-view.json");
+  const makeView = (overrides = {}) => ({
+    tagName: tag,
+    isDraft: true,
+    isPrerelease: false,
+    assets: fs.readdirSync(assetsDir).sort().map((name) => ({ name, size: fs.statSync(path.join(assetsDir, name)).size })),
+    ...overrides,
+  });
+  fs.writeFileSync(releaseViewPath, JSON.stringify(makeView()), "utf8");
+  const verifyArgs = [
+    "draft-verify",
+    "--assets-dir", uploaded,
+    "--staged-dir", assetsDir,
+    "--release-view", releaseViewPath,
+    "--version", VERSION,
+    "--tag", tag,
+    "--commit", commit,
+  ];
+  const verified = runCli(verifyArgs);
+  assert.equal(verified.code, 0, verified.stderr);
+  assert.match(verified.stdout, /draft=true/u);
+
+  // 公开或非草稿状态必须失败关闭。
+  fs.writeFileSync(releaseViewPath, JSON.stringify(makeView({ isDraft: false })), "utf8");
+  const published = runCli(verifyArgs);
+  assert.notEqual(published.code, 0);
+  assert.match(published.stderr, /isDraft|草稿/u);
+  fs.writeFileSync(releaseViewPath, JSON.stringify(makeView()), "utf8");
+
+  // 回读内容变化、额外资产、版本/标签/提交不一致都必须失败。
+  const setupName = `Runba-${VERSION}-windows-x64-setup.exe`;
+  fs.appendFileSync(path.join(uploaded, setupName), "tamper");
+  const tampered = runCli(verifyArgs);
+  assert.notEqual(tampered.code, 0);
+  assert.match(tampered.stderr, /不一致/u);
+  fs.copyFileSync(path.join(assetsDir, setupName), path.join(uploaded, setupName));
+
+  fs.writeFileSync(path.join(uploaded, "extra.txt"), "extra\n", "utf8");
+  const extra = runCli(verifyArgs);
+  assert.notEqual(extra.code, 0);
+  assert.match(extra.stderr, /资产集合/u);
+  fs.rmSync(path.join(uploaded, "extra.txt"));
+
+  for (const [label, override] of [
+    ["tag", ["--tag", "v9.9.9"]],
+    ["version", ["--version", "9.9.9"]],
+    ["commit", ["--commit", "b".repeat(40)]],
+  ]) {
+    const args = verifyArgs.slice();
+    args[args.indexOf(override[0]) + 1] = override[1];
+    const bad = runCli(args);
+    assert.notEqual(bad.code, 0, label);
+  }
+
+  // 以标签/提交不合法或认证后篡改的 bundle 生成草稿资产必须失败，且不写出目标目录。
+  const badTagOut = path.join(work, "release-draft-bad-tag");
+  const badTagArgs = prepareArgs.slice();
+  badTagArgs[badTagArgs.indexOf("--tag") + 1] = "v9.9.9";
+  badTagArgs[badTagArgs.indexOf("--out") + 1] = badTagOut;
+  const badTag = runCli(badTagArgs);
+  assert.notEqual(badTag.code, 0);
+  assert.equal(fs.existsSync(badTagOut), false);
+
+  const badCommitOut = path.join(work, "release-draft-bad-commit");
+  const badCommitArgs = prepareArgs.slice();
+  badCommitArgs[badCommitArgs.indexOf("--commit") + 1] = "not-a-sha";
+  badCommitArgs[badCommitArgs.indexOf("--out") + 1] = badCommitOut;
+  const badCommit = runCli(badCommitArgs);
+  assert.notEqual(badCommit.code, 0);
+  assert.equal(fs.existsSync(badCommitOut), false);
+
+  const tamperedBundleOut = path.join(work, "release-draft-tampered-bundle");
+  fs.appendFileSync(path.join(dist, "linux-x64", `Runba-${VERSION}-linux-x64.deb`), "tamper");
+  const tamperedPrepareArgs = prepareArgs.slice();
+  tamperedPrepareArgs[tamperedPrepareArgs.indexOf("--out") + 1] = tamperedBundleOut;
+  const tamperedPrepare = runCli(tamperedPrepareArgs);
+  assert.notEqual(tamperedPrepare.code, 0);
+  assert.match(tamperedPrepare.stderr, /不一致/u);
+  assert.equal(fs.existsSync(tamperedBundleOut), false);
+});
+
+test("formal-release workflow 默认关闭草稿交接，仅显式选择并用最小权限创建未公开草稿且禁止覆盖", () => {
+  const workflowPath = path.resolve(HERE, "..", "..", "..", ".github", "workflows", "formal-release.yml");
+  const workflow = fs.readFileSync(workflowPath, "utf8");
+  const inputStart = workflow.indexOf("      create_github_release_draft:");
+  const inputEnd = workflow.indexOf("      release_tag:", inputStart);
+  assert.ok(inputStart > 0 && inputEnd > inputStart);
+  assert.ok(workflow.slice(inputStart, inputEnd).includes("default: false"));
+  const confirmStart = workflow.indexOf("      confirm_formal_release:");
+  const confirmEnd = workflow.indexOf("      create_github_release_draft:", confirmStart);
+  assert.ok(confirmStart > 0 && confirmEnd > confirmStart);
+  assert.ok(workflow.slice(confirmStart, confirmEnd).includes("default: false"));
+  const packageStart = workflow.indexOf("  package-formal:");
+  const updateStart = workflow.indexOf("  update-sign:");
+  assert.ok(packageStart > 0 && updateStart > packageStart);
+  const packageJob = workflow.slice(packageStart, updateStart);
+  assert.ok(packageJob.includes("- self-hosted"));
+  assert.ok(packageJob.includes("${{ matrix.platform }}"));
+  assert.ok(packageJob.includes("${{ matrix.arch }}"));
+  assert.ok(packageJob.includes("runba-formal-release"));
+  for (const hosted of ["windows-2025", "windows-11-arm", "ubuntu-22.04", "ubuntu-22.04-arm", "macos-15-intel", "macos-15"]) {
+    assert.ok(!packageJob.includes(hosted), "正式打包不得使用托管 runner " + hosted);
+  }
+  const updateEnd = workflow.indexOf("  attest:", updateStart);
+  assert.ok(updateEnd > updateStart);
+  const updateJob = workflow.slice(updateStart, updateEnd);
+  assert.ok(updateJob.includes("- self-hosted"));
+  assert.ok(updateJob.includes("runba-formal-update-sign"));
+  assert.ok(!updateJob.includes("ubuntu-22.04"));
+  const jobStart = workflow.indexOf("  release-draft:");
+  assert.ok(jobStart > 0);
+  const draftJob = workflow.slice(jobStart);
+  assert.ok(draftJob.includes("    needs: attest"));
+  assert.ok(draftJob.includes("inputs.confirm_formal_release == true && inputs.create_github_release_draft == true"));
+  assert.ok(draftJob.includes("    environment: formal-release"));
+  assert.ok(draftJob.includes("    permissions:\n      actions: read\n      contents: write"));
+  assert.ok(draftJob.includes(`gh release view "$RELEASE_TAG" >/dev/null 2>&1`));
+  assert.ok(draftJob.includes(`gh release create "$RELEASE_TAG"`));
+  assert.ok(draftJob.includes("--verify-tag"));
+  assert.ok(draftJob.includes("--draft"));
+  assert.ok(draftJob.includes("draft-prepare"));
+  assert.ok(draftJob.includes("draft-verify"));
+  assert.ok(draftJob.includes(`gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,assets`));
+  assert.ok(draftJob.includes(`gh release download "$RELEASE_TAG" --dir uploaded`));
+  assert.ok(!draftJob.includes("gh release edit"), "不得把草稿改为公开");
+  assert.ok(!draftJob.includes("gh release upload"), "不得向已有 Release 追加上传资产");
+  assert.ok(!draftJob.includes("--prerelease"), "不得创建公开 prerelease");
+  assert.ok(!draftJob.includes("--draft=false"));
+  assert.ok(workflow.slice(0, workflow.indexOf("jobs:")).includes("permissions:\n  contents: read"));
+  assert.ok(!workflow.includes("fetch-appimagetool.sh"), "正式工作流不得再预取 AppImage 工具");
 });

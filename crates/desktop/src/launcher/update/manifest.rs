@@ -179,17 +179,19 @@ impl TargetPlatform {
 
     /// 判断制品文件名是否属于该平台允许的安装包类型，并满足路径穿越安全约束。
     ///
-    /// 限定扩展名而不是只检查“像安装包”，是为了避免被篡改或误配置的清单把脚本、压缩包或
-    /// 二进制直接落到暂存目录后诱导用户运行；下载后仍必须通过签名清单的 SHA-256 与长度校验。
+    /// 生产仅安装版：Windows setup.exe（.exe）、macOS DMG（.dmg）、Linux DEB（.deb）；
+    /// 与 Node 发布侧 TARGETS 及内部交接后缀白名单保持同一张表，拒绝 .msi、.pkg、.appimage
+    /// 等历史或非安装格式，避免被篡改或误配置的清单把脚本/压缩包/二进制落到暂存目录后诱导运行；
+    /// 下载后仍必须通过签名清单的 SHA-256 与长度校验。
     pub(crate) fn allows_file_name(self, name: &str) -> bool {
         if !is_safe_artifact_file_name(name) {
             return false;
         }
         let lower = name.to_ascii_lowercase();
         match self.os {
-            TargetOs::Windows => lower.ends_with(".exe") || lower.ends_with(".msi"),
-            TargetOs::MacOs => lower.ends_with(".dmg") || lower.ends_with(".pkg"),
-            TargetOs::Linux => lower.ends_with(".deb") || lower.ends_with(".appimage"),
+            TargetOs::Windows => lower.ends_with(".exe"),
+            TargetOs::MacOs => lower.ends_with(".dmg"),
+            TargetOs::Linux => lower.ends_with(".deb"),
         }
     }
 }
@@ -1319,6 +1321,49 @@ mod tests {
         }
     }
 
+    /// 生产仅安装版扩展名契约必须与 Node 发布侧一致：只接受 .exe/.dmg/.deb 并拒绝历史格式。
+    #[test]
+    fn installer_only_extension_contract_rejects_legacy_formats() {
+        let cases = [
+            (
+                TargetPlatform::new(TargetOs::Windows, TargetArch::X64),
+                "Runba-2.0.0-windows-x64-setup.exe",
+                [
+                    "Runba-2.0.0-windows-x64.msi",
+                    "Runba-2.0.0-windows-x64.zip",
+                    "Runba-2.0.0-windows-x64.sh",
+                ],
+            ),
+            (
+                TargetPlatform::new(TargetOs::MacOs, TargetArch::Arm64),
+                "Runba-2.0.0-macos-arm64.dmg",
+                [
+                    "Runba-2.0.0-macos-arm64.pkg",
+                    "Runba-2.0.0-macos-arm64.zip",
+                    "Runba-2.0.0-macos-arm64.sh",
+                ],
+            ),
+            (
+                TargetPlatform::new(TargetOs::Linux, TargetArch::X64),
+                "Runba-2.0.0-linux-x64.deb",
+                [
+                    "Runba-2.0.0-linux-x64.AppImage",
+                    "Runba-2.0.0-linux-x64.appimage",
+                    "Runba-2.0.0-linux-x64.rpm",
+                ],
+            ),
+        ];
+        for (target, allowed, rejected) in cases {
+            assert!(
+                target.allows_file_name(allowed),
+                "应允许生产安装版：{allowed}"
+            );
+            for bad in rejected {
+                assert!(!target.allows_file_name(bad), "应拒绝非安装版格式：{bad}");
+            }
+        }
+    }
+
     /// 清单字段约束必须严格：浮点序号/大小、未知字段、非 HTTPS、错误扩展名和越界大小都拒绝。
     #[test]
     fn manifest_schema_rejects_unsafe_or_noncanonical_values() {
@@ -1391,6 +1436,33 @@ mod tests {
                 "错误扩展名",
                 format!(
                     r#"{{"schemaVersion":1,"sequence":7,"version":"2.0.0","artifacts":{{"windows-x64":{{"url":"https://updates.runba.dev/a.sh","size":12,"sha256":"{}"}}}}}}"#,
+                    "a".repeat(64)
+                )
+                .into_bytes(),
+                ManifestErrorKind::InvalidArtifact,
+            ),
+            (
+                "历史 Windows MSI 扩展名",
+                format!(
+                    r#"{{"schemaVersion":1,"sequence":7,"version":"2.0.0","artifacts":{{"windows-x64":{{"url":"https://updates.runba.dev/a.msi","size":12,"sha256":"{}"}}}}}}"#,
+                    "a".repeat(64)
+                )
+                .into_bytes(),
+                ManifestErrorKind::InvalidArtifact,
+            ),
+            (
+                "历史 macOS PKG 扩展名",
+                format!(
+                    r#"{{"schemaVersion":1,"sequence":7,"version":"2.0.0","artifacts":{{"macos-x64":{{"url":"https://updates.runba.dev/a.pkg","size":12,"sha256":"{}"}}}}}}"#,
+                    "a".repeat(64)
+                )
+                .into_bytes(),
+                ManifestErrorKind::InvalidArtifact,
+            ),
+            (
+                "历史 Linux AppImage 扩展名",
+                format!(
+                    r#"{{"schemaVersion":1,"sequence":7,"version":"2.0.0","artifacts":{{"linux-x64":{{"url":"https://updates.runba.dev/a.AppImage","size":12,"sha256":"{}"}}}}}}"#,
                     "a".repeat(64)
                 )
                 .into_bytes(),

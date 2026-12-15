@@ -26,6 +26,8 @@ import {
   artifactUrlFor,
   normalizeBaseUrl as normalizeUpdateBaseUrl,
   normalizeFingerprintHex,
+  parseManifestBytes,
+  parseTrustedSequence,
   verifyManifestMaterial,
 } from "../update/manifest-v1.mjs";
 
@@ -35,6 +37,13 @@ const DESKTOP_MANIFEST = path.join(REPO_ROOT, "crates", "desktop", "Cargo.toml")
 const UPDATE_GENERATE_SCRIPT = path.resolve(REPO_ROOT, "packaging", "update", "generate.mjs");
 const PLATFORMS = ["windows", "linux", "macos"];
 const ARCHES = ["x64", "arm64"];
+
+/** 手动 GitHub Releases 草稿交接的固定文件名；草稿默认关闭，仅显式 workflow 输入触发。 */
+const RELEASE_DRAFT_MANIFEST_FILE = "release-draft.json";
+const RELEASE_DRAFT_CHECKSUMS_FILE = "SHA256SUMS.txt";
+const RELEASE_DRAFT_NOTES_FILE = "release-notes.md";
+const RELEASE_ATTESTATION_FILE = "release-attestation.json";
+const RELEASE_DRAFT_KIND = "github-release-draft-handoff";
 
 /** 与 P24u2 共用 `packaging/test-key-fingerprints.txt` 的公开测试材料指纹集合；正式模式全部拒绝。 */
 const KNOWN_TEST_KEY_FINGERPRINT_SET = new Set(KNOWN_TEST_PUBLIC_KEY_FINGERPRINTS);
@@ -377,17 +386,26 @@ function validatePreflight(env, mode) {
   return validateFormalConfig(env);
 }
 
-/** 返回发行接口 v1 每个平台/架构的固定产物文件名集合。 */
-function expectedFilesFor(platform, arch, version) {
+/** 返回发行接口 v1 每个平台/架构的固定产物文件名集合；正式仅安装版，测试保留便携/AppImage。 */
+function expectedFilesFor(platform, arch, version, mode = "test") {
+  ensure(mode === "test" || mode === "formal", `expectedFilesFor 模式非法：${mode}`);
   if (platform === "windows") {
-    return [
+    const files = [
       `Runba-${version}-${platform}-${arch}-setup.exe`,
-      `Runba-${version}-${platform}-${arch}-portable.zip`,
       `Runba-${version}-${platform}-${arch}-manifest.json`,
       "SHA256SUMS.txt",
     ];
+    if (mode === "test") files.splice(1, 0, `Runba-${version}-${platform}-${arch}-portable.zip`);
+    return files;
   }
   if (platform === "linux") {
+    if (mode === "formal") {
+      return [
+        `Runba-${version}-${platform}-${arch}.deb`,
+        `Runba-${version}-${platform}-${arch}.deb.sha256`,
+        "SHA256SUMS",
+      ];
+    }
     return [
       `Runba-${version}-${platform}-${arch}.AppImage`,
       `Runba-${version}-${platform}-${arch}.deb`,
@@ -574,8 +592,8 @@ function assertUpdateManifestCoversArtifact(updateInfo, targetId, dir, allowedNa
   };
 }
 
-/** 校验 Windows 正式独立证据 JSON，要求哈希/签名者/时间戳/便携空标记与当前产物及清单一致。 */
-function verifyWindowsEvidence({ evidencePath, dir, version, arch, setupName, portableName, manifestName, manifest, setupSha, zipSha, manifestSha, zipEntries, env }) {
+/** 校验 Windows 正式独立证据 JSON，要求哈希/签名者/时间戳与安装版清单一致；正式包不含便携 ZIP。 */
+function verifyWindowsEvidence({ evidencePath, dir, version, arch, setupName, manifestName, manifest, setupSha, manifestSha, env }) {
   requireRegularFile(evidencePath, "Windows Authenticode 证据");
   const evidence = readJson(evidencePath);
   ensure(evidence !== null && typeof evidence === "object" && !Array.isArray(evidence), "Windows 证据根必须是对象");
@@ -583,6 +601,8 @@ function verifyWindowsEvidence({ evidencePath, dir, version, arch, setupName, po
   ensure(evidence.tool === "packaging/release/windows-evidence.ps1", "Windows 证据工具标识不符");
   ensure(evidence.version === version && evidence.arch === arch, "Windows 证据版本/架构不符");
   ensure(evidence.manifest?.name === manifestName && evidence.manifest?.sha256 === manifestSha, "Windows 证据清单哈希或文件名不匹配");
+  ensure(evidence.installerOnly === true, "Windows 正式证据必须声明 installerOnly=true（正式包仅安装版）");
+  ensure(evidence.portableZip === undefined, "Windows 正式证据不得包含便携 ZIP");
   const expectedSubject = envValue(env, "RUNBA_WINDOWS_SIGN_SUBJECT");
   const expectedThumb = normalizeThumbprint(envValue(env, "RUNBA_WINDOWS_SIGN_THUMBPRINT"));
   ensure(expectedSubject !== "" && expectedThumb !== "", "Windows 正式证据校验需要 RUNBA_WINDOWS_SIGN_SUBJECT 与 RUNBA_WINDOWS_SIGN_THUMBPRINT");
@@ -607,13 +627,6 @@ function verifyWindowsEvidence({ evidencePath, dir, version, arch, setupName, po
     ensure(item.size === Number(manifestBinary.size) && item.sha256 === manifestBinary.sha256, `Windows 证据 ${name} 大小/哈希与清单不一致`);
     checkSignatureRecord(item, name);
   }
-  ensure(evidence.portableZip?.name === portableName && evidence.portableZip?.sha256 === zipSha, "Windows 证据便携包文件名/哈希不一致");
-  ensure(Number(evidence.portableZip?.size) === fs.statSync(path.join(dir, portableName)).size, "Windows 证据便携包大小不一致");
-  ensure(evidence.portableZip?.portableMarkerEmpty === true, "Windows 证据未确认 Runba.portable 为空普通文件");
-  ensure(evidence.portableZip?.runbaCmdAbsent === true, "Windows 证据未确认旧 Runba.cmd 已移除");
-  const actualNames = zipEntries.map((entry) => entry.name).sort();
-  const evidenceNames = Array.isArray(evidence.portableZip?.entries) ? [...evidence.portableZip.entries].sort() : [];
-  ensure(JSON.stringify(actualNames) === JSON.stringify(evidenceNames), "Windows 证据便携 ZIP 条目与实际不一致");
   ensure(manifest.signing?.verifiedBy === "packaging/windows/signing-gate.ps1", "Windows 清单未标记 signing-gate 封存");
   ensure(manifest.signing?.testFixture !== true, "Windows 正式模式拒绝签名测试夹具封存的清单");
   ensure(manifest.signing?.signerSubject === expectedSubject, "Windows 清单签名者主题与证据配置不一致");
@@ -624,38 +637,40 @@ function verifyWindowsEvidence({ evidencePath, dir, version, arch, setupName, po
     evidenceSha256: sha256File(evidencePath),
     manifestSha256: manifestSha,
     setupSha256: setupSha,
-    portableZipSha256: zipSha,
     signerSubject: expectedSubject,
     signerThumbprint: expectedThumb,
     timestampSubject: evidence.setup.timestampSubject,
     timestampThumbprint: normalizeThumbprint(evidence.setup.timestampThumbprint),
-    portableMarkerEmpty: true,
-    runbaCmdAbsent: true,
+    installerOnly: true,
     mode: "authenticode-external-evidence",
     performed: true,
     verified: true,
   };
 }
 
-/** 校验 Windows 发行包：校验和回读、便携空标记 ZIP、清单字段与测试/正式签名证据。 */
+/** 校验 Windows 发行包：测试模式保留便携 ZIP；正式模式仅接受安装版 setup、清单与 SHA256SUMS。 */
 function verifyWindowsArtifacts(dir, version, arch, mode, env, evidencePath) {
-  const [setupName, portableName, manifestName, sumsName] = expectedFilesFor("windows", arch, version);
-  const setupPath = path.join(dir, setupName);
-  const portablePath = path.join(dir, portableName);
-  const manifestPath = path.join(dir, manifestName);
-  for (const [file, label] of [
-    [setupPath, "Windows 安装包"],
-    [portablePath, "Windows 便携包"],
-    [manifestPath, "Windows 清单"],
-    [path.join(dir, sumsName), "Windows 校验文件"],
-  ]) {
-    requireRegularFile(file, label);
+  const setupName = `Runba-${version}-windows-${arch}-setup.exe`;
+  const portableName = `Runba-${version}-windows-${arch}-portable.zip`;
+  const manifestName = `Runba-${version}-windows-${arch}-manifest.json`;
+  const sumsName = "SHA256SUMS.txt";
+  const expected = expectedFilesFor("windows", arch, version, mode);
+  for (const name of expected) {
+    requireRegularFile(path.join(dir, name), `Windows 产物 ${name}`);
   }
+  const setupPath = path.join(dir, setupName);
+  const manifestPath = path.join(dir, manifestName);
+  const portablePath = path.join(dir, portableName);
   const sums = verifyChecksumFile(dir, sumsName);
-  ensure(sums.has(setupName) && sums.has(portableName), "Windows SHA256SUMS.txt 必须列出安装包与便携包");
-  ensure(sums.size === 2, "Windows SHA256SUMS.txt 只应列出安装包与便携包");
-  const setupSha = sums.get(setupName).sha256;
-  const portableSha = sums.get(portableName).sha256;
+  const setupSha = sums.get(setupName)?.sha256;
+  ensure(setupSha !== undefined, "Windows SHA256SUMS.txt 未列出安装包 setup.exe");
+  let portableSha = "";
+  if (mode === "test") {
+    ensure(sums.size === 2 && sums.has(portableName), "Windows 测试 SHA256SUMS.txt 必须恰好列出安装包与便携包");
+    portableSha = sums.get(portableName).sha256;
+  } else {
+    ensure(sums.size === 1 && sums.has(setupName), "Windows 正式 SHA256SUMS.txt 必须只列出安装包 setup.exe（正式包不含便携 ZIP）");
+  }
   const manifestSha = sha256File(manifestPath);
   const manifest = readJson(manifestPath);
   ensure(manifest !== null && typeof manifest === "object" && !Array.isArray(manifest), "Windows 清单根必须是对象");
@@ -665,39 +680,44 @@ function verifyWindowsArtifacts(dir, version, arch, mode, env, evidencePath) {
   ensure(manifest.artifacts?.setup?.name === setupName, "Windows 清单 setup 文件名不一致");
   ensure(manifest.artifacts?.setup?.sha256?.toLowerCase?.() === setupSha, "Windows 清单 setup 摘要与回读不一致");
   ensure(Number(manifest.artifacts?.setup?.size) === fs.statSync(setupPath).size, "Windows 清单 setup 大小与文件不一致");
-  ensure(manifest.artifacts?.portableZip?.name === portableName, "Windows 清单便携包文件名不一致");
-  ensure(manifest.artifacts?.portableZip?.sha256?.toLowerCase?.() === portableSha, "Windows 清单便携包摘要与回读不一致");
-  ensure(Number(manifest.artifacts?.portableZip?.size) === fs.statSync(portablePath).size, "Windows 清单便携包大小与文件不一致");
+  if (mode === "test") {
+    ensure(manifest.artifacts?.portableZip?.name === portableName, "Windows 清单便携包文件名不一致");
+    ensure(manifest.artifacts?.portableZip?.sha256?.toLowerCase?.() === portableSha, "Windows 清单便携包摘要与回读不一致");
+    ensure(Number(manifest.artifacts?.portableZip?.size) === fs.statSync(portablePath).size, "Windows 清单便携包大小与文件不一致");
+  } else {
+    ensure(manifest.artifacts?.portableZip === undefined, "Windows 正式清单不得包含 portableZip");
+    ensure(!fs.existsSync(portablePath), "Windows 正式产物目录不得包含便携 ZIP");
+  }
   const binaries = Array.isArray(manifest.binaries) ? manifest.binaries : [];
   const expectedBinaryNames = ["runba.exe", "runba-script-worker.exe", "runba-plugin-host.exe"];
   ensure(
     binaries.length === 3 && expectedBinaryNames.every((name) => binaries.some((item) => item.name === name)),
     "Windows 清单 binaries 必须恰好列出三件可执行文件",
   );
-  const requiredZipEntries = [
-    "runba.exe",
-    "runba-script-worker.exe",
-    "runba-plugin-host.exe",
-    "Runba.portable",
-    "README.txt",
-    "SHA256SUMS.txt",
-  ];
-  const zipEntries = readZipEntries(portablePath);
-  const zipNames = zipEntries.map((entry) => entry.name).sort();
-  ensure(
-    JSON.stringify(zipNames) === JSON.stringify([...requiredZipEntries].sort()),
-    `Windows 便携 ZIP 必须恰好包含六条目（含空 Runba.portable、无 Runba.cmd），实际：${zipNames.join(", ")}`,
-  );
-  const marker = zipEntries.find((entry) => entry.name === "Runba.portable");
-  ensure(marker !== undefined && marker.uncompressedSize === 0, "Windows 便携 ZIP 的 Runba.portable 必须是 0 字节普通条目");
-  ensure(!zipNames.includes("Runba.cmd"), "Windows 便携 ZIP 不得包含旧 Runba.cmd");
-  const manifestEntries = manifest.artifacts?.portableZip?.entries;
-  ensure(Array.isArray(manifestEntries) && manifestEntries.length > 0, "Windows 清单缺少便携包条目列表");
-  ensure(
-    JSON.stringify([...manifestEntries].sort()) === JSON.stringify(zipNames),
-    "Windows 便携 ZIP 实际条目与清单不一致",
-  );
   if (mode === "test") {
+    const requiredZipEntries = [
+      "runba.exe",
+      "runba-script-worker.exe",
+      "runba-plugin-host.exe",
+      "Runba.portable",
+      "README.txt",
+      "SHA256SUMS.txt",
+    ];
+    const zipEntries = readZipEntries(portablePath);
+    const zipNames = zipEntries.map((entry) => entry.name).sort();
+    ensure(
+      JSON.stringify(zipNames) === JSON.stringify([...requiredZipEntries].sort()),
+      `Windows 便携 ZIP 必须恰好包含六条目（含空 Runba.portable、无 Runba.cmd），实际：${zipNames.join(", ")}`,
+    );
+    const marker = zipEntries.find((entry) => entry.name === "Runba.portable");
+    ensure(marker !== undefined && marker.uncompressedSize === 0, "Windows 便携 ZIP 的 Runba.portable 必须是 0 字节普通条目");
+    ensure(!zipNames.includes("Runba.cmd"), "Windows 便携 ZIP 不得包含旧 Runba.cmd");
+    const manifestEntries = manifest.artifacts?.portableZip?.entries;
+    ensure(Array.isArray(manifestEntries) && manifestEntries.length > 0, "Windows 清单缺少便携包条目列表");
+    ensure(
+      JSON.stringify([...manifestEntries].sort()) === JSON.stringify(zipNames),
+      "Windows 便携 ZIP 实际条目与清单不一致",
+    );
     ensure(manifest.signing?.performed === false, "Windows 测试模式清单不得声称已签名");
     ensure(manifest.signing?.verified === false, "Windows 测试模式清单不得声称签名已验证");
     ensure(manifest.signing?.setupAuthenticodeStatus === "NotSigned", "Windows 测试模式安装包必须如实标记 NotSigned");
@@ -729,41 +749,40 @@ function verifyWindowsArtifacts(dir, version, arch, mode, env, evidencePath) {
       version,
       arch,
       setupName,
-      portableName,
       manifestName,
       manifest,
       setupSha,
-      zipSha: portableSha,
       manifestSha,
-      zipEntries,
       env,
     }),
   };
 }
 
-/** 校验 Linux 发行包：回读 AppImage/DEB 校验和；正式模式校验受控外部签名的 P24u 更新清单覆盖。 */
+/** 校验 Linux 发行包：测试模式保留 AppImage+DEB；正式模式仅接受 DEB 与校验文件，并由 P24u 更新清单覆盖。 */
 function verifyLinuxArtifacts(dir, version, arch, mode, env, updateManifestDir) {
-  const [appImageName, debName, appShaName, debShaName, sumsName] = expectedFilesFor("linux", arch, version);
-  for (const [name, label] of [
-    [appImageName, "Linux AppImage"],
-    [debName, "Linux DEB"],
-    [appShaName, "AppImage 校验文件"],
-    [debShaName, "DEB 校验文件"],
-    [sumsName, "Linux 合并校验文件"],
-  ]) {
-    requireRegularFile(path.join(dir, name), label);
+  const appImageName = `Runba-${version}-linux-${arch}.AppImage`;
+  const debName = `Runba-${version}-linux-${arch}.deb`;
+  const appShaName = `${appImageName}.sha256`;
+  const debShaName = `${debName}.sha256`;
+  const sumsName = "SHA256SUMS";
+  for (const name of expectedFilesFor("linux", arch, version, mode)) {
+    requireRegularFile(path.join(dir, name), `Linux 产物 ${name}`);
   }
   const sums = verifyChecksumFile(dir, sumsName);
-  const appSums = verifyChecksumFile(dir, appShaName);
   const debSums = verifyChecksumFile(dir, debShaName);
-  ensure(sums.size === 2 && sums.has(appImageName) && sums.has(debName), "Linux SHA256SUMS 必须恰好列出 AppImage 与 DEB");
-  ensure(appSums.size === 1 && appSums.has(appImageName), "AppImage .sha256 必须只校验 AppImage");
   ensure(debSums.size === 1 && debSums.has(debName), "DEB .sha256 必须只校验 DEB");
-  ensure(sums.get(appImageName).sha256 === appSums.get(appImageName).sha256, "AppImage 两处校验摘要不一致");
+  ensure(sums.has(debName), "Linux SHA256SUMS 必须列出 DEB");
   ensure(sums.get(debName).sha256 === debSums.get(debName).sha256, "DEB 两处校验摘要不一致");
   if (mode === "test") {
+    const appSums = verifyChecksumFile(dir, appShaName);
+    ensure(sums.size === 2 && sums.has(appImageName), "Linux 测试 SHA256SUMS 必须恰好列出 AppImage 与 DEB");
+    ensure(appSums.size === 1 && appSums.has(appImageName), "AppImage .sha256 必须只校验 AppImage");
+    ensure(sums.get(appImageName).sha256 === appSums.get(appImageName).sha256, "AppImage 两处校验摘要不一致");
     return { signing: { performed: false, verified: false, mode: "unsigned-local-test" } };
   }
+  ensure(sums.size === 1 && sums.has(debName), "Linux 正式 SHA256SUMS 必须只列出 DEB（正式包不发布 AppImage）");
+  ensure(!fs.existsSync(path.join(dir, appImageName)), "Linux 正式产物目录不得包含 AppImage");
+  ensure(!fs.existsSync(path.join(dir, appShaName)), "Linux 正式产物目录不得包含 AppImage 校验文件");
   ensure(typeof updateManifestDir === "string" && updateManifestDir !== "", "Linux 正式分发需要 --update-manifest-dir 指向受控外部签名生成的 P24u 更新清单目录；不再以未签名包或布尔标记冒充正式分发");
   const updateInfo = verifySignedUpdateManifest({
     manifestDir: updateManifestDir,
@@ -775,7 +794,7 @@ function verifyLinuxArtifacts(dir, version, arch, mode, env, updateManifestDir) 
     updateInfo,
     `linux-${arch}`,
     dir,
-    [debName, appImageName],
+    [debName],
   );
   return {
     signing: {
@@ -843,7 +862,7 @@ function verifyMacosEvidence({ evidencePath, dir, version, arch, dmgName, manife
 
 /** 校验 macOS 发行包：回读 DMG 校验和与 manifest，正式模式要求独立证据而非仅布尔字段。 */
 function verifyMacosArtifacts(dir, version, arch, mode, evidencePath) {
-  const [dmgName, shaName, manifestName] = expectedFilesFor("macos", arch, version);
+  const [dmgName, shaName, manifestName] = expectedFilesFor("macos", arch, version, mode);
   const dmgPath = path.join(dir, dmgName);
   const manifestPath = path.join(dir, manifestName);
   requireRegularFile(dmgPath, "macOS DMG");
@@ -861,6 +880,11 @@ function verifyMacosArtifacts(dir, version, arch, mode, evidencePath) {
   ensure(manifest.dmg?.file === dmgName, "macOS 清单 DMG 文件名不一致");
   ensure(String(manifest.dmg?.sha256 ?? "").toLowerCase() === dmgSha, "macOS 清单 DMG 摘要与回读不一致");
   ensure(Number(manifest.dmg?.bytes) === fs.statSync(dmgPath).size, "macOS 清单 DMG 大小与文件不一致");
+  if (mode === "formal") {
+    for (const entry of fs.readdirSync(dir)) {
+      ensure(!entry.toLowerCase().endsWith(".app.zip"), `macOS 正式产物目录不得包含单独 app 压缩包：${entry}`);
+    }
+  }
   const binaries = Array.isArray(manifest.binaries) ? manifest.binaries : [];
   const expectedPaths = ["Contents/MacOS/runba", "Contents/MacOS/runba-script-worker", "Contents/MacOS/runba-plugin-host"];
   ensure(
@@ -894,8 +918,8 @@ function verifyMacosArtifacts(dir, version, arch, mode, evidencePath) {
 }
 
 /** 汇总目录内固定产物的大小与 SHA-256，写入验证报告供独立复核，不包含环境变量或凭据。 */
-function describeArtifactFiles(dir, platform, arch, version) {
-  return expectedFilesFor(platform, arch, version).map((name) => {
+function describeArtifactFiles(dir, platform, arch, version, mode) {
+  return expectedFilesFor(platform, arch, version, mode).map((name) => {
     const file = path.join(dir, name);
     const stat = requireRegularFile(file, `产物 ${name}`);
     return { name, bytes: stat.size, sha256: sha256File(file) };
@@ -912,7 +936,7 @@ function verifyArtifacts({ dir, platform, arch, version, mode, env, windowsEvide
   const resolvedDir = path.resolve(dir);
   const rootStat = fs.lstatSync(resolvedDir);
   ensure(!rootStat.isSymbolicLink() && rootStat.isDirectory(), `产物目录不是普通目录：${resolvedDir}`);
-  const expected = expectedFilesFor(platform, arch, version);
+  const expected = expectedFilesFor(platform, arch, version, mode);
   for (const name of expected) {
     requireRegularFile(path.join(resolvedDir, name), `预期产物 ${name}`);
   }
@@ -934,7 +958,7 @@ function verifyArtifacts({ dir, platform, arch, version, mode, env, windowsEvide
     mode,
     checksumReadback: "pass",
     signing: result.signing,
-    files: describeArtifactFiles(resolvedDir, platform, arch, version),
+    files: describeArtifactFiles(resolvedDir, platform, arch, version, mode),
     verifiedAtUtc: new Date().toISOString(),
   };
 }
@@ -1102,6 +1126,343 @@ function verifyUpdateManifestOnly({ manifestDir, artifactsDir, version, minSeque
   };
 }
 
+/** 校验手动草稿交接的标签严格等于 v<version>，避免版本与标签漂移。 */
+function validateDraftTag(tag, version) {
+  validateVersion(version);
+  ensure(tag === `v${version}`, `release tag 必须严格等于 v${version}，当前：${String(tag)}`);
+  return tag;
+}
+
+/** 校验来源提交为 40 位小写 Git SHA，确保草稿资产与工作流检出提交绑定。 */
+function validateDraftCommit(commit) {
+  ensure(typeof commit === "string" && /^[0-9a-f]{40}$/u.test(commit), "commit 必须是 40 位小写 Git SHA");
+  return commit;
+}
+
+/** 按码点顺序比较资产名，避免不同平台的 localeCompare 导致回读校验不稳定。 */
+function compareAssetNames(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** 返回正式 bundle 目录内应存在的完整文件集合：固定产物加受控签名/公证独立证据。 */
+function expectedBundleFilesFor(platform, arch, version) {
+  const files = expectedFilesFor(platform, arch, version, "formal");
+  if (platform === "windows") files.push("windows-authenticode.json");
+  if (platform === "macos") files.push("macos-notarization.json");
+  return files;
+}
+
+/** 将各目标目录内的文件展平为 GitHub Release 唯一资产名；冲突的支持文件加目标前缀。 */
+function draftAssetNameFor(platform, arch, version, fileName) {
+  if (fileName === "SHA256SUMS.txt") return `Runba-${version}-${platform}-${arch}-SHA256SUMS.txt`;
+  if (fileName === "SHA256SUMS") return `Runba-${version}-${platform}-${arch}-SHA256SUMS`;
+  if (fileName === "windows-authenticode.json") return `Runba-${version}-${platform}-${arch}-authenticode.json`;
+  if (fileName === "macos-notarization.json") return `Runba-${version}-${platform}-${arch}-notarization.json`;
+  return fileName;
+}
+
+/** 校验正式认证报告与实际 bundle/更新清单/证据一致，并整理可上传的扁平草稿资产；不访问网络。 */
+function prepareReleaseDraft({ distRoot, updateManifestDir, attestationPath, version, tag, commit, outDir }) {
+  validateVersion(version);
+  validateDraftTag(tag, version);
+  validateDraftCommit(commit);
+  const resolvedDist = path.resolve(distRoot);
+  const distStat = fs.lstatSync(resolvedDist);
+  ensure(!distStat.isSymbolicLink() && distStat.isDirectory(), `dist 目录不是普通目录：${resolvedDist}`);
+  const resolvedUpdateDir = path.resolve(updateManifestDir);
+  const updateStat = fs.lstatSync(resolvedUpdateDir);
+  ensure(!updateStat.isSymbolicLink() && updateStat.isDirectory(), `更新清单目录不是普通目录：${resolvedUpdateDir}`);
+  const resolvedAttestation = path.resolve(attestationPath);
+  requireRegularFile(resolvedAttestation, "正式认证报告");
+  const attestation = readJson(resolvedAttestation);
+  ensure(attestation !== null && typeof attestation === "object" && !Array.isArray(attestation), "正式认证报告根必须是对象");
+  ensure(attestation.schemaVersion === 1 && attestation.tool === "packaging/release/release-check.mjs", "正式认证报告 schema/tool 不符");
+  ensure(attestation.mode === "formal" && attestation.version === version, "正式认证报告模式或版本不一致");
+  ensure(attestation.authorization === "present-in-protected-environment", "正式认证报告缺少受保护环境授权标记");
+  ensure(/^[0-9A-F]{16}$/u.test(String(attestation.market?.keyId ?? "")), "正式认证报告市场 keyId 非法");
+  ensure(/^[0-9a-f]{64}$/u.test(String(attestation.market?.fingerprint ?? "")), "正式认证报告市场公钥指纹非法");
+  ensure(/^[0-9A-F]{16}$/u.test(String(attestation.update?.keyId ?? "")), "正式认证报告更新 keyId 非法");
+  ensure(/^[0-9a-f]{64}$/u.test(String(attestation.update?.fingerprint ?? "")), "正式认证报告更新公钥指纹非法");
+
+  const manifestPath = path.join(resolvedUpdateDir, UPDATE_MANIFEST_FILE_NAME);
+  const signaturePath = path.join(resolvedUpdateDir, UPDATE_SIGNATURE_FILE_NAME);
+  requireRegularFile(manifestPath, "更新清单");
+  requireRegularFile(signaturePath, "更新清单签名");
+  const manifestBytes = fs.readFileSync(manifestPath);
+  const manifest = parseManifestBytes(manifestBytes);
+  ensure(manifest.version === version, `更新清单版本不一致：期望 ${version}，实际 ${manifest.version}`);
+  const signatureText = readText(signaturePath);
+  const updateMeta = attestation.updateManifest;
+  ensure(updateMeta !== null && typeof updateMeta === "object" && !Array.isArray(updateMeta), "正式认证报告缺少 updateManifest");
+  ensure(updateMeta.manifestSha256 === sha256File(manifestPath), "更新清单摘要与正式认证报告不一致");
+  ensure(updateMeta.signatureBytes === Buffer.byteLength(signatureText, "utf8"), "更新清单签名大小与正式认证报告不一致");
+  ensure(updateMeta.sequence === manifest.sequence, "更新清单序号与正式认证报告不一致");
+  ensure(updateMeta.trustedComment === `runba-update manifest sequence=${manifest.sequence}`, "更新清单 trusted comment 与正式认证报告不一致");
+  ensure(parseTrustedSequence(updateMeta.trustedComment) === manifest.sequence, "更新清单 trusted comment 序号非法");
+  ensure(/^[0-9A-F]{16}$/u.test(String(updateMeta.keyIdHex ?? "")), "正式认证报告更新清单 keyId 非法");
+  ensure(/^[0-9a-f]{64}$/u.test(String(updateMeta.fingerprintSha256 ?? "")), "正式认证报告更新清单公钥指纹非法");
+
+  const expectedTargets = PLATFORMS.flatMap((platform) => ARCHES.map((arch) => `${platform}-${arch}`));
+  ensure(Array.isArray(attestation.targets) && attestation.targets.length === expectedTargets.length, "正式认证报告必须恰好包含六个目标");
+  const targetById = new Map();
+  for (const target of attestation.targets) {
+    const targetId = `${target?.platform}-${target?.arch}`;
+    ensure(expectedTargets.includes(targetId), `正式认证报告包含未知目标：${targetId}`);
+    ensure(!targetById.has(targetId), `正式认证报告重复目标：${targetId}`);
+    targetById.set(targetId, target);
+  }
+  ensure(expectedTargets.every((targetId) => targetById.has(targetId)), "正式认证报告缺少目标");
+  ensure(
+    JSON.stringify(Object.keys(manifest.artifacts).sort(compareAssetNames)) === JSON.stringify([...expectedTargets].sort(compareAssetNames)),
+    "更新清单必须恰好覆盖六个目标",
+  );
+
+  const staged = [];
+  const seenNames = new Set();
+  const addAsset = (name, sourcePath, sourceLabel, target) => {
+    ensure(!seenNames.has(name), `草稿资产名重复：${name}`);
+    const stat = requireRegularFile(sourcePath, `草稿资产 ${name}`);
+    seenNames.add(name);
+    staged.push({
+      name,
+      size: stat.size,
+      sha256: sha256File(sourcePath),
+      source: sourceLabel,
+      ...(target === undefined ? {} : { target }),
+      absolutePath: path.resolve(sourcePath),
+    });
+  };
+
+  for (const platform of PLATFORMS) {
+    for (const arch of ARCHES) {
+      const targetId = `${platform}-${arch}`;
+      const dir = path.join(resolvedDist, targetId);
+      const dirStat = fs.lstatSync(dir);
+      ensure(!dirStat.isSymbolicLink() && dirStat.isDirectory(), `目标产物目录不存在或不是普通目录：${targetId}`);
+      assertNoPluginPayload(dir, `${targetId} 正式 bundle`);
+      const target = targetById.get(targetId);
+      ensure(target.version === version && target.mode === "formal" && target.checksumReadback === "pass", `目标 ${targetId} 认证报告字段不符`);
+      ensure(target.signing?.performed === true && target.signing?.verified === true, `目标 ${targetId} 未通过正式签名/公证认证`);
+      const expectedSigningMode =
+        platform === "windows"
+          ? "authenticode-external-evidence"
+          : platform === "macos"
+            ? "developer-id-notarized-stapled"
+            : "external-signed-update-manifest";
+      ensure(target.signing?.mode === expectedSigningMode, `目标 ${targetId} 正式签名/公证模式不符`);
+      const expectedNames = expectedBundleFilesFor(platform, arch, version);
+      const actualNames = fs.readdirSync(dir).sort(compareAssetNames);
+      ensure(
+        JSON.stringify(actualNames) === JSON.stringify([...expectedNames].sort(compareAssetNames)),
+        `目标 ${targetId} bundle 文件集合与预期不一致：${actualNames.join(", ")}`,
+      );
+      const reportFiles = new Map((Array.isArray(target.files) ? target.files : []).map((item) => [item?.name, item]));
+      ensure(reportFiles.size === expectedFilesFor(platform, arch, version, "formal").length, `目标 ${targetId} 认证报告文件列表不完整`);
+      for (const fileName of expectedFilesFor(platform, arch, version, "formal")) {
+        const actualPath = path.join(dir, fileName);
+        const stat = requireRegularFile(actualPath, `${targetId}/${fileName}`);
+        const digest = sha256File(actualPath);
+        const recorded = reportFiles.get(fileName);
+        ensure(recorded !== undefined && recorded.bytes === stat.size && recorded.sha256 === digest, `目标 ${targetId}/${fileName} 与正式认证报告不一致`);
+        addAsset(draftAssetNameFor(platform, arch, version, fileName), actualPath, `${targetId}/${fileName}`, targetId);
+      }
+      if (platform === "windows" || platform === "macos") {
+        const evidenceName = platform === "windows" ? "windows-authenticode.json" : "macos-notarization.json";
+        const evidencePath = path.join(dir, evidenceName);
+        requireRegularFile(evidencePath, `${targetId}/${evidenceName}`);
+        ensure(target.signing.evidenceFile === evidenceName, `目标 ${targetId} 证据文件名与认证报告不一致`);
+        ensure(target.signing.evidenceSha256 === sha256File(evidencePath), `目标 ${targetId} 证据摘要与认证报告不一致`);
+        addAsset(draftAssetNameFor(platform, arch, version, evidenceName), evidencePath, `${targetId}/${evidenceName}`, targetId);
+      }
+      const manifestArtifact = manifest.artifacts[targetId];
+      ensure(manifestArtifact !== undefined, `更新清单缺少目标 ${targetId}`);
+      const signed = target.signedDistribution;
+      ensure(signed !== null && typeof signed === "object" && signed.target === targetId, `目标 ${targetId} 认证报告缺少 signedDistribution`);
+      ensure(
+        signed.fileName === manifestArtifact.fileName &&
+          signed.size === manifestArtifact.size &&
+          signed.sha256 === manifestArtifact.sha256 &&
+          signed.url === manifestArtifact.url,
+        `目标 ${targetId} 认证报告与更新清单条目不一致`,
+      );
+      const signedPath = path.join(dir, signed.fileName);
+      const signedStat = requireRegularFile(signedPath, `${targetId}/${signed.fileName}`);
+      ensure(
+        signedStat.size === signed.size && sha256File(signedPath) === signed.sha256,
+        `目标 ${targetId} 更新清单主制品与认证报告不一致`,
+      );
+    }
+  }
+
+  addAsset(UPDATE_MANIFEST_FILE_NAME, manifestPath, UPDATE_MANIFEST_FILE_NAME);
+  addAsset(UPDATE_SIGNATURE_FILE_NAME, signaturePath, UPDATE_SIGNATURE_FILE_NAME);
+  addAsset(RELEASE_ATTESTATION_FILE, resolvedAttestation, RELEASE_ATTESTATION_FILE);
+  staged.sort((left, right) => compareAssetNames(left.name, right.name));
+
+  const resolvedOut = path.resolve(outDir);
+  ensure(resolvedOut !== path.parse(resolvedOut).root, "草稿输出目录不能是文件系统根目录");
+  fs.rmSync(resolvedOut, { recursive: true, force: true });
+  const assetsDir = path.join(resolvedOut, "assets");
+  fs.mkdirSync(assetsDir, { recursive: true });
+  const manifestAssets = staged.map((item) => ({
+    name: item.name,
+    size: item.size,
+    sha256: item.sha256,
+    source: item.source,
+    ...(item.target === undefined ? {} : { target: item.target }),
+  }));
+  for (const item of staged) {
+    fs.copyFileSync(item.absolutePath, path.join(assetsDir, item.name));
+  }
+  const draftManifest = {
+    schemaVersion: 1,
+    tool: "packaging/release/release-check.mjs",
+    kind: RELEASE_DRAFT_KIND,
+    version,
+    tag,
+    commit,
+    updateManifest: {
+      file: UPDATE_MANIFEST_FILE_NAME,
+      signatureFile: UPDATE_SIGNATURE_FILE_NAME,
+      manifestSha256: updateMeta.manifestSha256,
+      signatureBytes: updateMeta.signatureBytes,
+      sequence: updateMeta.sequence,
+      trustedComment: updateMeta.trustedComment,
+      keyIdHex: updateMeta.keyIdHex,
+      fingerprintSha256: updateMeta.fingerprintSha256,
+    },
+    attestation: { file: RELEASE_ATTESTATION_FILE, sha256: sha256File(resolvedAttestation) },
+    assets: manifestAssets,
+  };
+  const draftManifestPath = path.join(assetsDir, RELEASE_DRAFT_MANIFEST_FILE);
+  writeReport(draftManifestPath, draftManifest);
+  const checksumNames = [...manifestAssets.map((item) => item.name), RELEASE_DRAFT_MANIFEST_FILE].sort(compareAssetNames);
+  const checksumText = checksumNames.map((name) => `${sha256File(path.join(assetsDir, name))}  ${name}`).join("\n");
+  fs.writeFileSync(path.join(assetsDir, RELEASE_DRAFT_CHECKSUMS_FILE), `${checksumText}\n`, "utf8");
+  const notesLines = [
+    `# Runba ${tag}`,
+    "",
+    `- 版本：${version}`,
+    `- 提交：${commit}`,
+    "- 状态：GitHub Release 草稿（未公开，需人工复核后决定是否发布）",
+    `- 正式认证报告：${RELEASE_ATTESTATION_FILE}`,
+    `- 更新清单：${UPDATE_MANIFEST_FILE_NAME}（序号 ${updateMeta.sequence}，keyId ${updateMeta.keyIdHex}）`,
+    "",
+    "## 资产",
+    "",
+    ...manifestAssets.map((item) => `- ${item.name}（${item.size} 字节，SHA-256 ${item.sha256}）`),
+    "",
+  ];
+  fs.writeFileSync(path.join(resolvedOut, RELEASE_DRAFT_NOTES_FILE), notesLines.join("\n"), "utf8");
+  return {
+    schemaVersion: 1,
+    tool: "packaging/release/release-check.mjs",
+    kind: RELEASE_DRAFT_KIND,
+    version,
+    tag,
+    commit,
+    assetCount: manifestAssets.length + 2,
+    assetsDir,
+    notesFile: path.join(resolvedOut, RELEASE_DRAFT_NOTES_FILE),
+  };
+}
+
+/** 只读校验回读的草稿资产/元数据与本地暂存及 draft 状态一致，防止上传损坏、额外资产或误公开。 */
+function verifyReleaseDraft({ assetsDir, stagedDir, releaseViewPath, version, tag, commit }) {
+  validateVersion(version);
+  validateDraftTag(tag, version);
+  validateDraftCommit(commit);
+  const resolvedStaged = path.resolve(stagedDir);
+  const stagedStat = fs.lstatSync(resolvedStaged);
+  ensure(!stagedStat.isSymbolicLink() && stagedStat.isDirectory(), `暂存草稿资产目录不是普通目录：${resolvedStaged}`);
+  const resolvedUploaded = path.resolve(assetsDir);
+  const uploadedStat = fs.lstatSync(resolvedUploaded);
+  ensure(!uploadedStat.isSymbolicLink() && uploadedStat.isDirectory(), `回读资产目录不是普通目录：${resolvedUploaded}`);
+  const stagedFiles = fs.readdirSync(resolvedStaged).sort(compareAssetNames);
+  ensure(stagedFiles.includes(RELEASE_DRAFT_MANIFEST_FILE), "暂存草稿缺少 release-draft.json");
+  ensure(stagedFiles.includes(RELEASE_DRAFT_CHECKSUMS_FILE), "暂存草稿缺少 SHA256SUMS.txt");
+  const draftManifest = readJson(path.join(resolvedStaged, RELEASE_DRAFT_MANIFEST_FILE));
+  ensure(draftManifest !== null && typeof draftManifest === "object" && !Array.isArray(draftManifest), "release-draft.json 根必须是对象");
+  ensure(draftManifest.schemaVersion === 1 && draftManifest.tool === "packaging/release/release-check.mjs", "release-draft.json schema/tool 不符");
+  ensure(draftManifest.kind === RELEASE_DRAFT_KIND, "release-draft.json kind 不符");
+  ensure(draftManifest.version === version && draftManifest.tag === tag && draftManifest.commit === commit, "release-draft.json 版本/标签/提交不一致");
+  const manifestAssets = Array.isArray(draftManifest.assets) ? draftManifest.assets : [];
+  ensure(manifestAssets.length > 0, "release-draft.json 缺少资产列表");
+  const expectedAssetNames = [];
+  for (const item of manifestAssets) {
+    const name = item?.name;
+    ensure(
+      typeof name === "string" &&
+        name.length > 0 &&
+        !name.includes("/") &&
+        !name.includes("\\") &&
+        !name.includes(":") &&
+        name !== "." &&
+        name !== ".." &&
+        !name.startsWith("..") &&
+        name !== RELEASE_DRAFT_MANIFEST_FILE &&
+        name !== RELEASE_DRAFT_CHECKSUMS_FILE,
+      `release-draft.json 资产名非法：${String(name)}`,
+    );
+    ensure(!expectedAssetNames.includes(name), `release-draft.json 资产重复：${name}`);
+    ensure(Number.isSafeInteger(item.size) && item.size > 0, `release-draft.json 资产大小非法：${name}`);
+    ensure(typeof item.sha256 === "string" && /^[0-9a-f]{64}$/u.test(item.sha256), `release-draft.json 资产摘要非法：${name}`);
+    const stagedPath = path.join(resolvedStaged, name);
+    const stat = requireRegularFile(stagedPath, `暂存资产 ${name}`);
+    ensure(stat.size === item.size && sha256File(stagedPath) === item.sha256, `暂存资产与 release-draft.json 不一致：${name}`);
+    expectedAssetNames.push(name);
+  }
+  const expectedStagedFiles = [...expectedAssetNames, RELEASE_DRAFT_MANIFEST_FILE, RELEASE_DRAFT_CHECKSUMS_FILE].sort(compareAssetNames);
+  ensure(
+    JSON.stringify(stagedFiles) === JSON.stringify(expectedStagedFiles),
+    `暂存草稿资产集合与元数据不一致：${stagedFiles.join(", ")}`,
+  );
+  const stagedSums = verifyChecksumFile(resolvedStaged, RELEASE_DRAFT_CHECKSUMS_FILE);
+  ensure(
+    JSON.stringify([...stagedSums.keys()].sort(compareAssetNames)) ===
+      JSON.stringify([...expectedAssetNames, RELEASE_DRAFT_MANIFEST_FILE].sort(compareAssetNames)),
+    "暂存草稿 SHA256SUMS.txt 条目与元数据不一致",
+  );
+  const uploadedFiles = fs.readdirSync(resolvedUploaded).sort(compareAssetNames);
+  ensure(JSON.stringify(uploadedFiles) === JSON.stringify(expectedStagedFiles), `回读资产集合与暂存不一致：${uploadedFiles.join(", ")}`);
+  for (const name of expectedStagedFiles) {
+    const stagedPath = path.join(resolvedStaged, name);
+    const uploadedPath = path.join(resolvedUploaded, name);
+    const uploadedFileStat = requireRegularFile(uploadedPath, `回读资产 ${name}`);
+    ensure(uploadedFileStat.size === fs.statSync(stagedPath).size, `回读资产大小不一致：${name}`);
+    ensure(sha256File(uploadedPath) === sha256File(stagedPath), `回读资产内容不一致：${name}`);
+  }
+  const uploadedSums = verifyChecksumFile(resolvedUploaded, RELEASE_DRAFT_CHECKSUMS_FILE);
+  ensure(uploadedSums.size === stagedSums.size, "回读 SHA256SUMS.txt 条目数量不一致");
+  const releaseView = readJson(path.resolve(releaseViewPath));
+  ensure(releaseView !== null && typeof releaseView === "object" && !Array.isArray(releaseView), "release-view JSON 根必须是对象");
+  ensure(releaseView.isDraft === true, "GitHub Release 不是未公开草稿（isDraft 必须为 true），拒绝视为成功");
+  ensure(releaseView.tagName === tag, `GitHub Release 标签不一致：期望 ${tag}，实际 ${String(releaseView.tagName)}`);
+  const remoteAssets = Array.isArray(releaseView.assets) ? releaseView.assets : [];
+  ensure(remoteAssets.length === expectedStagedFiles.length, `GitHub Release 草稿资产数量不一致：期望 ${expectedStagedFiles.length}，实际 ${remoteAssets.length}`);
+  const remoteNames = [];
+  for (const item of remoteAssets) {
+    const name = item?.name;
+    ensure(typeof name === "string" && expectedStagedFiles.includes(name), `GitHub Release 草稿包含未知资产：${String(name)}`);
+    ensure(!remoteNames.includes(name), `GitHub Release 草稿资产重复：${name}`);
+    const expectedSize = fs.statSync(path.join(resolvedStaged, name)).size;
+    ensure(Number(item.size) === expectedSize, `GitHub Release 草稿资产大小不一致：${name}`);
+    remoteNames.push(name);
+  }
+  ensure(JSON.stringify(remoteNames.sort(compareAssetNames)) === JSON.stringify(expectedStagedFiles), "GitHub Release 草稿资产列表与暂存不一致");
+  return {
+    schemaVersion: 1,
+    tool: "packaging/release/release-check.mjs",
+    verified: true,
+    draft: true,
+    tag,
+    version,
+    commit,
+    assetCount: expectedStagedFiles.length,
+    releaseDraftSha256: sha256File(path.join(resolvedUploaded, RELEASE_DRAFT_MANIFEST_FILE)),
+  };
+}
+
 /** 原子写出报告 JSON，避免中断留下半写文件；报告只含公开摘要和状态。 */
 function writeReport(outFile, value) {
   const resolved = path.resolve(outFile);
@@ -1126,9 +1487,12 @@ function usage() {
   node packaging/release/release-check.mjs update-verify --manifest-dir <更新清单目录> [--artifacts-dir <制品目录>] [--version X.Y.Z] [--min-sequence <n>] [--out <JSON>]
   node packaging/release/release-check.mjs bundle --platform <windows|linux|macos> --arch <x64|arm64> --dist <dist目录> [--report <报告JSON>] --out <暂存bundle目录>
   node packaging/release/release-check.mjs attest --dist <dist目录> --update-manifest-dir <更新清单目录> [--version X.Y.Z] --out <正式验证报告JSON>
+  node packaging/release/release-check.mjs draft-prepare --dist <dist目录> --update-manifest-dir <更新清单目录> --attestation <正式认证报告JSON> --version X.Y.Z --tag vX.Y.Z --commit <40位提交SHA> --out <草稿输出目录>
+  node packaging/release/release-check.mjs draft-verify --assets-dir <回读下载目录> --staged-dir <暂存草稿资产目录> --release-view <gh release view JSON> --version X.Y.Z --tag vX.Y.Z --commit <40位提交SHA>
 正式模式需要受保护环境提供 RUNBA_FORMAL_RELEASE_AUTHORIZATION、P24k2 三项市场公钥配置与 P24u 三项更新配置（URL/公钥/独立指纹）；
 Windows/macOS 正式模式必须提供受控执行器生成的独立签名/公证证据，Linux 正式分发必须由 P24u 签名更新清单覆盖；
-update-sign 仅在受控执行器通过 RUNBA_UPDATE_PRIVATE_KEY_PATH 提供预置私钥文件路径，本工具不读取/打印私钥、不访问网络、不推送或发布。`);
+update-sign 仅在受控执行器通过 RUNBA_UPDATE_PRIVATE_KEY_PATH 提供预置私钥文件路径，本工具不读取/打印私钥、不访问网络、不推送或发布；
+draft-prepare/draft-verify 只处理本地草稿资产与回读校验，不访问网络；实际创建 GitHub Release 草稿仅由显式选择的 workflow 步骤执行。`);
   return 2;
 }
 
@@ -1150,7 +1514,7 @@ function parseFlags(args, allowed) {
   return values;
 }
 
-/** 主命令分发：version/preflight/artifacts/update-sign/update-verify/bundle/attest。 */
+/** 主命令分发：version/preflight/artifacts/update-sign/update-verify/bundle/attest/draft-prepare/draft-verify。 */
 function main(argv) {
   if (argv.length === 0) return usage();
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
@@ -1318,7 +1682,7 @@ function main(argv) {
           ? [`Runba-${version}-windows-${arch}-setup.exe`]
           : platform === "macos"
             ? [`Runba-${version}-macos-${arch}.dmg`]
-            : [`Runba-${version}-linux-${arch}.deb`, `Runba-${version}-linux-${arch}.AppImage`];
+            : [`Runba-${version}-linux-${arch}.deb`];
         report.signedDistribution = assertUpdateManifestCoversArtifact(updateInfo, targetId, dir, primaryAllowed);
         targets.push(report);
       }
@@ -1344,6 +1708,43 @@ function main(argv) {
     };
     writeReport(flags["--out"], attestation);
     console.log(`[release-check] 正式发行验证报告已写出：${path.resolve(flags["--out"])}（六目标签名/公证/更新清单认证通过，仅本地报告，不执行发布）`);
+    return 0;
+  }
+  if (command === "draft-prepare") {
+    const flags = parseFlags(rest, ["--dist", "--update-manifest-dir", "--attestation", "--version", "--tag", "--commit", "--out"]);
+    for (const required of ["--dist", "--update-manifest-dir", "--attestation", "--version", "--tag", "--commit", "--out"]) {
+      ensure(flags[required] !== undefined, `draft-prepare 需要 ${required}`);
+    }
+    const summary = prepareReleaseDraft({
+      distRoot: flags["--dist"],
+      updateManifestDir: flags["--update-manifest-dir"],
+      attestationPath: flags["--attestation"],
+      version: flags["--version"],
+      tag: flags["--tag"],
+      commit: flags["--commit"],
+      outDir: flags["--out"],
+    });
+    console.log(
+      `[release-check] GitHub Release 草稿资产已暂存并核对：tag=${summary.tag} version=${summary.version} commit=${summary.commit} assets=${summary.assetCount}（未访问网络、未创建或发布 Release）`,
+    );
+    return 0;
+  }
+  if (command === "draft-verify") {
+    const flags = parseFlags(rest, ["--assets-dir", "--staged-dir", "--release-view", "--version", "--tag", "--commit"]);
+    for (const required of ["--assets-dir", "--staged-dir", "--release-view", "--version", "--tag", "--commit"]) {
+      ensure(flags[required] !== undefined, `draft-verify 需要 ${required}`);
+    }
+    const summary = verifyReleaseDraft({
+      assetsDir: flags["--assets-dir"],
+      stagedDir: flags["--staged-dir"],
+      releaseViewPath: flags["--release-view"],
+      version: flags["--version"],
+      tag: flags["--tag"],
+      commit: flags["--commit"],
+    });
+    console.log(
+      `[release-check] GitHub Release 草稿回读校验通过：tag=${summary.tag} version=${summary.version} commit=${summary.commit} draft=${summary.draft} assets=${summary.assetCount}`,
+    );
     return 0;
   }
   console.error(`[release-check] 错误：未知子命令 ${command}`);
