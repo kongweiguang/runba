@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.runba.p25.thirdparty",
+  "name": "P25 本地第三方",
+  "version": "1.0.0",
+  "description": "P25 本地导入、升级与回滚验证用第三方脚本包",
+  "author": "P25 Test",
+  "license": "MIT",
+  "apiVersion": 1,
+  "minHostVersion": "1.0.0",
+  "platforms": ["windows", "macos", "linux"],
+  "runtime": "script",
+  "entry": "dist/main.js",
+  "commands": [
+    {
+      "id": "probe",
+      "title": "P25 本地探针",
+      "description": "读取隔离存储中的旧值并写入一次测试结果。",
+      "keywords": ["p25probe", "p25-thirdparty"],
+      "accepts": ["text"],
+      "mode": "instant",
+      "permissions": ["storage"]
+    }
+  ],
+  "permissions": ["storage"]
+}
