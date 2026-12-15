@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use crate::model::{
     ActionFeedback, BrandMenuAction, FeedbackAction, ItemKind, ItemMenuAction, ItemSource,
     LaunchError, LauncherContext, LauncherData, LauncherEvent, LauncherItem, SearchOutcome,
-    TextHighlight, normalize_alias_input,
+    TextHighlight, UpdateCheckState, normalize_alias_input,
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, EMPTY_STATE_HEIGHT,
@@ -426,7 +426,11 @@ pub struct LauncherController {
     width: f32,
     max_window_height: f32,
     update_available: bool,
+    /// 主菜单检查更新的真实最近状态；默认未检查，不再把 false 误显示为“最新”。
+    update_check_state: UpdateCheckState,
     hide_shortcut: String,
+    /// 主窗口固定态；只在视图本地即时反馈，权威值由宿主启动时回填。
+    window_pinned: bool,
     expanded_recent: bool,
     expanded_pinned: bool,
     expanded_search: bool,
@@ -502,7 +506,13 @@ impl LauncherController {
             width: options.width.clamp(320.0, 2400.0),
             max_window_height: options.max_window_height.max(MIN_WINDOW_HEIGHT),
             update_available: options.update_available,
+            update_check_state: if options.update_available {
+                UpdateCheckState::Available
+            } else {
+                UpdateCheckState::Initial
+            },
             hide_shortcut: options.hide_shortcut,
+            window_pinned: false,
             expanded_recent: false,
             expanded_pinned: false,
             expanded_search: false,
@@ -554,6 +564,25 @@ impl LauncherController {
     /// 当前界面语言；视图据此切换分组标题、占位与菜单文案。
     pub fn language(&self) -> LanguageKind {
         self.language
+    }
+
+    /// 主窗口是否固定；固定态由宿主持久化并在重启/恢复后回填。
+    pub fn window_pinned(&self) -> bool {
+        self.window_pinned
+    }
+
+    /// 同步权威固定态；返回是否变化，仅联动品牌菜单文案而不触碰查询/选中。
+    pub fn set_window_pinned(&mut self, pinned: bool) -> bool {
+        if self.window_pinned == pinned {
+            return false;
+        }
+        self.window_pinned = pinned;
+        true
+    }
+
+    /// 是否存在需要保留父窗口的浮层/弹层（菜单、别名编辑）；宿主据此抑制失焦隐藏。
+    pub fn overlay_open(&self) -> bool {
+        self.brand_menu.is_some() || self.action_menu.is_some() || self.alias_editor.is_some()
     }
 
     /// 更新界面语言；返回是否变化，保持查询、选中与滚动状态不变。
@@ -664,14 +693,34 @@ impl LauncherController {
         self.hide_shortcut = label.into();
     }
 
-    /// 是否有可用更新；为真时品牌菜单“检查更新”显示提示圆点。
+    /// 是否有可用更新；仅可信检查确认存在更新时返回 true。
     pub fn update_available(&self) -> bool {
-        self.update_available
+        self.update_check_state.has_update()
     }
 
-    /// 设置可用更新状态，供 P21 更新检查结果回填。
+    /// 当前更新检查菜单状态；供宿主与验收确认未检查/检查中/最新/可用/不可用/失败。
+    pub fn update_check_state(&self) -> UpdateCheckState {
+        self.update_check_state
+    }
+
+    /// 更新可信检查状态并同步旧 `update_available` 字段；仅 Available 显示提示点。
+    pub fn set_update_check_state(&mut self, state: UpdateCheckState) -> bool {
+        if self.update_check_state == state {
+            return false;
+        }
+        self.update_check_state = state;
+        self.update_available = state.has_update();
+        true
+    }
+
+    /// 兼容旧调用：true 表示确认有更新，false 表示可信检查已是最新（显示“最新”）。
     pub fn set_update_available(&mut self, available: bool) {
-        self.update_available = available;
+        let state = if available {
+            UpdateCheckState::Available
+        } else {
+            UpdateCheckState::UpToDate
+        };
+        let _ = self.set_update_check_state(state);
     }
 
     /// 只读访问宿主数据。
@@ -2326,9 +2375,35 @@ impl LauncherController {
                 action: BrandMenuAction::CheckUpdates,
                 label: self.pick("检查更新", "Check for updates").to_owned(),
                 icon: "update",
-                shortcut: (!self.update_available).then(|| "最新".to_owned()),
+                shortcut: match self.update_check_state {
+                    UpdateCheckState::Initial => None,
+                    UpdateCheckState::Checking => {
+                        Some(self.pick("检查中…", "Checking…").to_owned())
+                    }
+                    UpdateCheckState::UpToDate => Some(self.pick("最新", "Up to date").to_owned()),
+                    UpdateCheckState::Available => None,
+                    UpdateCheckState::Unavailable => {
+                        Some(self.pick("不可用", "Unavailable").to_owned())
+                    }
+                    UpdateCheckState::Failed => Some(self.pick("失败", "Failed").to_owned()),
+                },
                 danger: false,
-                dot: self.update_available,
+                dot: self.update_check_state.has_update(),
+                separator_before: false,
+                enabled: self.update_check_state != UpdateCheckState::Checking,
+            },
+            MenuEntryView {
+                action: BrandMenuAction::ToggleWindowPin,
+                label: if self.window_pinned {
+                    self.pick("取消固定窗口", "Unpin window")
+                } else {
+                    self.pick("固定窗口", "Pin window")
+                }
+                .to_owned(),
+                icon: "pin",
+                shortcut: None,
+                danger: false,
+                dot: self.window_pinned,
                 separator_before: false,
                 enabled: true,
             },
@@ -2393,6 +2468,9 @@ impl LauncherController {
         let Some(entry) = entries.get(active).cloned() else {
             return false;
         };
+        if !entry.enabled {
+            return false;
+        }
         self.activate_brand_action(entry.action)
     }
 
@@ -2404,7 +2482,7 @@ impl LauncherController {
         let entries = self.brand_menu_entries();
         if entries
             .get(active)
-            .is_none_or(|entry| entry.action != action)
+            .is_none_or(|entry| entry.action != action || !entry.enabled)
         {
             return false;
         }
@@ -2415,6 +2493,12 @@ impl LauncherController {
                 .push(LauncherEvent::OpenPluginCenter { query: None }),
             BrandMenuAction::Settings => self.outbox.push(LauncherEvent::OpenSettings),
             BrandMenuAction::CheckUpdates => self.outbox.push(LauncherEvent::CheckUpdates),
+            BrandMenuAction::ToggleWindowPin => {
+                self.window_pinned = !self.window_pinned;
+                self.outbox.push(LauncherEvent::WindowPinChanged {
+                    pinned: self.window_pinned,
+                });
+            }
             BrandMenuAction::Hide => self.outbox.push(LauncherEvent::HideRequested),
             BrandMenuAction::Quit => self.outbox.push(LauncherEvent::QuitRequested),
         }
@@ -2427,6 +2511,9 @@ impl LauncherController {
         let Some(entry) = entries.get(index) else {
             return false;
         };
+        if !entry.enabled {
+            return false;
+        }
         let Some(menu) = self.brand_menu.as_mut() else {
             return false;
         };

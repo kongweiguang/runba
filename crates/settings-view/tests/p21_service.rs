@@ -531,6 +531,15 @@ fn plugin_permissions_use_real_p11_grant_revoke_readback() {
     let plugin = &plugins[0];
     assert_eq!(plugin.plugin_id, id);
     assert_eq!(plugin.state, PluginState::Active);
+    assert_eq!(plugin.runtime, "nsh");
+    assert!(plugin.commands.iter().any(|command| {
+        command.command_id == "open"
+            && command.title == "打开插件"
+            && command.stable_key == format!("{id}:open")
+            && command.mode == "view"
+            && command.accepts == vec!["empty".to_owned(), "text".to_owned()]
+            && command.permissions == vec!["storage".to_owned(), "clipboard.read".to_owned()]
+    }));
     let storage = plugin
         .permissions
         .iter()
@@ -636,6 +645,13 @@ fn plugin_permissions_use_real_p11_grant_revoke_readback() {
     assert_eq!(after.epoch, before_epoch);
     assert!(env.manager.has_permission(&id, "storage"));
     assert!(!env.manager.has_permission(&id, "clipboard.read"));
+    let debug_view = env
+        .service()
+        .list_plugins()
+        .expect("开发者模式回读插件调试信息");
+    assert_eq!(debug_view[0].runtime, "nsh");
+    assert_eq!(debug_view[0].commands.len(), 1);
+    assert_eq!(debug_view[0].commands[0].command_id, "open");
 
     let error = env
         .service()

@@ -352,6 +352,21 @@ impl ContextKind {
     }
 }
 
+/// 路径上下文来源：拖入/选择默认走 `Drop`，剪贴板显式粘贴标记为 `Clipboard`。
+///
+/// 仅用于桌面资源层把上下文映射为 P03 v1 `ResourceOrigin`；不改变插件可见 v1
+/// Context 的字段布局。为了不新增 `LauncherContext` 字段（避免破坏既有结构体字面量
+/// 与跨模块编译），剪贴板路径来源编码在宿主拥有的不透明 `handle` 令牌中，UI 不渲染
+/// 该令牌，签发句柄时由桌面资源层解析并生成真实 `ResourceHandle`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherContextOrigin {
+    Drop,
+    Clipboard,
+}
+
+/// 剪贴板文件上下文内部来源令牌；不是资源句柄或暂存令牌，仅由模型层构造与读取。
+const CLIPBOARD_PATH_ORIGIN_TOKEN: &str = "runba:context-origin:clipboard-paths";
+
 /// 当前输入上下文（可移除标签）；视图只保存展示与转发所需字段。
 #[derive(Clone, Debug, PartialEq)]
 pub struct LauncherContext {
@@ -360,7 +375,8 @@ pub struct LauncherContext {
     pub label: String,
     /// 交由宿主/插件处理的内容；文件与图片时为空或文件名，实际内容走句柄。
     pub input: String,
-    /// 宿主拥有的句柄标识，例如剪贴板图片或文件选择器产生的资源句柄。
+    /// 宿主拥有的不透明令牌：剪贴板图片暂存、路径来源标记或已签发资源句柄；
+    /// 界面不显示、不写日志、不直接透传给插件。
     pub handle: Option<String>,
     /// 拖入来源路径，只回传给宿主解析资源句柄；界面不显示、不写日志。
     pub origin_paths: Vec<String>,
@@ -464,6 +480,29 @@ impl LauncherContext {
         })
     }
 
+    /// 从用户显式粘贴的剪贴板文件列表构造上下文，来源标记为 `Clipboard`。
+    ///
+    /// 标签、路径边界与 `from_paths` 完全一致，仅写入宿主内部来源令牌；不读取文件
+    /// 内容或校验磁盘状态，具体路径校验与 v1 `ResourceHandle` 签发仍由桌面资源层统一
+    /// 执行，确保拖入与粘贴在 UI 侧保持同等隐私边界。
+    pub fn from_clipboard_paths<P: AsRef<Path>>(paths: &[P]) -> Option<Self> {
+        let mut context = Self::from_paths(paths)?;
+        context.handle = Some(CLIPBOARD_PATH_ORIGIN_TOKEN.to_owned());
+        Some(context)
+    }
+
+    /// 返回路径上下文来源；仅剪贴板文件上下文返回 `Clipboard`，拖入/选择与其它
+    /// 上下文返回 `Drop`（剪贴板内存图片的 Clipboard 来源由桌面暂存表单独决定）。
+    pub fn path_origin(&self) -> LauncherContextOrigin {
+        if !self.origin_paths.is_empty()
+            && self.handle.as_deref() == Some(CLIPBOARD_PATH_ORIGIN_TOKEN)
+        {
+            LauncherContextOrigin::Clipboard
+        } else {
+            LauncherContextOrigin::Drop
+        }
+    }
+
     /// 从用户主动粘贴的剪贴板文本构造可移除上下文。
     ///
     /// 剪贴板可能包含密码、令牌等敏感内容：`input` 仍保留完整原文供用户显式选中的命令使用，
@@ -553,6 +592,10 @@ pub struct PanelState {
     pub subtitle: Option<String>,
     pub view: AnyView,
     pub composition_probe: Option<PanelCompositionProbe>,
+    /// 当前嵌入面板是否固定；固定后启动器失焦不自动隐藏，且由宿主持久化到会话状态。
+    pub pinned: bool,
+    /// 无法安全把面板状态转移到独立窗口时的提示文案；宿主设置后视图显示选择弹层。
+    pub detach_prompt: Option<String>,
 }
 
 /// 宿主传给视图的完整数据快照。
@@ -615,12 +658,43 @@ pub struct ActionFeedback {
     pub action: Option<FeedbackAction>,
 }
 
+/// 主菜单“检查更新”的真实状态机；初始未检查不得显示“最新”或更新提示点。
+///
+/// `Available` 只应由可信更新检查（验签清单确认新版本）设置；失败/不可用会清空
+/// 过期提示点，避免旧的就绪状态继续误导用户。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateCheckState {
+    /// 尚未执行过检查；不显示“最新”与提示点。
+    #[default]
+    Initial,
+    /// 正在后台检查；清空旧提示点并禁用重复入口。
+    Checking,
+    /// 可信检查确认当前已是最新版本。
+    UpToDate,
+    /// 可信检查确认存在更高版本；仅在此时显示提示点。
+    Available,
+    /// 当前构建或环境已知不可用（未配置、平台不支持、测试/开发隔离等）。
+    Unavailable,
+    /// 最近一次可信检查失败；清空旧提示点并允许重试。
+    Failed,
+}
+
+impl UpdateCheckState {
+    /// 仅已验签确认存在更新时允许显示菜单提示点。
+    pub fn has_update(self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
 /// 品牌菜单（右上角 Runba 入口）的动作集合。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrandMenuAction {
     PluginCenter,
     Settings,
     CheckUpdates,
+    /// 切换主窗口固定态；固定后失焦不再自动隐藏，状态由宿主持久化。
+    ToggleWindowPin,
     Hide,
     Quit,
 }
@@ -720,6 +794,23 @@ pub enum LauncherEvent {
     QuitRequested,
     /// 面板顶栏返回按钮或 Esc 请求回到启动器，由宿主收口面板实例与焦点。
     PanelBackRequested,
+    /// 主窗口从激活变为失焦；视图已在菜单/弹层打开时自行抑制，宿主仍需核对固定态、
+    /// 子窗口与原生对话框抑制后再决定是否隐藏。
+    WindowFocusLost,
+    /// 品牌菜单切换主窗口固定态；宿主持久化并回推权威状态。
+    WindowPinChanged {
+        pinned: bool,
+    },
+    /// 面板顶栏“独立打开”按钮请求；宿主先判断能否安全转移，必要时显示提示与选择。
+    PanelDetachRequested,
+    /// 面板顶栏固定按钮切换；宿主同步焦点隐藏策略与视图状态。
+    PanelPinChanged {
+        pinned: bool,
+    },
+    /// 分离提示弹层选择结果；`proceed=false` 取消，`true` 表示允许重新打开到独立窗口。
+    PanelDetachChoice {
+        proceed: bool,
+    },
 }
 
 /// 宿主查询结果项在视图内的可见信息；用于测试与场景断言，不暴露内部状态机。
@@ -808,5 +899,54 @@ mod tests {
             .expect("文件集合上下文");
         assert_eq!(files.kind, ContextKind::Files);
         assert_eq!(files.label, "a.txt 等 2 个文件");
+
+        // 拖入/选择默认 Drop；显式剪贴板文件构造保持相同隐私标签/顺序，只标记 Clipboard。
+        assert_eq!(file.path_origin(), LauncherContextOrigin::Drop);
+        assert_eq!(files.path_origin(), LauncherContextOrigin::Drop);
+        let clipboard_file =
+            LauncherContext::from_clipboard_paths(&[file_path.as_str()]).expect("粘贴文件上下文");
+        assert_eq!(clipboard_file.kind, ContextKind::File);
+        assert_eq!(clipboard_file.label, "报告.pdf");
+        assert_eq!(clipboard_file.input, file.input);
+        assert_eq!(clipboard_file.origin_paths, vec![file_path.clone()]);
+        assert_eq!(
+            clipboard_file.path_origin(),
+            LauncherContextOrigin::Clipboard
+        );
+        assert_eq!(
+            clipboard_file.clone().path_origin(),
+            LauncherContextOrigin::Clipboard,
+            "克隆上下文必须保留来源标记"
+        );
+        let clipboard_image = LauncherContext::from_clipboard_paths(&[image_path.as_str()])
+            .expect("粘贴图片文件上下文");
+        assert_eq!(clipboard_image.kind, ContextKind::Image);
+        assert_eq!(
+            clipboard_image.path_origin(),
+            LauncherContextOrigin::Clipboard
+        );
+        let clipboard_files =
+            LauncherContext::from_clipboard_paths(&[first.as_str(), second.as_str()])
+                .expect("粘贴多文件上下文");
+        assert_eq!(clipboard_files.kind, ContextKind::Files);
+        assert_eq!(clipboard_files.label, "a.txt 等 2 个文件");
+        assert_eq!(clipboard_files.origin_paths, files.origin_paths);
+        assert_eq!(
+            clipboard_files.path_origin(),
+            LauncherContextOrigin::Clipboard
+        );
+        assert!(
+            LauncherContext::from_clipboard_paths::<&str>(&[]).is_none(),
+            "空路径列表不得凭空产生剪贴板上下文"
+        );
+        assert_eq!(
+            LauncherContext::from_text("hello").path_origin(),
+            LauncherContextOrigin::Drop
+        );
+        assert_eq!(
+            LauncherContext::image_handle("stage-token", None).path_origin(),
+            LauncherContextOrigin::Drop,
+            "内存图片来源由资源层暂存表决定，不误读路径来源"
+        );
     }
 }

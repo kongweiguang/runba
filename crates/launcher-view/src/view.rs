@@ -113,6 +113,36 @@ pub type FrameObserver = Arc<dyn Fn(FrameInfo) + Send + Sync>;
 /// 嵌入面板焦点恢复回调类型；返回是否找到了可聚焦的真实面板 AppView。
 type PanelFocusRestorer = Arc<dyn Fn(&mut Window, &mut App) -> bool + 'static>;
 
+/// 面板顶栏可悬停图标；用于在无原生 tooltip 时显示简洁双语含义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelTopbarButton {
+    Back,
+    Detach,
+    Pin,
+    Close,
+}
+
+impl PanelTopbarButton {
+    /// 返回固定的双语提示文案；不随语言设置隐藏英文，便于跨语言核对。
+    fn label(self, pinned: bool) -> &'static str {
+        match self {
+            Self::Back => "返回 / Back",
+            Self::Detach => "独立打开 / Open in window",
+            Self::Pin if pinned => "取消固定 / Unpin",
+            Self::Pin => "固定 / Pin",
+            Self::Close => "关闭 / Close",
+        }
+    }
+}
+
+/// 面板分离提示卡片与按钮的固定几何；绘制与真实窗口点击验收共用同一坐标。
+const PANEL_DETACH_CARD_WIDTH: f32 = 440.0;
+const PANEL_DETACH_CARD_HEIGHT: f32 = 156.0;
+const PANEL_DETACH_BUTTON_WIDTH: f32 = 148.0;
+const PANEL_DETACH_BUTTON_HEIGHT: f32 = 34.0;
+const PANEL_DETACH_CARD_PAD: f32 = 18.0;
+const PANEL_DETACH_BUTTON_GAP: f32 = 10.0;
+
 /// 启动器视图实体；宿主通过公开方法喂入真实数据，并订阅 `LauncherEvent` 执行动作。
 pub struct LauncherView {
     controller: LauncherController,
@@ -122,6 +152,8 @@ pub struct LauncherView {
     feedback_generation: u64,
     panel: Option<PanelState>,
     panel_focus_restorer: Option<PanelFocusRestorer>,
+    hovered_panel_button: Option<PanelTopbarButton>,
+    window_was_active: bool,
     frame_observer: Option<FrameObserver>,
     _activation_subscription: Option<gpui_kit::Subscription>,
     _focus_redirect_subscription: Option<gpui_kit::Subscription>,
@@ -140,6 +172,8 @@ impl LauncherView {
             feedback_generation: 0,
             panel: None,
             panel_focus_restorer: None,
+            hovered_panel_button: None,
+            window_was_active: false,
             frame_observer: None,
             _activation_subscription: None,
             _focus_redirect_subscription: None,
@@ -163,11 +197,22 @@ impl LauncherView {
     /// 只恢复当前输入目标。菜单高亮仍由状态绘制，不创建独立焦点句柄。
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.focus_active_target(window, cx);
+        self.window_was_active = window.is_window_active();
         self._activation_subscription =
             Some(cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                let active = window.is_window_active();
+                if active {
+                    this.window_was_active = true;
                     let _ = this.focus_active_target(window, cx);
                     cx.notify();
+                } else {
+                    // 只在真实 active→inactive 转折且无浮层/固定态时发一次失焦事件，
+                    // 避免隐藏窗口、程序化移除窗口或弹层期间反复触发自动隐藏。
+                    let was_active = this.window_was_active;
+                    this.window_was_active = false;
+                    if was_active && !this.window_focus_loss_suppressed() {
+                        cx.emit(LauncherEvent::WindowFocusLost);
+                    }
                 }
             }));
         let focus_handle = self.focus_handle.clone();
@@ -432,10 +477,21 @@ impl LauncherView {
         self.finish(cx);
     }
 
-    /// 同步“有可用更新”提示点，显示在品牌按钮和菜单中。
+    /// 同步“有可用更新”提示点，显示在品牌按钮和菜单中（旧布尔兼容接口）。
     pub fn set_update_available(&mut self, available: bool, cx: &mut Context<Self>) {
         self.controller.set_update_available(available);
         self.finish(cx);
+    }
+
+    /// 同步宿主可信更新检查状态；仅在 Available 显示提示点并清空过期的旧状态。
+    pub fn set_update_check_state(
+        &mut self,
+        state: crate::model::UpdateCheckState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.controller.set_update_check_state(state) {
+            self.finish(cx);
+        }
     }
 
     /// 同步 P05 配置的隐藏快捷键文案，仅影响品牌菜单展示。
@@ -460,7 +516,10 @@ impl LauncherView {
             subtitle,
             view,
             composition_probe: None,
+            pinned: false,
+            detach_prompt: None,
         });
+        self.hovered_panel_button = None;
         // 新面板尚未绑定真实焦点回调；避免沿用上一个面板的实体引用。
         self.panel_focus_restorer = None;
         cx.notify();
@@ -479,6 +538,7 @@ impl LauncherView {
     /// 关闭嵌入式面板，回到启动器原有查询/选中/展开/滚动状态。
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_focus_restorer = None;
+        self.hovered_panel_button = None;
         if self.panel.take().is_some() {
             cx.notify();
         }
@@ -513,6 +573,107 @@ impl LauncherView {
         if self.panel.is_some() {
             cx.emit(LauncherEvent::PanelBackRequested);
         }
+    }
+
+    /// 判断当前是否应抑制失焦自动隐藏。
+    ///
+    /// 菜单、内联别名编辑、分离确认弹层、主窗口固定与面板固定都必须保留父窗口；
+    /// 子窗口/原生对话框等宿主侧条件由 runtime 在看到失焦事件后再统一复核。
+    pub fn window_focus_loss_suppressed(&self) -> bool {
+        self.controller.overlay_open()
+            || self.controller.window_pinned()
+            || self
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.pinned || panel.detach_prompt.is_some())
+    }
+
+    /// 同步宿主权威主窗口固定态；仅影响品牌菜单文案与失焦抑制。
+    pub fn set_window_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if self.controller.set_window_pinned(pinned) {
+            self.finish(cx);
+        }
+    }
+
+    /// 从面板顶栏切换固定态并发出事件；本地先更新以便即时反馈。
+    fn toggle_panel_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.panel.as_mut() else {
+            return;
+        };
+        let pinned = !panel.pinned;
+        panel.pinned = pinned;
+        cx.emit(LauncherEvent::PanelPinChanged { pinned });
+        cx.notify();
+    }
+
+    /// 同步宿主权威面板固定态；面板已关闭时忽略。
+    pub fn set_panel_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = self.panel.as_mut() else {
+            return false;
+        };
+        if panel.pinned == pinned {
+            return false;
+        }
+        panel.pinned = pinned;
+        cx.notify();
+        true
+    }
+
+    /// 当前嵌入面板是否处于固定态；未打开时为 false。
+    pub fn panel_pinned(&self) -> bool {
+        self.panel.as_ref().is_some_and(|panel| panel.pinned)
+    }
+
+    /// 显示无法安全转移时的确认弹层；文案由宿主根据真实阻塞原因给出。
+    pub fn show_panel_detach_prompt(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.detach_prompt = Some(reason.into());
+            cx.notify();
+        }
+    }
+
+    /// 读取当前分离提示文案；无提示时为 None。
+    pub fn panel_detach_prompt(&self) -> Option<&str> {
+        self.panel
+            .as_ref()
+            .and_then(|panel| panel.detach_prompt.as_deref())
+    }
+
+    /// 关闭分离提示弹层并可选地把选择结果发给宿主。
+    pub fn choose_panel_detach(&mut self, proceed: bool, cx: &mut Context<Self>) {
+        let Some(panel) = self.panel.as_mut() else {
+            return;
+        };
+        if panel.detach_prompt.take().is_none() {
+            return;
+        }
+        cx.emit(LauncherEvent::PanelDetachChoice { proceed });
+        cx.notify();
+    }
+
+    /// 计算分离提示弹层按钮中心点，供真实窗口验收按同一布局坐标点击。
+    pub fn panel_detach_prompt_button_center(&self, confirm: bool) -> Option<(f32, f32)> {
+        self.panel.as_ref()?.detach_prompt.as_ref()?;
+        let width = self.controller.width();
+        let height = self.panel_window_height();
+        let card_left = (width - PANEL_DETACH_CARD_WIDTH) / 2.0;
+        let card_top = (height - PANEL_DETACH_CARD_HEIGHT) / 2.0;
+        let confirm_center_x = card_left + PANEL_DETACH_CARD_WIDTH
+            - PANEL_DETACH_CARD_PAD
+            - PANEL_DETACH_BUTTON_WIDTH / 2.0;
+        let cancel_center_x =
+            confirm_center_x - PANEL_DETACH_BUTTON_WIDTH - PANEL_DETACH_BUTTON_GAP;
+        let center_y = card_top + PANEL_DETACH_CARD_HEIGHT
+            - PANEL_DETACH_CARD_PAD
+            - PANEL_DETACH_BUTTON_HEIGHT / 2.0;
+        Some((
+            if confirm {
+                confirm_center_x
+            } else {
+                cancel_center_x
+            },
+            center_y,
+        ))
     }
 
     /// 当前逻辑宽度下的期望窗口逻辑尺寸，供适配器打开/调整真实窗口。
@@ -631,7 +792,16 @@ impl LauncherView {
         if !self.panel_escape_requested(event, window, cx) {
             return;
         }
-        cx.emit(LauncherEvent::PanelBackRequested);
+        // 分离确认弹层属于宿主对话框：Esc 先取消弹层并保留面板，不关闭整个面板。
+        if self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.detach_prompt.is_some())
+        {
+            self.choose_panel_detach(false, cx);
+        } else {
+            cx.emit(LauncherEvent::PanelBackRequested);
+        }
         cx.stop_propagation();
         window.prevent_default();
         window.invalidate_character_coordinates();
@@ -1145,8 +1315,9 @@ impl LauncherView {
             .into_any_element()
     }
 
-    /// 面板外壳：顶栏提供返回、插件标题与关闭，下方嵌入真实插件视图。
+    /// 面板外壳：顶栏提供返回、插件标题、独立打开、固定与关闭，下方嵌入真实插件视图。
     ///
+    /// 按钮采用紧凑线性图标，悬停显示简洁双语说明；顶栏不改变网格、查询与选中状态。
     /// 根节点不在面板模式下抢占鼠标/键盘焦点，避免内嵌 NSH AppView 输入被启动器
     /// 输入框偷走；返回动作统一交给宿主清理实例并恢复启动器焦点。
     fn build_panel_root(
@@ -1158,6 +1329,12 @@ impl LauncherView {
         let Some(panel) = &self.panel else {
             return div().into_any_element();
         };
+        let pinned = panel.pinned;
+        let title = panel.title.clone();
+        let subtitle = panel.subtitle.clone();
+        let detach_prompt = panel.detach_prompt.clone();
+        let has_detach_prompt = detach_prompt.is_some();
+        let panel_view = panel.view.clone();
         let back_button = div()
             .id("runba-panel-back")
             .size(px(30.0))
@@ -1167,10 +1344,72 @@ impl LauncherView {
             .justify_center()
             .cursor_pointer()
             .hover(move |style| style.bg(theme.hover))
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                let next = hovered.then_some(PanelTopbarButton::Back);
+                if this.hovered_panel_button != next {
+                    this.hovered_panel_button = next;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                 this.request_panel_back(cx);
             }))
             .child(mono_icon("back", 15.0, theme.text2));
+        let detach_button = div()
+            .id("runba-panel-detach")
+            .size(px(30.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.hover))
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                let next = hovered.then_some(PanelTopbarButton::Detach);
+                if this.hovered_panel_button != next {
+                    this.hovered_panel_button = next;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                if this
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.detach_prompt.is_none())
+                {
+                    cx.emit(LauncherEvent::PanelDetachRequested);
+                }
+            }))
+            .child(mono_icon("external", 14.0, theme.muted));
+        let pin_button = div()
+            .id("runba-panel-pin")
+            .size(px(30.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(if pinned {
+                theme.accent_soft
+            } else {
+                clear_color()
+            })
+            .hover(move |style| style.bg(theme.hover))
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                let next = hovered.then_some(PanelTopbarButton::Pin);
+                if this.hovered_panel_button != next {
+                    this.hovered_panel_button = next;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.toggle_panel_pin(cx);
+            }))
+            .child(mono_icon(
+                "pin",
+                14.0,
+                if pinned { theme.accent } else { theme.muted },
+            ));
         let close_button = div()
             .id("runba-panel-close")
             .size(px(30.0))
@@ -1180,6 +1419,13 @@ impl LauncherView {
             .justify_center()
             .cursor_pointer()
             .hover(move |style| style.bg(theme.hover))
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                let next = hovered.then_some(PanelTopbarButton::Close);
+                if this.hovered_panel_button != next {
+                    this.hovered_panel_button = next;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                 this.request_panel_back(cx);
             }))
@@ -1193,9 +1439,9 @@ impl LauncherView {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(panel.title.clone()),
+                .child(title),
         );
-        if let Some(subtitle) = &panel.subtitle {
+        if let Some(subtitle) = subtitle {
             title_block = title_block.child(
                 div()
                     .font(ui_font(450.0))
@@ -1204,10 +1450,9 @@ impl LauncherView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(subtitle.clone()),
+                    .child(subtitle),
             );
         }
-        let panel_view = panel.view.clone();
         let mut root = div()
             .id("runba-panel-root")
             .size_full()
@@ -1240,6 +1485,8 @@ impl LauncherView {
                     .bg(theme.card)
                     .child(back_button)
                     .child(title_block)
+                    .child(detach_button)
+                    .child(pin_button)
                     .child(close_button),
             )
             .child(
@@ -1250,6 +1497,115 @@ impl LauncherView {
                     .overflow_hidden()
                     .child(panel_view),
             );
+        if let Some(reason) = detach_prompt {
+            let width = self.controller.width();
+            let height = self.panel_window_height();
+            let card_left = (width - PANEL_DETACH_CARD_WIDTH) / 2.0;
+            let card_top = (height - PANEL_DETACH_CARD_HEIGHT) / 2.0;
+            let button_bottom =
+                PANEL_DETACH_CARD_HEIGHT - PANEL_DETACH_CARD_PAD - PANEL_DETACH_BUTTON_HEIGHT;
+            let confirm_left =
+                PANEL_DETACH_CARD_WIDTH - PANEL_DETACH_CARD_PAD - PANEL_DETACH_BUTTON_WIDTH;
+            let cancel_left = confirm_left - PANEL_DETACH_BUTTON_WIDTH - PANEL_DETACH_BUTTON_GAP;
+            let card = div()
+                .id("runba-panel-detach-prompt")
+                .occlude()
+                .absolute()
+                .left(px(card_left))
+                .top(px(card_top))
+                .w(px(PANEL_DETACH_CARD_WIDTH))
+                .h(px(PANEL_DETACH_CARD_HEIGHT))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(theme.line_strong)
+                .bg(theme.popover)
+                .p(px(PANEL_DETACH_CARD_PAD))
+                .font(ui_font(450.0))
+                .text_size(px(12.0))
+                .text_color(theme.text2)
+                .child(
+                    div()
+                        .font(ui_font(600.0))
+                        .text_size(px(13.0))
+                        .text_color(theme.text)
+                        .child("无法安全分离面板 / Cannot detach safely"),
+                )
+                .child(div().mt(px(8.0)).child(reason));
+            let prompt_buttons = div()
+                .absolute()
+                .left(px(card_left + cancel_left))
+                .top(px(card_top + button_bottom))
+                .flex()
+                .gap(px(PANEL_DETACH_BUTTON_GAP))
+                .child(
+                    div()
+                        .id("runba-panel-detach-cancel")
+                        .w(px(PANEL_DETACH_BUTTON_WIDTH))
+                        .h(px(PANEL_DETACH_BUTTON_HEIGHT))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.line)
+                        .bg(theme.card)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(theme.hover))
+                        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            this.choose_panel_detach(false, cx);
+                        }))
+                        .child("取消 / Cancel"),
+                )
+                .child(
+                    div()
+                        .id("runba-panel-detach-confirm")
+                        .w(px(PANEL_DETACH_BUTTON_WIDTH))
+                        .h(px(PANEL_DETACH_BUTTON_HEIGHT))
+                        .rounded(px(8.0))
+                        .bg(theme.accent)
+                        .text_color(theme.white)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(theme.accent_hover))
+                        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            this.choose_panel_detach(true, cx);
+                        }))
+                        .child("重新打开 / Reopen"),
+                );
+            root = root
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .bg(rgba(0x00000066)),
+                )
+                .child(card)
+                .child(prompt_buttons);
+        }
+        if let Some(button) = self.hovered_panel_button
+            && !has_detach_prompt
+        {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(PANEL_TOPBAR_HEIGHT + 6.0))
+                    .right(px(12.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.line)
+                    .bg(theme.popover)
+                    .text_size(px(10.5))
+                    .text_color(theme.text2)
+                    .child(button.label(pinned)),
+            );
+        }
         if let (Some(observer), Some(info)) = (&self.frame_observer, frame_info) {
             root = root.child(self.build_frame_probe(observer.clone(), info));
         }

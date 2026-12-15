@@ -9,8 +9,8 @@ use runba_launcher_view::controller::{
     EmptyKind, GroupKind, KeyChord, LauncherController, LauncherOptions, MoveDirection,
 };
 use runba_launcher_view::model::{
-    ContextKind, LauncherContext, LauncherEvent, LauncherItem, SearchHit, SearchOutcome,
-    TextHighlight,
+    BrandMenuAction, ContextKind, LauncherContext, LauncherEvent, LauncherItem, SearchHit,
+    SearchOutcome, TextHighlight,
 };
 use runba_launcher_view::sample::{
     BROKEN_ITEM_ID, BROKEN_REASON, sample_context_matches, sample_data, sample_first_run_data,
@@ -814,22 +814,36 @@ fn pin_cap_highlight_strip_and_ctrl_d() {
 #[test]
 fn brand_menu_entries_actions_and_placement() {
     let mut controller = home(680.0);
+    assert!(!controller.overlay_open());
     assert!(controller.open_brand_menu());
+    assert!(controller.overlay_open());
     let entries = controller.brand_menu_entries();
     let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
     assert_eq!(
         labels,
-        vec!["插件中心", "设置", "检查更新", "隐藏窗口", "退出 Runba"]
+        vec![
+            "插件中心",
+            "设置",
+            "检查更新",
+            "固定窗口",
+            "隐藏窗口",
+            "退出 Runba"
+        ]
     );
-    assert_eq!(entries[2].shortcut.as_deref(), Some("最新"));
+    assert_eq!(entries[2].shortcut, None);
     assert!(!entries[2].dot);
-    assert!(entries[3].separator_before);
-    assert_eq!(entries[3].shortcut.as_deref(), Some("Alt+Space"));
+    assert_eq!(entries[2].action, BrandMenuAction::CheckUpdates);
+    assert!(entries[2].enabled);
+    assert_eq!(entries[3].action, BrandMenuAction::ToggleWindowPin);
+    assert!(!entries[3].dot);
+    assert!(!entries[3].separator_before);
+    assert!(entries[4].separator_before);
+    assert_eq!(entries[4].shortcut.as_deref(), Some("Alt+Space"));
     let placement = controller.brand_menu_placement();
     assert_eq!(placement.left, 680.0 - 16.0 - 238.0);
     assert_eq!(placement.top, 60.0);
     assert_eq!(placement.width, 238.0);
-    assert_eq!(placement.height, 6.0 * 2.0 + 24.0 + 5.0 * 34.0 + 11.0);
+    assert_eq!(placement.height, 6.0 * 2.0 + 24.0 + 6.0 * 34.0 + 11.0);
     // 菜单打开时按键被菜单消费：Down→设置，Enter→OpenSettings。
     assert!(controller.handle_key(&key("down")));
     assert_eq!(controller.brand_menu().map(|menu| menu.active), Some(1));
@@ -842,15 +856,52 @@ fn brand_menu_entries_actions_and_placement() {
     );
     assert!(controller.brand_menu().is_none());
     assert_eq!(controller.selected_key(), Some("recent:app:zed"));
-    // 更新提示点切换。
-    controller.set_update_available(true);
+    // 更新提示点与状态切换：未检查不标最新，仅 Available 显示点，不可用/失败清空旧点。
+    use runba_launcher_view::UpdateCheckState;
+    controller.set_update_check_state(UpdateCheckState::Available);
     let entries = controller.brand_menu_entries();
     assert!(entries[2].dot);
     assert!(entries[2].shortcut.is_none());
-    controller.set_update_available(false);
-    // 鼠标点击“退出”与“隐藏”发出对应事件；关闭菜单 Esc 不改查询。
+    controller.set_update_check_state(UpdateCheckState::Checking);
+    let checking = controller.brand_menu_entries();
+    assert!(!checking[2].dot);
+    assert!(!checking[2].enabled);
+    assert_eq!(checking[2].shortcut.as_deref(), Some("检查中…"));
     controller.open_brand_menu();
-    assert!(controller.brand_menu_click(4));
+    assert!(!controller.brand_menu_click(2));
+    controller.close_brand_menu();
+    controller.set_update_check_state(UpdateCheckState::Unavailable);
+    let unavailable = controller.brand_menu_entries();
+    assert!(!unavailable[2].dot);
+    assert!(unavailable[2].enabled);
+    assert_eq!(unavailable[2].shortcut.as_deref(), Some("不可用"));
+    controller.set_update_check_state(UpdateCheckState::Failed);
+    assert_eq!(
+        controller.brand_menu_entries()[2].shortcut.as_deref(),
+        Some("失败")
+    );
+    controller.set_update_available(true);
+    assert!(controller.update_available());
+    controller.set_update_available(false);
+    assert!(!controller.update_available());
+    assert_eq!(
+        controller.brand_menu_entries()[2].shortcut.as_deref(),
+        Some("最新")
+    );
+    // 鼠标点击固定/隐藏/退出分别发出对应事件；固定态本地即时切换并可由宿主回推。
+    controller.open_brand_menu();
+    assert!(controller.brand_menu_click(3));
+    assert!(
+        controller
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::WindowPinChanged { pinned: true }))
+    );
+    assert!(controller.window_pinned());
+    assert_eq!(controller.brand_menu_entries()[3].label, "取消固定窗口");
+    assert!(controller.set_window_pinned(false));
+    controller.open_brand_menu();
+    assert!(controller.brand_menu_click(5));
     assert!(
         controller
             .take_events()
@@ -858,7 +909,7 @@ fn brand_menu_entries_actions_and_placement() {
             .any(|event| matches!(event, LauncherEvent::QuitRequested))
     );
     controller.open_brand_menu();
-    assert!(controller.brand_menu_click(3));
+    assert!(controller.brand_menu_click(4));
     assert!(
         controller
             .take_events()
@@ -866,8 +917,10 @@ fn brand_menu_entries_actions_and_placement() {
             .any(|event| matches!(event, LauncherEvent::HideRequested))
     );
     controller.open_brand_menu();
+    assert!(controller.overlay_open());
     assert!(controller.handle_key(&key("escape")));
     assert!(controller.brand_menu().is_none());
+    assert!(!controller.overlay_open());
     // 菜单打开时普通按键/文本被吞掉，不改变查询。
     controller.open_brand_menu();
     assert!(controller.handle_key(&key("x")));

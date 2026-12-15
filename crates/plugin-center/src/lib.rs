@@ -25,7 +25,10 @@ pub use backend::{
     CenterError, InitialData, InstallMode, MarketStatusView, PluginCenterBackend,
     PluginCenterOptions, PreparedInstall, RefreshOutcome,
 };
-pub use controller::{CategoryInfo, ManagementAction, NavCounts, PluginCenterController};
+pub use controller::{
+    CategoryInfo, LocalImportDispatchOutcome, LocalImportQueueOutcome, ManagementAction, NavCounts,
+    PluginCenterController,
+};
 pub use market::{
     FetchError, FetchErrorKind, FetchOptions, HttpTransport, MarketConfig, MarketSourceKind,
     MarketTransport, ProductionMarket, ProductionMarketTrust, production_keyring,
@@ -33,8 +36,9 @@ pub use market::{
     production_market_trust,
 };
 pub use model::{
-    CenterTab, ClearDataConfirmation, InstallStatus, JobKind, JobView, Notice, NoticeAction,
-    NoticeKind, PluginCenterEvent, PluginCenterState, PluginEntryView, RetentionEntry,
+    CenterTab, ClearDataConfirmation, InstallStatus, JobKind, JobView, MAX_QUEUED_LOCAL_IMPORTS,
+    Notice, NoticeAction, NoticeKind, PluginCenterEvent, PluginCenterState, PluginEntryView,
+    QueuedLocalImport, RetentionEntry,
 };
 pub use theme::CenterTheme;
 pub use view::{

@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use crate::model::{ActionFeedback, LauncherContext};
+use crate::model::{ActionFeedback, LauncherContext, UpdateCheckState};
 
 /// 队列最多保留的宿主 UI 更新数；防止窗口隐藏或主线程忙时无限堆积。
 pub const MAX_HOST_UI_UPDATES: usize = 16;
@@ -39,6 +39,11 @@ pub enum HostUiUpdate {
     },
     /// 复制/快捷键等非粘贴动作反馈。
     Feedback(ActionFeedback),
+    /// 手动更新检查的可信终态与可选反馈；菜单提示点只由 `Available` 驱动。
+    UpdateCheck {
+        state: UpdateCheckState,
+        feedback: Option<ActionFeedback>,
+    },
 }
 
 /// 全局会话状态：活动令牌与有界队列在同一把锁下更新，保证结束会话与迟到投递不会交错。
@@ -167,6 +172,21 @@ mod tests {
             updates.last(),
             Some(HostUiUpdate::Feedback(feedback))
                 if feedback.title == format!("item-{}", MAX_HOST_UI_UPDATES + 2)
+        ));
+
+        assert!(push_host_ui_update(
+            new,
+            HostUiUpdate::UpdateCheck {
+                state: UpdateCheckState::Available,
+                feedback: Some(sample_feedback("update")),
+            }
+        ));
+        assert!(matches!(
+            take_host_ui_updates().last(),
+            Some(HostUiUpdate::UpdateCheck {
+                state: UpdateCheckState::Available,
+                feedback: Some(feedback),
+            }) if feedback.title == "update"
         ));
 
         end_host_ui_session(new);

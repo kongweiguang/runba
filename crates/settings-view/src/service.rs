@@ -8,7 +8,7 @@
 //! GPUI 主线程直接执行。服务自身不创建或关闭 Tokio 运行时，也不直接修改系统
 //! 开机项或插件权限文件。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +71,17 @@ pub struct HistoryClearReport {
     pub backup_path: Option<PathBuf>,
 }
 
+/// 主窗口别名同步的三方快照：`base` 为本地编辑前的设置条目 ID 映射，
+/// `desired` 为编辑后的完整快照。服务端按字段与最新设置快照做三方合并，
+/// 只应用仍保持 `base` 值的条目，避免旧整组快照覆盖设置页并发提交的新别名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AliasSync {
+    pub base: Vec<AliasBinding>,
+    pub desired: Vec<AliasBinding>,
+    /// 主窗口捕获快照时观察到的设置页别名修订号；用于拒绝时间上更早的并发新增/删除。
+    pub observed_revision: u64,
+}
+
 /// 设置事务成功后需要主窗口补做的后续宿主处理。
 ///
 /// 设置窗口可能在 worker 返回前关闭，视图会丢弃迟到结果；这些副作用由共享服务队列
@@ -97,6 +108,18 @@ pub struct PermissionRowView {
     pub effective: bool,
 }
 
+/// 单个插件命令的只读调试摘要；开发者模式下在设置页展示，不参与权限判定。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCommandDebug {
+    pub command_id: String,
+    pub title: String,
+    pub stable_key: String,
+    pub mode: String,
+    pub accepts: Vec<String>,
+    /// 命令声明或继承的权限范围原文，只读展示，不提升或收窄真实授权。
+    pub permissions: Vec<String>,
+}
+
 /// 单个插件的权限摘要；来自 P11 `list_plugins` 与 `authorization` 回读。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginPermissionView {
@@ -106,6 +129,8 @@ pub struct PluginPermissionView {
     pub state: PluginState,
     pub effective: bool,
     pub epoch: u64,
+    pub runtime: String,
+    pub commands: Vec<PluginCommandDebug>,
     pub permissions: Vec<PermissionRowView>,
 }
 
@@ -217,6 +242,16 @@ struct LifecycleState {
     active_workers: usize,
 }
 
+/// 设置页别名变更版本：全局单调递增，并记录每个条目最近一次被设置页修改的版本。
+///
+/// 主窗口旧快照只带一个观察版本；逐条记录让不同条目的主窗口编辑仍能合并，
+/// 同时拦截设置页已并发删除/改写同一条目后旧快照的新增/删除/修改。
+#[derive(Default)]
+struct AliasRevisionState {
+    next: u64,
+    latest_by_item: HashMap<String, u64>,
+}
+
 /// 共享操作锁与会话表：事务串行化、旧会话取消和恢复等待都集中在这里。
 struct SettingsLifecycle {
     operation: Mutex<()>,
@@ -226,6 +261,8 @@ struct SettingsLifecycle {
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// 历史清除提交代次；所有会话共享，供后台启动器持久化拒绝旧历史快照。
     history_clear_generation: AtomicU64,
+    /// 设置页别名修改版本；仅在操作锁内由设置事务成功提交后推进。
+    alias_revisions: Mutex<AliasRevisionState>,
 }
 
 impl SettingsLifecycle {
@@ -253,6 +290,7 @@ impl SettingsLifecycle {
             condvar: Condvar::new(),
             wake: Mutex::new(None),
             history_clear_generation: AtomicU64::new(0),
+            alias_revisions: Mutex::new(AliasRevisionState::default()),
         }
     }
 
@@ -293,6 +331,52 @@ impl SettingsLifecycle {
         self.history_clear_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1)
+    }
+
+    /// 读取当前设置页别名修订号，供桌面端在捕获主窗口快照时携带观察点。
+    fn alias_revision(&self) -> u64 {
+        self.alias_revisions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next
+    }
+
+    /// 判断条目在观察版本之后是否被设置页修改/删除；旧主窗口快照需跳过该条目。
+    fn alias_changed_after(&self, item_id: &str, observed_revision: u64) -> bool {
+        self.alias_revisions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .latest_by_item
+            .get(item_id)
+            .is_some_and(|revision| *revision > observed_revision)
+    }
+
+    /// 设置页事务成功提交后为实际变化的别名条目记录新版本。
+    ///
+    /// 同一事务内多项别名共享一个递增版本；未变化项不推进映射，避免影响无关条目
+    /// 与主窗口旧快照的字段级合并。
+    fn record_alias_changes(&self, old: &[AliasBinding], new: &[AliasBinding]) {
+        let old_map = alias_binding_map(old);
+        let new_map = alias_binding_map(new);
+        let mut keys: BTreeSet<String> = BTreeSet::new();
+        keys.extend(old_map.keys().cloned());
+        keys.extend(new_map.keys().cloned());
+        let changed: Vec<String> = keys
+            .into_iter()
+            .filter(|item_id| old_map.get(item_id) != new_map.get(item_id))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let mut state = self
+            .alias_revisions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.next = state.next.saturating_add(1).max(1);
+        let revision = state.next;
+        for item_id in changed {
+            state.latest_by_item.insert(item_id, revision);
+        }
     }
 }
 
@@ -424,6 +508,17 @@ impl SettingsService {
     /// 返回当前已提交历史清除代次；退出前宿主同步内存状态与后续持久化据此对齐。
     pub fn launcher_history_generation(&self) -> u64 {
         self.lifecycle.history_generation()
+    }
+
+    /// 返回当前设置页别名修订号；主窗口捕获别名基准快照时一并记录。
+    pub fn alias_revision(&self) -> u64 {
+        self.lifecycle.alias_revision()
+    }
+
+    /// 判断条目是否在观察版本后被设置页事务修改/删除；供后端在应用新基线时丢弃过期编辑。
+    pub fn alias_changed_after(&self, item_id: &str, observed_revision: u64) -> bool {
+        self.lifecycle
+            .alias_changed_after(item_id, observed_revision)
     }
 
     /// 等待运行中的设置事务与 worker 线程退出，但暂不置 closing，供宿主导出最终状态。
@@ -1051,18 +1146,82 @@ impl SettingsService {
         })
     }
 
-    /// 在设置事务锁内统一提交启动器状态与别名映射，供桌面持久化任务调用。
+    /// 在设置事务锁内统一提交启动器状态与别名映射，供旧调用方兼容使用。
     ///
-    /// `observed_history_generation` 早于当前已提交清除代次时丢弃旧 recent/history，
-    /// 防止退出或关窗时后台写回的旧快照恢复已清除的隐私历史；别名写入与设置页
-    /// 事务共享同一操作锁，避免读改写 settings.v1 时覆盖并发保存的其他分组。
+    /// `aliases` 视为完整期望快照，基准从存储中的启动器状态推断，再按字段做三方
+    /// 合并；兼容入口也绝不会用旧快照整组覆盖设置页已提交的新别名。
     pub fn persist_launcher_state(
         &self,
-        mut launcher: Value,
+        launcher: Value,
         aliases: Option<Vec<AliasBinding>>,
         observed_history_generation: u64,
     ) -> Result<(), SettingsError> {
         let guard = self.begin_operation()?;
+        let alias_sync = match aliases {
+            Some(desired) => {
+                let old_launcher = self.read_raw_value(LAUNCHER_STATE_KEY)?;
+                let old_settings = self.read_raw_value(SETTINGS_KEY)?;
+                let base = infer_base_alias_bindings(old_launcher.as_ref(), old_settings.as_ref());
+                Some(AliasSync {
+                    base,
+                    desired,
+                    observed_revision: 0,
+                })
+            }
+            None => None,
+        };
+        self.persist_launcher_state_guarded(
+            guard,
+            launcher,
+            alias_sync,
+            observed_history_generation,
+        )
+        .map(|_| ())
+    }
+
+    /// 在设置事务锁内提交启动器状态与带基准的三方别名同步，并返回设置快照回读确认值。
+    ///
+    /// 返回 `Some(aliases)` 为实际写入并回读的 `custom.aliases`；服务端因并发冲突跳过
+    /// 某个旧编辑时该列表不会包含它，写线程必须据此校准运行时基线与待确认编辑，不能
+    /// 仅凭 `Ok` 假定所有候选均已落盘。
+    pub fn persist_launcher_state_with_alias_sync_confirmed(
+        &self,
+        launcher: Value,
+        alias_sync: Option<AliasSync>,
+        observed_history_generation: u64,
+    ) -> Result<Option<Vec<AliasBinding>>, SettingsError> {
+        let guard = self.begin_operation()?;
+        self.persist_launcher_state_guarded(
+            guard,
+            launcher,
+            alias_sync,
+            observed_history_generation,
+        )
+    }
+
+    /// 兼容入口：保持旧 `Result<(), _>` 签名，内部走带回读确认值的事务实现。
+    pub fn persist_launcher_state_with_alias_sync(
+        &self,
+        launcher: Value,
+        alias_sync: Option<AliasSync>,
+        observed_history_generation: u64,
+    ) -> Result<(), SettingsError> {
+        self.persist_launcher_state_with_alias_sync_confirmed(
+            launcher,
+            alias_sync,
+            observed_history_generation,
+        )
+        .map(|_| ())
+    }
+
+    /// 持有操作锁后的统一持久化实现：校验历史代次、合并别名、写后回读与失败回滚。
+    fn persist_launcher_state_guarded(
+        &self,
+        guard: SettingsOperationGuard<'_>,
+        mut launcher: Value,
+        alias_sync: Option<AliasSync>,
+        observed_history_generation: u64,
+    ) -> Result<Option<Vec<AliasBinding>>, SettingsError> {
         let current_generation = self.lifecycle.history_generation();
         let Some(object) = launcher.as_object_mut() else {
             return Err(SettingsError::new(
@@ -1076,12 +1235,12 @@ impl SettingsService {
             object.insert("history".to_owned(), Value::Array(Vec::new()));
         }
         let old_launcher = self.read_raw_value(LAUNCHER_STATE_KEY)?;
-        let old_settings = if aliases.is_some() {
+        let old_settings = if alias_sync.is_some() {
             self.read_raw_value(SETTINGS_KEY)?
         } else {
             None
         };
-        let new_settings = if let Some(bindings) = aliases {
+        let new_settings = if let Some(sync) = alias_sync {
             let mut settings = match old_settings.clone() {
                 Some(value) => serde_json::from_value::<SettingsState>(value).map_err(|_| {
                     SettingsError::new(
@@ -1092,8 +1251,13 @@ impl SettingsService {
                 })?,
                 None => SettingsState::default(),
             };
-            merge_aliases_into_settings(&mut settings, bindings);
+            let observed_revision = sync.observed_revision;
+            merge_alias_sync_into_settings(&mut settings, &sync, |item_id| {
+                self.lifecycle
+                    .alias_changed_after(item_id, observed_revision)
+            });
             validate_state(&settings)?;
+            apply_settings_aliases_to_launcher(&mut launcher, &settings);
             let value = serde_json::to_value(&settings).map_err(|error| {
                 SettingsError::new(
                     SettingsErrorKind::StateCorrupt,
@@ -1108,6 +1272,7 @@ impl SettingsService {
         guard.ensure_active()?;
         let mut settings_written = false;
         let mut launcher_written = false;
+        let mut confirmed_aliases: Option<Vec<AliasBinding>> = None;
         let write_result: Result<(), SettingsError> = (|| {
             if let Some((value, _)) = &new_settings {
                 self.write_raw_key(SETTINGS_KEY, value)?;
@@ -1128,6 +1293,8 @@ impl SettingsService {
                 if readback.custom.aliases != *expected_aliases {
                     return Err(self.mismatch_error("persist-launcher", "设置别名回读与期望不一致"));
                 }
+                // 以真实回读值作为确认结果；被服务端合并规则跳过的旧编辑不在其中。
+                confirmed_aliases = Some(readback.custom.aliases);
             }
             Ok(())
         })();
@@ -1176,7 +1343,7 @@ impl SettingsService {
             };
             return Err(error.with_rollback(status));
         }
-        Ok(())
+        Ok(confirmed_aliases)
     }
 
     /// 记录一次已提交的历史清除：递增代次并入队带代次的宿主副作用，唤醒主循环。
@@ -1299,7 +1466,9 @@ impl SettingsService {
         let summaries = self.manager.list_plugins();
         let mut views = Vec::with_capacity(summaries.len());
         for summary in summaries {
-            views.push(plugin_view_from_summary(&summary));
+            // 开发者模式调试详情只读清单/运行时候选；读取失败不阻断权限管理。
+            let details = self.manager.get_plugin(&summary.id).ok();
+            views.push(plugin_view_from_summary(&summary, details.as_ref()));
         }
         Ok(views)
     }
@@ -1601,6 +1770,10 @@ impl SettingsService {
             let status = self.restore_persisted_status(&old_value);
             return Err(error.with_rollback(status));
         }
+        // 在宿主应用回调前推进别名版本，保证主线程在此期间捕获的快照能看到新版本；
+        // 即使后续回滚，旧快照因观察版本落后也会保守跳过并发条目，不会覆盖新值。
+        self.lifecycle
+            .record_alias_changes(&old.custom.aliases, &candidate.custom.aliases);
         if let Err(error) = self.apply_and_verify_host(section, &candidate) {
             let status = self.rollback_section(&old_value, &old, section, &error, None);
             return Err(error.with_rollback(status));
@@ -1663,6 +1836,12 @@ impl SettingsService {
             );
             return Err(error.with_rollback(status));
         }
+        let old_aliases = old_valid
+            .as_ref()
+            .map(|state| state.custom.aliases.clone())
+            .unwrap_or_else(|| host_before.custom.aliases.clone());
+        self.lifecycle
+            .record_alias_changes(&old_aliases, &candidate.custom.aliases);
         for section in &changed_sections {
             if let Err(error) = guard.ensure_active() {
                 let rolled = self.rollback_config_transaction(
@@ -1940,19 +2119,64 @@ impl SettingsService {
     }
 }
 
-/// 把启动器完整别名列表合并进设置快照，保留既有别名显示顺序并校验唯一性。
+/// 对指定设置状态应用一次别名三方合并；供桌面回退写入路径与事务内合并共用。
 ///
-/// 后端持久化只改 `custom.aliases`，其余设置分组以最新快照为准，避免覆盖设置页
-/// 并发保存的主题/搜索等字段；未出现在列表中的旧别名会被清除，空列表也真实生效。
-fn merge_aliases_into_settings(state: &mut SettingsState, desired: Vec<AliasBinding>) {
-    let desired_map: HashMap<String, String> = desired
-        .into_iter()
-        .map(|binding| (binding.item_id, binding.alias))
-        .collect();
-    let mut merged = Vec::with_capacity(desired_map.len());
+/// 该函数只修改 `custom.aliases`，调用方仍需校验完整状态并在写后回读，避免把
+/// 旧快照整组覆盖设置页新别名；返回后若存在字段冲突会由 `validate_state` 拒绝。
+pub fn apply_alias_sync_to_settings(state: &mut SettingsState, sync: &AliasSync) {
+    merge_alias_sync_into_settings(state, sync, |_| false);
+}
+
+/// 把别名列表按条目 ID 转成映射；同 ID 重复仅保留最后一项，冲突由后续校验拦截。
+fn alias_binding_map(bindings: &[AliasBinding]) -> BTreeMap<String, String> {
+    bindings
+        .iter()
+        .map(|binding| (binding.item_id.clone(), binding.alias.clone()))
+        .collect()
+}
+
+/// 以字段级三方合并处理主窗口别名同步：只在当前值仍等于基准时应用变更。
+///
+/// 设置页并发修改同一别名、删除、切换整组别名时当前值已不同于基准，此处跳过
+/// 旧快照变更保留设置页新值；不同条目的主窗口编辑与设置页变更可同时保留。
+fn merge_alias_sync_into_settings(
+    state: &mut SettingsState,
+    sync: &AliasSync,
+    blocked: impl Fn(&str) -> bool,
+) {
+    let base = alias_binding_map(&sync.base);
+    let desired = alias_binding_map(&sync.desired);
+    let mut current = alias_binding_map(&state.custom.aliases);
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    keys.extend(base.keys().cloned());
+    keys.extend(desired.keys().cloned());
+    for item_id in keys {
+        if blocked(&item_id) {
+            // 设置页在快照观察版本之后已修改/删除该条目，旧快照不得覆盖或复活。
+            continue;
+        }
+        let base_alias = base.get(&item_id);
+        let desired_alias = desired.get(&item_id);
+        if desired_alias == base_alias {
+            continue;
+        }
+        if current.get(&item_id) != base_alias {
+            // 设置页已并发提交该条目的新值/删除；旧基准不能覆盖或复活。
+            continue;
+        }
+        match desired_alias {
+            Some(alias) => {
+                current.insert(item_id, alias.clone());
+            }
+            None => {
+                current.remove(&item_id);
+            }
+        }
+    }
+    let mut merged = Vec::with_capacity(current.len());
     let mut seen = HashSet::new();
     for binding in std::mem::take(&mut state.custom.aliases) {
-        if let Some(alias) = desired_map.get(&binding.item_id)
+        if let Some(alias) = current.get(&binding.item_id)
             && seen.insert(binding.item_id.clone())
         {
             merged.push(AliasBinding {
@@ -1961,15 +2185,81 @@ fn merge_aliases_into_settings(state: &mut SettingsState, desired: Vec<AliasBind
             });
         }
     }
-    let mut remaining: Vec<(String, String)> = desired_map
+    let remaining: Vec<(String, String)> = current
         .into_iter()
         .filter(|(item_id, _)| !seen.contains(item_id))
         .collect();
-    remaining.sort_by(|left, right| left.0.cmp(&right.0));
     for (item_id, alias) in remaining {
         merged.push(AliasBinding { item_id, alias });
     }
     state.custom.aliases = merged;
+}
+
+/// 把启动器内部别名键映射回设置条目 ID；自定义条目仅在仍存在时去掉 `user:` 前缀。
+fn launcher_alias_to_settings_id(item_id: &str, entries: &[CustomEntry]) -> String {
+    if let Some(stripped) = item_id.strip_prefix("user:")
+        && entries.iter().any(|entry| entry.id == stripped)
+    {
+        stripped.to_owned()
+    } else {
+        item_id.to_owned()
+    }
+}
+
+/// 从旧启动器状态与设置快照推断兼容入口的三方合并基准。
+///
+/// 旧 LauncherPersistedState 使用内部 ID（自定义条目含 `user:` 前缀）；这里复用
+/// 设置快照中的自定义条目表标准化为设置条目 ID，保证与后端传入的期望列表同键。
+fn infer_base_alias_bindings(
+    old_launcher: Option<&Value>,
+    old_settings: Option<&Value>,
+) -> Vec<AliasBinding> {
+    let entries: Vec<CustomEntry> = old_settings
+        .and_then(|value| serde_json::from_value::<SettingsState>(value.clone()).ok())
+        .map(|state| state.custom.entries)
+        .unwrap_or_default();
+    let Some(aliases) = old_launcher
+        .and_then(|value| value.get("aliases"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut bindings: Vec<AliasBinding> = aliases
+        .iter()
+        .filter_map(|(item_id, alias)| {
+            alias.as_str().map(|alias| AliasBinding {
+                item_id: launcher_alias_to_settings_id(item_id, &entries),
+                alias: alias.to_owned(),
+            })
+        })
+        .collect();
+    bindings.sort_by(|left, right| left.item_id.cmp(&right.item_id));
+    bindings
+}
+
+/// 将合并后的设置别名写回启动器状态 JSON，保持与 `settings.v1` 权威快照一致。
+///
+/// 即使旧主窗口快照的冲突修改被跳过，持久化的启动器状态也会对齐设置页新值，
+/// 避免重启或后续普通状态写入把旧别名重新带回来。
+fn apply_settings_aliases_to_launcher(launcher: &mut Value, settings: &SettingsState) {
+    let Some(object) = launcher.as_object_mut() else {
+        return;
+    };
+    let mut aliases = serde_json::Map::new();
+    for binding in &settings.custom.aliases {
+        let key = if settings
+            .custom
+            .entries
+            .iter()
+            .any(|entry| entry.id == binding.item_id)
+        {
+            format!("user:{}", binding.item_id)
+        } else {
+            binding.item_id.clone()
+        };
+        aliases.insert(key, Value::String(binding.alias.clone()));
+    }
+    object.insert("aliases".to_owned(), Value::Object(aliases));
 }
 
 /// 解析并严格校验持久化设置值；解析失败只返回“内容已隐藏”的错误，不回显原文。
@@ -2148,7 +2438,10 @@ fn normalize_custom_entry(mut entry: CustomEntry) -> CustomEntry {
 }
 
 /// 从 P11 插件摘要构造权限视图；权限描述与授予时机来自契约目录，不本地编造。
-fn plugin_view_from_summary(summary: &PluginSummary) -> PluginPermissionView {
+fn plugin_view_from_summary(
+    summary: &PluginSummary,
+    details: Option<&runba_plugin_manager::PluginDetails>,
+) -> PluginPermissionView {
     let auth = &summary.authorization;
     let mut permissions = Vec::with_capacity(auth.declared.len());
     for permission in &auth.declared {
@@ -2169,6 +2462,44 @@ fn plugin_view_from_summary(summary: &PluginSummary) -> PluginPermissionView {
             effective: auth.effective_granted.iter().any(|item| item == permission),
         });
     }
+    let (runtime, commands) = match details {
+        Some(details) => {
+            let runtime = details.manifest.runtime.as_str().to_owned();
+            let commands = details
+                .manifest
+                .commands
+                .iter()
+                .map(|command| {
+                    let permissions = command
+                        .permissions
+                        .as_ref()
+                        .map(|list| list.iter().map(|item| item.as_str().to_owned()).collect())
+                        .unwrap_or_else(|| {
+                            details
+                                .manifest
+                                .permissions
+                                .iter()
+                                .map(|item| item.as_str().to_owned())
+                                .collect()
+                        });
+                    PluginCommandDebug {
+                        command_id: command.id.as_str().to_owned(),
+                        title: command.title.clone(),
+                        stable_key: format!("{}:{}", summary.id, command.id.as_str()),
+                        mode: command.mode.as_str().to_owned(),
+                        accepts: command
+                            .accepts
+                            .iter()
+                            .map(|kind| kind.as_str().to_owned())
+                            .collect(),
+                        permissions,
+                    }
+                })
+                .collect();
+            (runtime, commands)
+        }
+        None => ("unknown".to_owned(), Vec::new()),
+    };
     PluginPermissionView {
         plugin_id: summary.id.clone(),
         name: summary.name.clone(),
@@ -2176,6 +2507,8 @@ fn plugin_view_from_summary(summary: &PluginSummary) -> PluginPermissionView {
         state: summary.state,
         effective: auth.effective,
         epoch: auth.epoch,
+        runtime,
+        commands,
         permissions,
     }
 }

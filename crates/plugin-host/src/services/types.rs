@@ -222,6 +222,9 @@ pub trait ClipboardAutoPasteBackend: Send + Sync {
     fn paste(&self, _context: &HostAccessContext) -> HostServiceResult<()> {
         Err(HostServiceError::unsupported("clipboard.history.paste"))
     }
+
+    /// 撤权或退出时取消尚未完成的主线程交接；默认无操作，生产队列会唤醒等待线程。
+    fn cancel_pending(&self) {}
 }
 
 /// 默认自动粘贴：明确不可用，`paste` 操作因此总退回复制而不是伪造粘贴成功。

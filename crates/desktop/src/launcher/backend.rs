@@ -8,7 +8,7 @@
 //! 共享执行器，完成后把 `UiMessage` 放进线程安全队列，由主线程 tick 排空并更新
 //! 视图。启动器成功隐藏、失败保留错误卡与重扫恢复都在这里有明确状态转换。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -30,9 +30,10 @@ use runba_launcher_view::{
 use runba_platform::{HotkeyState, SessionStatus};
 use runba_search::{CommandItem, QuerySession, SearchEngine, SearchError};
 use runba_settings_view::{
-    AliasBinding, CommandTarget, CustomAction, CustomEntry, CustomSettings, HostReadback,
-    PortError, SETTINGS_KEY, SETTINGS_NAMESPACE, SearchSettings, SettingsState,
-    expand_command_args, expand_text_template, validate_state, web_search_url,
+    AliasBinding, AliasSync, CommandTarget, CustomAction, CustomEntry, CustomSettings,
+    HostReadback, PortError, SETTINGS_KEY, SETTINGS_NAMESPACE, SearchSettings, SettingsState,
+    apply_alias_sync_to_settings, expand_command_args, expand_text_template, validate_state,
+    web_search_url,
 };
 use tokio::runtime::Handle;
 
@@ -62,6 +63,8 @@ pub(super) enum ViewUpdate {
     ClearError,
     ClearContext,
     ContextMatches(Vec<LauncherItem>),
+    /// 同步主窗口持久固定态到视图；启动恢复、菜单切换与后端确认共用同一路径。
+    WindowPinned(bool),
 }
 
 /// 初始化成功后的服务与首份状态；后台任务不能直接触碰 GPUI，只能经消息回传。
@@ -112,6 +115,11 @@ pub(super) enum UiMessage {
     PersistFinished {
         result: Result<(), String>,
     },
+    /// 持久化任务对一轮主窗口别名编辑的确认/失败结果；协调器状态已由写线程更新，
+    /// 主线程据此刷回内存/搜索/界面并决定是否重试剩余未确认编辑。
+    AliasPersistFinished {
+        result: Result<(), String>,
+    },
     PluginFinished {
         item_id: String,
         query: String,
@@ -141,14 +149,295 @@ pub(super) enum UiMessage {
 type IndexReplySender = std::sync::mpsc::SyncSender<Result<HostReadback, PortError>>;
 
 /// 持久化写队列命令；带 ack 的命令用于退出前 flush，写入任务按到达顺序串行落盘。
-/// `settings_aliases` 非空时同一次落盘先把别名合并进 P21 `app/settings.v1`，确保设置页
-/// 与重启后的别名权威源一致，避免只在启动器状态中留下列名。
+/// `alias_sync` 非空时携带基准/期望别名快照交设置服务字段级合并；
+/// `invalidate_alias_sync` 表示设置页已给出权威别名列表，应丢弃更早的主窗口快照。
 struct PersistCommand {
     state: LauncherPersistedState,
-    settings_aliases: Option<Vec<AliasBinding>>,
+    alias_sync: Option<AliasSync>,
+    invalidate_alias_sync: bool,
     /// 状态生成时宿主已观察到的历史清除代次；旧代次写入不得恢复已清除历史。
     history_generation: u64,
     ack: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+/// 尚未被持久化确认的主窗口别名编辑；按提交顺序叠加在已确认基线上。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingAliasEdit {
+    id: u64,
+    /// 启动器内部稳定 ID（自定义条目可能含 `user:` 前缀）。
+    item_id: String,
+    next: Option<String>,
+    observed_revision: u64,
+}
+
+/// 仅测试使用的持久化闸门：阻塞写线程直到测试放行，用确定性交错验证并发合并。
+#[cfg(test)]
+struct PersistTestGate {
+    state: std::sync::Mutex<(bool, bool)>,
+    condvar: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl PersistTestGate {
+    /// 创建未进入、未放行的闸门。
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((false, false)),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    /// 写线程到达后标记进入并等待放行；放行后后续写入直接通过。
+    fn enter(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.0 = true;
+        self.condvar.notify_all();
+        while !state.1 {
+            state = self
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// 有界等待写线程进入闸门，超时返回 false 供测试稳定失败而不死锁。
+    fn wait_entered(&self) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.0 {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (guard, timeout) = self
+                .condvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+            if timeout.timed_out() && !state.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 永久放行等待中的写线程。
+    fn release(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.1 = true;
+        self.condvar.notify_all();
+    }
+}
+
+/// 主线程与持久化写线程共享的别名协调状态。
+///
+/// `baseline` 只保存最近一次设置页/已确认写入的权威别名；主窗口编辑作为 `pending`
+/// 叠加在其上。写线程每次落盘前按最新基线+待确认编辑生成字段合并快照，成功时提交
+/// 已确认编辑，失败时只移除最早失败编辑并保留更新编辑重试，避免旧快照覆盖或整批丢失。
+#[derive(Default)]
+struct AliasRuntimeState {
+    baseline: BTreeMap<String, String>,
+    pending: Vec<PendingAliasEdit>,
+    custom_entry_ids: Vec<String>,
+    next_edit_id: u64,
+    #[cfg(test)]
+    test_gate: Option<Arc<PersistTestGate>>,
+    #[cfg(test)]
+    test_fail_next_persist: bool,
+    #[cfg(test)]
+    snapshot_count: u64,
+}
+
+/// 把启动器内部别名键映射回设置页条目 ID；自定义条目存在时去掉 `user:` 前缀。
+fn internal_alias_to_settings_id(item_id: &str, custom_entry_ids: &[String]) -> String {
+    if let Some(stripped) = item_id.strip_prefix("user:")
+        && custom_entry_ids.iter().any(|id| id == stripped)
+    {
+        stripped.to_owned()
+    } else {
+        item_id.to_owned()
+    }
+}
+
+/// 把设置页条目 ID 映射回启动器内部稳定 ID；自定义条目补 `user:` 前缀。
+fn settings_alias_to_internal_id(item_id: &str, custom_entry_ids: &[String]) -> String {
+    if custom_entry_ids.iter().any(|id| id == item_id) {
+        format!("user:{item_id}")
+    } else {
+        item_id.to_owned()
+    }
+}
+
+/// 把内部别名映射转为设置快照使用的排序绑定列表。
+fn alias_bindings_from_internal(
+    aliases: &BTreeMap<String, String>,
+    custom_entry_ids: &[String],
+) -> Vec<AliasBinding> {
+    let mut bindings: Vec<AliasBinding> = aliases
+        .iter()
+        .map(|(item_id, alias)| AliasBinding {
+            item_id: internal_alias_to_settings_id(item_id, custom_entry_ids),
+            alias: alias.clone(),
+        })
+        .collect();
+    bindings.sort_by(|left, right| left.item_id.cmp(&right.item_id));
+    bindings
+}
+
+impl AliasRuntimeState {
+    /// 用当前自定义条目 ID 表刷新映射；不改动基线与待确认编辑内容。
+    fn set_custom_entries(&mut self, entries: &[CustomEntry]) {
+        self.custom_entry_ids = entries.iter().map(|entry| entry.id.clone()).collect();
+    }
+
+    /// 计算基线叠加全部待确认编辑后的当前本地别名映射。
+    fn materialized(&self) -> BTreeMap<String, String> {
+        let mut aliases = self.baseline.clone();
+        for edit in &self.pending {
+            match &edit.next {
+                Some(alias) => {
+                    aliases.insert(edit.item_id.clone(), alias.clone());
+                }
+                None => {
+                    aliases.remove(&edit.item_id);
+                }
+            }
+        }
+        aliases
+    }
+
+    /// 生成写线程本轮持久化所需的当前别名、设置同步快照与待确认编辑 ID。
+    fn persist_snapshot(&self) -> (BTreeMap<String, String>, Option<AliasSync>, Vec<u64>) {
+        let materialized = self.materialized();
+        if self.pending.is_empty() {
+            return (materialized, None, Vec::new());
+        }
+        let observed_revision = self
+            .pending
+            .iter()
+            .map(|edit| edit.observed_revision)
+            .max()
+            .unwrap_or(0);
+        let sync = AliasSync {
+            base: alias_bindings_from_internal(&self.baseline, &self.custom_entry_ids),
+            desired: alias_bindings_from_internal(&materialized, &self.custom_entry_ids),
+            observed_revision,
+        };
+        let edit_ids = self.pending.iter().map(|edit| edit.id).collect();
+        (materialized, Some(sync), edit_ids)
+    }
+
+    /// 追加一条已校验的主窗口别名编辑并返回其单调确认 ID。
+    fn push_edit(&mut self, item_id: String, next: Option<String>, observed_revision: u64) -> u64 {
+        self.next_edit_id = self.next_edit_id.wrapping_add(1).max(1);
+        let id = self.next_edit_id;
+        self.pending.push(PendingAliasEdit {
+            id,
+            item_id,
+            next,
+            observed_revision,
+        });
+        id
+    }
+
+    /// 设置页权威别名应用前更新基线并丢弃已被新设置修订覆盖的旧主窗编辑。
+    fn apply_settings_baseline(
+        &mut self,
+        baseline: BTreeMap<String, String>,
+        changed_after: impl Fn(&str, u64) -> bool,
+    ) -> BTreeMap<String, String> {
+        self.baseline = baseline;
+        self.pending.retain(|edit| {
+            let settings_id = internal_alias_to_settings_id(&edit.item_id, &self.custom_entry_ids);
+            !changed_after(&settings_id, edit.observed_revision)
+        });
+        // 设置页整组替换可能与旧主窗编辑产生重名；按顺序只保留仍能通过统一校验的编辑。
+        let mut materialized = self.baseline.clone();
+        let mut kept = Vec::with_capacity(self.pending.len());
+        for edit in std::mem::take(&mut self.pending) {
+            let mut probe = LauncherPersistedState {
+                aliases: materialized.clone(),
+                ..LauncherPersistedState::default()
+            };
+            match probe.set_alias_checked(&edit.item_id, edit.next.as_deref()) {
+                Ok(_) => {
+                    materialized = probe.aliases;
+                    kept.push(edit);
+                }
+                Err(_) => {
+                    // 冲突编辑不阻塞设置页基线；对应旧持久化快照由修订号/设置快照拦截。
+                }
+            }
+        }
+        self.pending = kept;
+        materialized
+    }
+
+    /// 写入成功后按服务实际回读的 settings.v1 别名校准基线，并移除本轮 attempted 编辑。
+    ///
+    /// 服务端可能跳过旧冲突编辑仍返回 Ok；以真实回读为准才能保证内存/搜索与磁盘、重启一致。
+    fn confirm_readback(&mut self, aliases: &[AliasBinding], attempted: &[u64]) {
+        let custom_ids = self.custom_entry_ids.clone();
+        self.baseline = aliases
+            .iter()
+            .map(|binding| {
+                (
+                    settings_alias_to_internal_id(&binding.item_id, &custom_ids),
+                    binding.alias.clone(),
+                )
+            })
+            .collect();
+        self.pending.retain(|edit| !attempted.contains(&edit.id));
+    }
+
+    /// 持久化失败时仅移除最早失败的待确认编辑并返回其 ID；更新编辑留待重试。
+    fn fail_oldest_attempted(&mut self, attempted: &[u64]) -> Option<u64> {
+        let index = self
+            .pending
+            .iter()
+            .position(|edit| attempted.contains(&edit.id))?;
+        Some(self.pending.remove(index).id)
+    }
+
+    /// 撤回刚追加但尚未成功应用到本地状态/引擎的编辑，保持基线与待确认队列一致。
+    fn remove_edit(&mut self, edit_id: u64) {
+        self.pending.retain(|edit| edit.id != edit_id);
+    }
+}
+
+/// 把较新的持久化命令合并到队首命令；按顺序处理权威别名失效与本地编辑链。
+///
+/// 设置页提交的权威别名状态必须清除更早的主窗口旧快照；连续本地别名编辑保留
+/// 最早基准与最新期望供设置服务做三方合并，较新普通状态只推进终态与代次。
+fn coalesce_persist_command(
+    command: &mut PersistCommand,
+    mut next: PersistCommand,
+) -> Option<oneshot::Sender<Result<(), String>>> {
+    command.state = next.state;
+    if next.invalidate_alias_sync {
+        command.alias_sync = None;
+    }
+    if let Some(next_sync) = next.alias_sync {
+        command.alias_sync = Some(match command.alias_sync.take() {
+            Some(previous) => AliasSync {
+                base: previous.base,
+                desired: next_sync.desired,
+                observed_revision: previous.observed_revision.max(next_sync.observed_revision),
+            },
+            None => next_sync,
+        });
+    }
+    command.invalidate_alias_sync = false;
+    command.history_generation = command.history_generation.max(next.history_generation);
+    next.ack.take()
 }
 
 /// 桌面平台会话的最小外壳接口；抽出来让后端可在没有 GPUI/Win32 的测试里驱动。
@@ -462,48 +751,24 @@ fn storage_error_text(error: &StorageError) -> String {
     )
 }
 
-/// 把启动器别名列表合并进设置快照 `app/settings.v1` 并回读验证。
+/// 把带基准的启动器别名同步合并进设置快照 `app/settings.v1` 并回读验证。
 ///
-/// 只修改 `custom.aliases`，保留设置页其他分组与别名显示顺序；使用完整
-/// `SettingsState` 解析与 `validate_state` 校验，拒绝在损坏/不兼容设置上静默覆盖。
+/// 仅用于无共享设置服务的隔离回退路径；合并规则与生产服务一致，只应用仍等于
+/// 基准的字段，保留设置页其他分组与并发新别名；损坏设置拒绝覆盖。
 async fn sync_settings_aliases(
     storage: &StorageService,
-    desired: Vec<AliasBinding>,
-) -> Result<(), String> {
+    sync: &AliasSync,
+) -> Result<Vec<AliasBinding>, String> {
     let raw = storage
         .settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY)
         .await
         .map_err(|error| storage_error_text(&error))?;
     let mut settings: SettingsState = match raw {
         Some(value) => serde_json::from_value(value)
-            .map_err(|error| format!("设置快照无法解析，别名未写入：{error}"))?,
+            .map_err(|error| format!("设置快照无法解析，别名未写入（内容已隐藏）：{error}"))?,
         None => SettingsState::default(),
     };
-    let desired_map: HashMap<String, String> = desired
-        .into_iter()
-        .map(|binding| (binding.item_id, binding.alias))
-        .collect();
-    let mut merged = Vec::with_capacity(desired_map.len());
-    let mut seen = HashSet::new();
-    for binding in std::mem::take(&mut settings.custom.aliases) {
-        if let Some(alias) = desired_map.get(&binding.item_id)
-            && seen.insert(binding.item_id.clone())
-        {
-            merged.push(AliasBinding {
-                item_id: binding.item_id,
-                alias: alias.clone(),
-            });
-        }
-    }
-    let mut remaining: Vec<(String, String)> = desired_map
-        .into_iter()
-        .filter(|(item_id, _)| !seen.contains(item_id))
-        .collect();
-    remaining.sort_by(|left, right| left.0.cmp(&right.0));
-    for (item_id, alias) in remaining {
-        merged.push(AliasBinding { item_id, alias });
-    }
-    settings.custom.aliases = merged;
+    apply_alias_sync_to_settings(&mut settings, sync);
     validate_state(&settings)
         .map_err(|error| format!("别名与设置校验失败：{}", error.message()))?;
     let value =
@@ -522,7 +787,7 @@ async fn sync_settings_aliases(
     if readback.custom.aliases != settings.custom.aliases {
         return Err("设置别名回读与期望不一致".to_owned());
     }
-    Ok(())
+    Ok(readback.custom.aliases)
 }
 
 /// 在共享 Tokio 执行器上打开 P06 存储、读取持久化状态并打开 P07 真实索引。
@@ -651,6 +916,8 @@ pub(super) struct LauncherBackend {
     pending_index_reload: Option<(u64, SearchSettings)>,
     /// 当前窗口已应用的历史清除代次；用于宿主持久化拒绝旧历史快照。
     history_clear_generation: u64,
+    /// 主线程与写线程共享的别名基线/待确认编辑协调器。
+    alias_runtime: Arc<Mutex<AliasRuntimeState>>,
     instant_generation: u64,
     pending_instant: Option<(u64, String, InstantResult)>,
     history_enabled: bool,
@@ -716,6 +983,7 @@ impl LauncherBackend {
             active_index_reply: Arc::new(Mutex::new(None)),
             pending_index_reload: None,
             history_clear_generation: 0,
+            alias_runtime: Arc::new(Mutex::new(AliasRuntimeState::default())),
             instant_generation: 0,
             pending_instant: None,
             history_enabled: true,
@@ -866,48 +1134,11 @@ impl LauncherBackend {
         };
         let _ = sender.send(PersistCommand {
             state: self.state.clone(),
-            settings_aliases: None,
+            alias_sync: None,
+            invalidate_alias_sync: false,
             history_generation: self.history_clear_generation,
             ack: None,
         });
-    }
-
-    /// 把启动器状态与完整别名映射一起落盘；别名变更时让设置页读到的别名与启动器一致。
-    fn persist_state_with_settings_aliases(&mut self) {
-        let Some(sender) = &self.persist_tx else {
-            return;
-        };
-        let _ = sender.send(PersistCommand {
-            state: self.state.clone(),
-            settings_aliases: Some(self.settings_alias_bindings()),
-            history_generation: self.history_clear_generation,
-            ack: None,
-        });
-    }
-
-    /// 把启动器稳定 ID 映射回设置页条目 ID：自定义条目的 `user:` 前缀只在启动器内部使用。
-    fn settings_alias_item_id(&self, item_id: &str) -> String {
-        if let Some(stripped) = item_id.strip_prefix("user:")
-            && self.custom_entries.iter().any(|entry| entry.id == stripped)
-        {
-            return stripped.to_owned();
-        }
-        item_id.to_owned()
-    }
-
-    /// 构造需要写入设置快照的完整别名列表，包含目录中暂时不可见条目的别名。
-    fn settings_alias_bindings(&self) -> Vec<AliasBinding> {
-        let mut bindings: Vec<AliasBinding> = self
-            .state
-            .aliases
-            .iter()
-            .map(|(item_id, alias)| AliasBinding {
-                item_id: self.settings_alias_item_id(item_id),
-                alias: alias.clone(),
-            })
-            .collect();
-        bindings.sort_by(|left, right| left.item_id.cmp(&right.item_id));
-        bindings
     }
 
     /// 在共享执行器上启动串行写任务，合并连续变更并支持退出前带 ack 的 flush。
@@ -922,6 +1153,7 @@ impl LauncherBackend {
             .integration
             .as_live_plugins()
             .and_then(|live| live.settings_service());
+        let alias_runtime = Arc::clone(&self.alias_runtime);
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<PersistCommand>();
         let queue = self.queue.clone();
         let task = self.handle.spawn(async move {
@@ -930,61 +1162,160 @@ impl LauncherBackend {
                 if let Some(ack) = command.ack.take() {
                     acks.push(ack);
                 }
-                while let Ok(mut next) = receiver.try_recv() {
-                    command.state = next.state;
-                    // 连续变更合并时保留别名同步意图，避免后到的普通状态写入把同步标记抹掉。
-                    if next.settings_aliases.is_some() {
-                        command.settings_aliases = next.settings_aliases;
-                    }
-                    command.history_generation =
-                        command.history_generation.max(next.history_generation);
-                    if let Some(ack) = next.ack.take() {
+                while let Ok(next) = receiver.try_recv() {
+                    if let Some(ack) = coalesce_persist_command(&mut command, next) {
                         acks.push(ack);
                     }
                 }
+                #[cfg(test)]
+                {
+                    let gate = alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .test_gate
+                        .clone();
+                    if let Some(gate) = gate {
+                        gate.enter();
+                    }
+                }
+                // 写前按共享协调器最新基线+待确认编辑重算别名与同步快照，
+                // 防止命令入队后设置页基线变化、或失败后旧命令把无效别名重新写回。
+                let (materialized_aliases, alias_sync, attempted_edits) = {
+                    let runtime = alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    runtime.persist_snapshot()
+                };
+                #[cfg(test)]
+                {
+                    let mut runtime = alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    runtime.snapshot_count = runtime.snapshot_count.wrapping_add(1);
+                }
+                command.state.aliases = materialized_aliases;
                 let serialized = serde_json::to_value(&command.state)
                     .map_err(|error| format!("状态序列化失败：{error}"));
-                let result = match (serialized, settings_service.clone()) {
-                    (Err(error), _) => Err(error),
-                    (Ok(value), Some(service)) => {
-                        let aliases = command.settings_aliases.take();
-                        let generation = command.history_generation;
-                        match tokio::task::spawn_blocking(move || {
-                            service.persist_launcher_state(value, aliases, generation)
-                        })
-                        .await
-                        {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(error)) => {
-                                Err(format!("{}（{}）", error.message(), error.kind().as_str()))
-                            }
-                            Err(join) => Err(format!("启动器持久化任务异常终止：{join}")),
-                        }
-                    }
-                    (Ok(value), None) => {
-                        async {
-                            if let Some(bindings) = command.settings_aliases.take() {
-                                sync_settings_aliases(&storage, bindings).await?;
-                            }
-                            storage
-                                .settings_set(
-                                    LAUNCHER_SETTINGS_NAMESPACE,
-                                    LAUNCHER_STATE_KEY,
-                                    value,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    format!("{}（{}）", error.message(), error.kind().as_str())
-                                })
-                        }
-                        .await
+                #[cfg(test)]
+                let injected_failure = {
+                    let mut runtime = alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if runtime.test_fail_next_persist {
+                        runtime.test_fail_next_persist = false;
+                        true
+                    } else {
+                        false
                     }
                 };
-                if result.is_err() {
+                #[cfg(not(test))]
+                let injected_failure = false;
+                let write_result: Result<Option<Vec<AliasBinding>>, String> = if injected_failure {
+                    Err("验收注入：别名持久化失败".to_owned())
+                } else {
+                    match serialized {
+                        Err(error) => Err(error),
+                        Ok(value) => {
+                            if let Some(service) = settings_service.clone() {
+                                let generation = command.history_generation;
+                                match tokio::task::spawn_blocking(move || {
+                                    service.persist_launcher_state_with_alias_sync_confirmed(
+                                        value, alias_sync, generation,
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok(confirmed)) => Ok(confirmed),
+                                    Ok(Err(error)) => Err(format!(
+                                        "{}（{}）",
+                                        error.message(),
+                                        error.kind().as_str()
+                                    )),
+                                    Err(join) => Err(format!("启动器持久化任务异常终止：{join}")),
+                                }
+                            } else {
+                                async {
+                                    let confirmed = if let Some(alias_sync) = &alias_sync {
+                                        Some(sync_settings_aliases(&storage, alias_sync).await?)
+                                    } else {
+                                        None
+                                    };
+                                    storage
+                                        .settings_set(
+                                            LAUNCHER_SETTINGS_NAMESPACE,
+                                            LAUNCHER_STATE_KEY,
+                                            value,
+                                        )
+                                        .await
+                                        .map_err(|error| {
+                                            format!(
+                                                "{}（{}）",
+                                                error.message(),
+                                                error.kind().as_str()
+                                            )
+                                        })?;
+                                    Ok(confirmed)
+                                }
+                                .await
+                            }
+                        }
+                    }
+                };
+                // 成功后必须按 settings.v1 实际回读别名校准运行时基线；失败只移除
+                // 最早失败编辑，保留后续编辑供主线程回退后重试。
+                let mut persisted_error: Option<String> = None;
+                let alias_result = if attempted_edits.is_empty() {
+                    if let Err(error) = write_result {
+                        persisted_error = Some(error);
+                    }
+                    None
+                } else {
+                    match write_result {
+                        Ok(Some(confirmed)) => {
+                            let mut runtime = alias_runtime
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            runtime.confirm_readback(&confirmed, &attempted_edits);
+                            Some(Ok(()))
+                        }
+                        Ok(None) => {
+                            let error = "别名持久化未返回确认值".to_owned();
+                            persisted_error = Some(error.clone());
+                            let mut runtime = alias_runtime
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            runtime
+                                .fail_oldest_attempted(&attempted_edits)
+                                .map(|_| Err(error))
+                        }
+                        Err(error) => {
+                            persisted_error = Some(error.clone());
+                            let mut runtime = alias_runtime
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            runtime
+                                .fail_oldest_attempted(&attempted_edits)
+                                .map(|_| Err(error))
+                        }
+                    }
+                };
+                let result = match &persisted_error {
+                    Some(error) => {
+                        send_message(
+                            &queue,
+                            UiMessage::PersistFinished {
+                                result: Err(error.clone()),
+                            },
+                        );
+                        Err(error.clone())
+                    }
+                    None => Ok(()),
+                };
+                if let Some(alias_result) = alias_result {
                     send_message(
                         &queue,
-                        UiMessage::PersistFinished {
-                            result: result.clone(),
+                        UiMessage::AliasPersistFinished {
+                            result: alias_result,
                         },
                     );
                 }
@@ -1007,7 +1338,8 @@ impl LauncherBackend {
         if sender
             .send(PersistCommand {
                 state,
-                settings_aliases: None,
+                alias_sync: None,
+                invalidate_alias_sync: false,
                 history_generation: self.history_clear_generation,
                 ack: Some(ack_sender),
             })
@@ -1121,6 +1453,10 @@ impl LauncherBackend {
         self.ignore_patterns.clear();
         self.catalog_version = 0;
         self.state = LauncherPersistedState::default();
+        *self
+            .alias_runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = AliasRuntimeState::default();
         self.index_report = None;
         self.applied_refresh_sequence = 0;
         self.history_clear_generation = 0;
@@ -1289,6 +1625,10 @@ impl LauncherBackend {
             let _ = self.reload_commands_internal();
             return Err(error);
         }
+        self.alias_runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_custom_entries(&self.custom_entries);
         Ok(())
     }
 
@@ -1513,6 +1853,7 @@ impl LauncherBackend {
         };
         self.schedule_icons_from_data(&data);
         self.push_update(ViewUpdate::Data(data));
+        self.push_update(ViewUpdate::WindowPinned(self.state.window_pinned));
     }
 
     /// 收集首页各分组中的 app 条目并发起尚未请求的图标加载。
@@ -1767,6 +2108,19 @@ impl LauncherBackend {
                 shell.request_quit();
             }
             LauncherEvent::PanelBackRequested => {}
+            LauncherEvent::WindowPinChanged { pinned } => {
+                if self.state.window_pinned != pinned {
+                    self.state.window_pinned = pinned;
+                    self.persist_state();
+                }
+                self.push_update(ViewUpdate::WindowPinned(pinned));
+            }
+            // 失焦隐藏与面板/独立窗口生命周期由 GPUI 主线程 runtime 消费；
+            // 后端仅保留持久状态与网格数据，不重复处理窗口事件。
+            LauncherEvent::WindowFocusLost
+            | LauncherEvent::PanelDetachRequested
+            | LauncherEvent::PanelPinChanged { .. }
+            | LauncherEvent::PanelDetachChoice { .. } => {}
         }
     }
 
@@ -1951,22 +2305,16 @@ impl LauncherBackend {
             .start_execute(item, context.as_ref(), query.as_str(), callback);
     }
 
-    /// 把 P21 设置页编辑的别名同步到 P10 状态与 P08 搜索引擎。
+    /// 用校验后的内部别名映射更新内存状态、搜索引擎别名与视图/搜索。
     ///
-    /// 设置页是别名编辑权威源：不在新列表中的旧别名会被清除，空列表不会静默
-    /// 保留旧编辑结果；未就绪时仍更新持久状态，等待索引初始化后重放。
-    pub(super) fn apply_settings_aliases(&mut self, aliases: &[runba_settings_view::AliasBinding]) {
-        let desired: std::collections::BTreeMap<String, String> = aliases
-            .iter()
-            .map(|binding| {
-                (
-                    self.resolve_settings_item_id(&binding.item_id),
-                    binding.alias.clone(),
-                )
-            })
-            .collect();
+    /// 设置页权威应用、主窗口编辑与失败回退共用同一入口，保证内存、搜索高亮和
+    /// 持久化基线始终一致；返回 false 时保留旧映射并记录脱敏诊断。
+    fn set_internal_aliases(
+        &mut self,
+        desired: BTreeMap<String, String>,
+        force_refresh: bool,
+    ) -> bool {
         let old_ids: Vec<String> = self.state.aliases.keys().cloned().collect();
-        // 设置页整组别名可能互换名称，先整组校验替换状态可避免逐项临时冲突误拒。
         let mut next_state = self.state.clone();
         let changed = match next_state.replace_aliases_checked(desired.clone()) {
             Ok(changed) => changed,
@@ -1977,7 +2325,7 @@ impl LauncherBackend {
                     vec![DiagnosticField::redacted("alias")],
                 );
                 let _ = reason;
-                return;
+                return false;
             }
         };
         self.state = next_state;
@@ -1992,15 +2340,66 @@ impl LauncherBackend {
                 let _ = guard.set_alias(&ItemId(id.clone()), alias);
             }
         }
-        if changed {
-            // 设置页本身就是权威源，这里只回写启动器状态，不再反向改写 settings.v1。
-            self.persist_state();
+        if changed || force_refresh {
+            self.rebuild_and_push_data();
+            if !self.current_query.trim().is_empty() {
+                let query = self.current_query.clone();
+                self.start_search(&query);
+            }
         }
-        // 别名映射影响所有网格与当前查询的显示/高亮，即使搜索中也要回推数据。
-        self.rebuild_and_push_data();
-        if !self.current_query.trim().is_empty() {
-            let query = self.current_query.clone();
-            self.start_search(&query);
+        true
+    }
+
+    /// 把 P21 设置页编辑的别名同步到 P10 状态与 P08 搜索引擎。
+    ///
+    /// 设置页事务给出的候选成为新基线；尚未确认的主窗口编辑作为待确认叠加拿保留，
+    /// 但已被设置页新修订覆盖的旧编辑会被丢弃，避免整组覆盖丢失最新无关编辑。
+    pub(super) fn apply_settings_aliases(&mut self, aliases: &[runba_settings_view::AliasBinding]) {
+        let service = self
+            .integration
+            .as_live_plugins()
+            .and_then(|live| live.settings_service());
+        let candidate: BTreeMap<String, String> = aliases
+            .iter()
+            .map(|binding| {
+                (
+                    self.resolve_settings_item_id(&binding.item_id),
+                    binding.alias.clone(),
+                )
+            })
+            .collect();
+        let materialized = {
+            let mut runtime = self
+                .alias_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runtime.set_custom_entries(&self.custom_entries);
+            runtime.apply_settings_baseline(candidate, |item_id, observed_revision| {
+                service
+                    .as_ref()
+                    .is_some_and(|service| service.alias_changed_after(item_id, observed_revision))
+            })
+        };
+        let _ = self.set_internal_aliases(materialized, true);
+        // 写线程会在落盘前按最新基线+待确认编辑重算别名与同步快照，无需丢弃主窗编辑。
+        self.persist_state();
+    }
+
+    /// 持久化任务确认别名结果后同步内存/搜索/界面；失败时回退无效编辑并重试后续编辑。
+    fn handle_alias_persist_finished(&mut self, success: bool) {
+        let (materialized, has_pending) = {
+            let runtime = self
+                .alias_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (runtime.materialized(), !runtime.pending.is_empty())
+        };
+        if materialized != self.state.aliases {
+            let _ = self.set_internal_aliases(materialized, true);
+        }
+        if !success && has_pending {
+            // 失败只回退了最早编辑，后续无关编辑仍留在协调器队列中继续尝试持久化。
+            self.persist_state();
         }
     }
 
@@ -2418,6 +2817,9 @@ impl LauncherBackend {
                     );
                 }
             }
+            UiMessage::AliasPersistFinished { result } => {
+                self.handle_alias_persist_finished(result.is_ok());
+            }
             UiMessage::PluginFinished {
                 item_id,
                 query,
@@ -2516,6 +2918,15 @@ impl LauncherBackend {
         self.index_report = Some(report);
         self.ready = true;
         self.initializing = false;
+        {
+            let mut runtime = self
+                .alias_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runtime.set_custom_entries(&self.custom_entries);
+            runtime.baseline = self.state.aliases.clone();
+            runtime.pending.clear();
+        }
         if self.startup_error_shown {
             self.startup_error_shown = false;
             self.push_update(ViewUpdate::ClearError);
@@ -2675,31 +3086,45 @@ impl LauncherBackend {
             return Err("应用索引尚未就绪".to_owned());
         };
         let normalized = normalize_alias_input(alias.unwrap_or(""))?;
+        let observed_alias_revision = self
+            .integration
+            .as_live_plugins()
+            .and_then(|live| live.settings_service())
+            .map(|service| service.alias_revision())
+            .unwrap_or(0);
         let mut next_state = self.state.clone();
         let changed = next_state.set_alias_checked(item_id, normalized.as_deref())?;
-        let id = ItemId(item_id.to_owned());
-        {
-            let mut guard = engine
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match normalized.as_deref() {
-                Some(alias) => guard
-                    .set_alias(&id, alias)
-                    .map_err(|error| error.to_string())?,
-                None => {
-                    guard.clear_alias(&id);
-                }
-            }
-        }
+        let _ = engine;
         if changed {
-            self.state = next_state;
-            self.persist_state_with_settings_aliases();
-        }
-        // 别名显示映射与当前查询命中高亮都依赖最新数据快照，先回推再异步重搜。
-        self.rebuild_and_push_data();
-        if !self.current_query.trim().is_empty() {
-            let query = self.current_query.clone();
-            self.start_search(&query);
+            let (edit_id, materialized) = {
+                let mut runtime = self
+                    .alias_runtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                runtime.set_custom_entries(&self.custom_entries);
+                let edit_id = runtime.push_edit(
+                    item_id.to_owned(),
+                    normalized.clone(),
+                    observed_alias_revision,
+                );
+                (edit_id, runtime.materialized())
+            };
+            if !self.set_internal_aliases(materialized, true) {
+                self.alias_runtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove_edit(edit_id);
+                return Err("别名未能应用到搜索引擎".to_owned());
+            }
+            // 写线程落盘时从共享协调器生成字段合并快照与待确认编辑列表。
+            self.persist_state();
+        } else {
+            // 别名显示映射与当前查询命中高亮都依赖最新数据快照，一次本地校验未变更时仍保持刷新。
+            self.rebuild_and_push_data();
+            if !self.current_query.trim().is_empty() {
+                let query = self.current_query.clone();
+                self.start_search(&query);
+            }
         }
         Ok(())
     }
@@ -3633,6 +4058,705 @@ mod tests {
         stop_backend(backend, host);
     }
 
+    /// 设置页 Custom 别名候选应用与主窗口另一条目编辑交错：主窗待确认编辑
+    /// 必须叠加在设置页新基线上，最终内存、搜索、settings.v1 与 launcher.state 一致。
+    #[test]
+    fn settings_alias_apply_preserves_pending_unrelated_main_edit() {
+        let root = TestRoot::new("p25v8-alias-interleave");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建应用目录");
+        let icon_file = root.root.join("alias-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        let alpha = create_app_fixture(
+            &apps,
+            &root.root,
+            "Alpha Alias",
+            "Alpha Alias",
+            "--alpha",
+            &icon_file,
+        );
+        let beta = create_app_fixture(
+            &apps,
+            &root.root,
+            "Beta Alias",
+            "Beta Alias",
+            "--beta",
+            &icon_file,
+        );
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths.clone(), apps.clone());
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 2
+        ));
+        let mut items: Vec<_> = backend.catalog().values().cloned().collect();
+        items.sort_by(|left, right| left.title.cmp(&right.title));
+        let (alpha_item, beta_item) = (items[0].clone(), items[1].clone());
+        assert_eq!(alpha_item.title, "Alpha Alias");
+        assert_eq!(beta_item.title, "Beta Alias");
+        let (alpha_id, beta_id) = (alpha_item.id.clone(), beta_item.id.clone());
+
+        // 先写入设置页已提交的基线快照并应用为协调器基线，再阻塞写任务模拟新候选在途。
+        let storage = backend.storage.clone().expect("持久化存储已就绪");
+        let handle = host.runtime_handle().expect("共享运行时");
+        let mut baseline_settings = SettingsState::default();
+        baseline_settings.custom.aliases = vec![AliasBinding {
+            item_id: alpha_id.clone(),
+            alias: "p25v8settings".to_owned(),
+        }];
+        handle
+            .block_on(storage.settings_set(
+                SETTINGS_NAMESPACE,
+                SETTINGS_KEY,
+                serde_json::to_value(&baseline_settings).expect("序列化设置基线"),
+            ))
+            .expect("写入设置基线");
+        backend.apply_settings_aliases(&[AliasBinding {
+            item_id: alpha_id.clone(),
+            alias: "p25v8settings".to_owned(),
+        }]);
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| {
+                backend.state().aliases.get(&alpha_id).map(String::as_str) == Some("p25v8settings")
+                    && backend
+                        .alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending
+                        .is_empty()
+            }
+        ));
+        let gate = Arc::new(PersistTestGate::new());
+        backend
+            .alias_runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .test_gate = Some(gate.clone());
+        // 主窗口先提交另一条目的别名编辑，写任务被闸门阻塞时再应用设置页候选。
+        backend
+            .set_alias(&beta_id, Some("p25v8main"))
+            .expect("主窗口别名编辑成功");
+        assert!(gate.wait_entered(), "写任务应被闸门阻塞以形成确定交错");
+        backend.apply_settings_aliases(&[AliasBinding {
+            item_id: alpha_id.clone(),
+            alias: "p25v8settings".to_owned(),
+        }]);
+        assert_eq!(
+            backend.state().aliases.get(&alpha_id).map(String::as_str),
+            Some("p25v8settings")
+        );
+        assert_eq!(
+            backend.state().aliases.get(&beta_id).map(String::as_str),
+            Some("p25v8main")
+        );
+
+        gate.release();
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(5),
+                |backend| {
+                    let launcher_raw = handle
+                        .block_on(
+                            storage.settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY),
+                        )
+                        .ok()
+                        .flatten();
+                    let settings_raw = handle
+                        .block_on(storage.settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY))
+                        .ok()
+                        .flatten();
+                    let launcher_ok = launcher_raw
+                        .and_then(|value| {
+                            serde_json::from_value::<LauncherPersistedState>(value).ok()
+                        })
+                        .is_some_and(|state| {
+                            state.aliases.get(&alpha_id).map(String::as_str)
+                                == Some("p25v8settings")
+                                && state.aliases.get(&beta_id).map(String::as_str)
+                                    == Some("p25v8main")
+                        });
+                    let settings_ok = settings_raw
+                        .and_then(|value| serde_json::from_value::<SettingsState>(value).ok())
+                        .is_some_and(|settings| {
+                            validate_state(&settings).is_ok()
+                                && settings.custom.aliases.iter().any(|binding| {
+                                    binding.item_id == alpha_id && binding.alias == "p25v8settings"
+                                })
+                                && settings.custom.aliases.iter().any(|binding| {
+                                    binding.item_id == beta_id && binding.alias == "p25v8main"
+                                })
+                        });
+                    let pending_empty = backend
+                        .alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending
+                        .is_empty();
+                    launcher_ok && settings_ok && pending_empty
+                }
+            ),
+            "设置页应用与主窗编辑应同时持久化并清空待确认队列"
+        );
+        // 搜索别名与视图别名映射也保留两条编辑。
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "p25v8settings".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| { search.results.iter().any(|hit| hit.item.id == alpha_id) })
+        ));
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "p25v8main".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| { search.results.iter().any(|hit| hit.item.id == beta_id) })
+        ));
+        let data_aliases = backend
+            .take_view_updates()
+            .into_iter()
+            .rev()
+            .find_map(|update| match update {
+                ViewUpdate::Data(data) => Some(data.aliases),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            data_aliases.get(&alpha_id).map(String::as_str),
+            Some("p25v8settings")
+        );
+        assert_eq!(
+            data_aliases.get(&beta_id).map(String::as_str),
+            Some("p25v8main")
+        );
+        stop_backend(backend, host);
+        let _ = (alpha, beta);
+    }
+
+    /// 写入失败时回退最早无效编辑到基线/搜索引擎/视图，同时保留并重试后续
+    /// 无关编辑，最终持久化快照只剩已成功的最新编辑且保留错误卡。
+    #[test]
+    fn alias_persist_failure_rolls_back_memory_search_ui_and_keeps_latest_edit() {
+        let root = TestRoot::new("p25v8-alias-rollback");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建应用目录");
+        let icon_file = root.root.join("alias-rollback-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        let alpha = create_app_fixture(
+            &apps,
+            &root.root,
+            "Alpha Rollback",
+            "Alpha Rollback",
+            "--alpha",
+            &icon_file,
+        );
+        let beta = create_app_fixture(
+            &apps,
+            &root.root,
+            "Beta Rollback",
+            "Beta Rollback",
+            "--beta",
+            &icon_file,
+        );
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths.clone(), apps.clone());
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 2
+        ));
+        let mut items: Vec<_> = backend.catalog().values().cloned().collect();
+        items.sort_by(|left, right| left.title.cmp(&right.title));
+        let (alpha_item, beta_item) = (items[0].clone(), items[1].clone());
+        let (alpha_id, beta_id) = (alpha_item.id.clone(), beta_item.id.clone());
+
+        let gate = Arc::new(PersistTestGate::new());
+        {
+            let mut runtime = backend
+                .alias_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runtime.test_gate = Some(gate.clone());
+            runtime.test_fail_next_persist = true;
+        }
+        backend
+            .set_alias(&beta_id, Some("p25v8bad"))
+            .expect("首次主窗口别名编辑乐观生效");
+        assert!(gate.wait_entered(), "首条编辑写任务应被闸门阻塞");
+        backend
+            .set_alias(&alpha_id, Some("p25v8good"))
+            .expect("后续无关别名编辑乐观生效");
+        assert_eq!(backend.state().aliases.len(), 2);
+        gate.release();
+        let storage = backend.storage.clone().expect("持久化存储已就绪");
+        let handle = host.runtime_handle().expect("共享运行时");
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(5),
+                |backend| {
+                    let launcher_raw = handle
+                        .block_on(
+                            storage.settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY),
+                        )
+                        .ok()
+                        .flatten();
+                    let settings_raw = handle
+                        .block_on(storage.settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY))
+                        .ok()
+                        .flatten();
+                    let persisted_ok = launcher_raw
+                        .and_then(|value| {
+                            serde_json::from_value::<LauncherPersistedState>(value).ok()
+                        })
+                        .is_some_and(|state| {
+                            state.aliases.get(&alpha_id).map(String::as_str) == Some("p25v8good")
+                                && !state.aliases.contains_key(&beta_id)
+                        })
+                        && settings_raw
+                            .and_then(|value| serde_json::from_value::<SettingsState>(value).ok())
+                            .is_some_and(|settings| {
+                                validate_state(&settings).is_ok()
+                                    && settings.custom.aliases.iter().any(|binding| {
+                                        binding.item_id == alpha_id && binding.alias == "p25v8good"
+                                    })
+                                    && !settings
+                                        .custom
+                                        .aliases
+                                        .iter()
+                                        .any(|binding| binding.item_id == beta_id)
+                            });
+                    let pending_empty = backend
+                        .alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending
+                        .is_empty();
+                    persisted_ok && pending_empty
+                }
+            ),
+            "失败编辑应回退且后续无关编辑最终成功落盘"
+        );
+        assert_eq!(backend.state().aliases.len(), 1);
+        assert_eq!(
+            backend.state().aliases.get(&alpha_id).map(String::as_str),
+            Some("p25v8good")
+        );
+        assert!(!backend.state().aliases.contains_key(&beta_id));
+        let updates = backend.take_view_updates();
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            ViewUpdate::Error { item_id, .. } if item_id == PERSIST_ERROR_ID
+        )));
+        let data_aliases = updates
+            .into_iter()
+            .rev()
+            .find_map(|update| match update {
+                ViewUpdate::Data(data) => Some(data.aliases),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            data_aliases.get(&alpha_id).map(String::as_str),
+            Some("p25v8good")
+        );
+        assert!(!data_aliases.contains_key(&beta_id));
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "p25v8bad".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend.current_search().is_some_and(|search| {
+                search.query == "p25v8bad"
+                    && !search.results.iter().any(|hit| hit.item.id == beta_id)
+            })
+        ));
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "p25v8good".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| { search.results.iter().any(|hit| hit.item.id == alpha_id) })
+        ));
+        stop_backend(backend, host);
+        let _ = (alpha, beta);
+    }
+
+    /// 真实损坏 settings.v1 导致持久化失败时，主窗口内存、搜索与视图也回退并保留错误卡，
+    /// 不把只在内存里生效的无效别名继续显示给用户。
+    #[test]
+    fn corrupt_settings_rolls_back_main_alias_and_keeps_corrupt_raw() {
+        let root = TestRoot::new("p25v8-alias-corrupt");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建应用目录");
+        let icon_file = root.root.join("corrupt-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        let alpha = create_app_fixture(
+            &apps,
+            &root.root,
+            "Alpha Corrupt",
+            "Alpha Corrupt",
+            "--alpha",
+            &icon_file,
+        );
+        let mut shell = FakeShell::new();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend(&host, paths.clone(), apps.clone());
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 1
+        ));
+        let alpha_id = backend.catalog().keys().next().cloned().expect("应用存在");
+        let storage = backend.storage.clone().expect("持久化存储已就绪");
+        let handle = host.runtime_handle().expect("共享运行时");
+        handle
+            .block_on(storage.settings_set(
+                SETTINGS_NAMESPACE,
+                SETTINGS_KEY,
+                serde_json::json!("corrupt-settings"),
+            ))
+            .expect("写入损坏设置快照");
+        backend
+            .set_alias(&alpha_id, Some("p25v8invalid"))
+            .expect("主窗口别名编辑先乐观成功");
+        assert!(backend.state().aliases.contains_key(&alpha_id));
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| {
+                backend.state().aliases.is_empty()
+                    && backend
+                        .alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending
+                        .is_empty()
+            }
+        ));
+        let updates = backend.take_view_updates();
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            ViewUpdate::Error { item_id, .. } if item_id == PERSIST_ERROR_ID
+        )));
+        let data_aliases = updates
+            .into_iter()
+            .rev()
+            .find_map(|update| match update {
+                ViewUpdate::Data(data) => Some(data.aliases),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(data_aliases.is_empty());
+        let stored = handle
+            .block_on(storage.settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY))
+            .expect("读取损坏设置");
+        assert_eq!(stored, Some(serde_json::json!("corrupt-settings")));
+        let stored_launcher = handle
+            .block_on(storage.settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY))
+            .expect("读取启动器状态");
+        assert!(
+            stored_launcher
+                .and_then(|value| serde_json::from_value::<LauncherPersistedState>(value).ok())
+                .is_none_or(|state| !state.aliases.contains_key(&alpha_id)),
+            "失败别名不得写入 launcher.state.v1"
+        );
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "p25v8invalid".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend.current_search().is_some_and(|search| {
+                search.query == "p25v8invalid"
+                    && !search.results.iter().any(|hit| hit.item.id == alpha_id)
+            })
+        ));
+        stop_backend(backend, host);
+        let _ = alpha;
+    }
+
+    /// 强制交错 P25rx4 第 2 项：设置事务持锁且宿主 apply 未回调时，主窗对同一条目
+    /// 捕获新修订并提交编辑；服务合并跳过该旧编辑后必须按实际回读值校准内存/磁盘/重启。
+    #[test]
+    fn skipped_alias_merge_uses_service_readback_baseline_across_restart() {
+        let root = TestRoot::new("p25v9-alias-skip-confirm");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建应用目录");
+        let icon_file = root.root.join("skip-confirm-icon.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标");
+        let app = create_app_fixture(
+            &apps,
+            &root.root,
+            "Skip Merge App",
+            "Skip Merge App",
+            "--skip",
+            &icon_file,
+        );
+        let mut shell = FakeShell::new();
+        let mut host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let live = Arc::new(crate::launcher::LivePlugins::new());
+        let handle = host.runtime_handle().expect("共享运行时");
+        let mut backend = LauncherBackend::new(
+            handle,
+            paths.clone(),
+            IndexConfig::only_directories([apps.clone()]),
+            Duration::from_secs(60),
+            true,
+            live.clone(),
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(15),
+            |backend| backend.ready() && backend.catalog().len() == 1
+        ));
+        let item_id = backend.catalog().keys().next().cloned().expect("应用存在");
+        let service = live
+            .settings_service()
+            .expect("LivePlugins 应已创建设置服务")
+            .fork_session();
+        let settings_thread = std::thread::spawn({
+            let service = service.clone();
+            let item_id = item_id.clone();
+            move || match service.upsert_alias(&item_id, "settings-value") {
+                Ok(_) => "ok".to_owned(),
+                Err(error) => format!("err:{}:{}", error.code(), error.operation()),
+            }
+        });
+        let host_queue = live.settings_host();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut held_request = None;
+        while Instant::now() < deadline && held_request.is_none() {
+            if let Some(request) = host_queue.take_requests().into_iter().next() {
+                held_request = Some(request);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let held_request = held_request.expect("设置事务应已发出宿主 apply 请求");
+        assert_eq!(
+            held_request.section,
+            runba_settings_view::SettingsSection::Custom
+        );
+        let candidate = held_request
+            .state
+            .clone()
+            .expect("宿主 apply 应携带候选设置快照");
+
+        let snapshot_before = backend
+            .alias_runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot_count;
+        backend
+            .set_alias(&item_id, Some("main-value"))
+            .expect("主窗口同条目别名编辑乐观成功");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let snapshot = backend
+                .alias_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .snapshot_count;
+            if snapshot > snapshot_before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            backend
+                .alias_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .snapshot_count
+                > snapshot_before,
+            "写线程应在设置锁释放前固定旧基线快照"
+        );
+
+        // 宿主 apply 在主线程晚于主窗编辑执行，再放行设置事务；服务合并会跳过错位峰值。
+        backend.apply_settings_aliases(&candidate.custom.aliases);
+        held_request
+            .reply
+            .send(Ok(HostReadback::Custom(candidate.custom.clone())))
+            .expect("回传设置自定义分组回读");
+        // 服务在 apply 后还会发一次 readback 请求；同样回传权威候选以完成事务。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut replied_read = false;
+        while Instant::now() < deadline && !replied_read {
+            for request in host_queue.take_requests() {
+                if request.section == runba_settings_view::SettingsSection::Custom
+                    && request.state.is_none()
+                {
+                    let _ = request
+                        .reply
+                        .send(Ok(HostReadback::Custom(candidate.custom.clone())));
+                    replied_read = true;
+                }
+            }
+            if !replied_read {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(replied_read, "应收到设置服务的回读请求");
+        match settings_thread.join() {
+            Ok(result) => assert_eq!(result, "ok"),
+            Err(_) => panic!("设置线程异常终止"),
+        }
+        drop(service);
+        let storage = backend.storage.clone().expect("持久化存储已就绪");
+        assert!(
+            pump_until(
+                &mut backend,
+                &mut shell,
+                Duration::from_secs(5),
+                |backend| {
+                    let launcher_raw = host
+                        .runtime_handle()
+                        .expect("共享运行时")
+                        .block_on(
+                            storage.settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY),
+                        )
+                        .ok()
+                        .flatten();
+                    let launcher_ok = launcher_raw
+                        .and_then(|value| {
+                            serde_json::from_value::<LauncherPersistedState>(value).ok()
+                        })
+                        .is_some_and(|state| {
+                            state.aliases.get(&item_id).map(String::as_str)
+                                == Some("settings-value")
+                        });
+                    let pending_empty = backend
+                        .alias_runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending
+                        .is_empty();
+                    launcher_ok
+                        && pending_empty
+                        && backend.state().aliases.get(&item_id).map(String::as_str)
+                            == Some("settings-value")
+                }
+            ),
+            "跳过合并后内存与持久化必须回读设置页权威值"
+        );
+        let settings_raw = host
+            .runtime_handle()
+            .expect("共享运行时")
+            .block_on(storage.settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY))
+            .expect("读取设置快照")
+            .expect("设置快照存在");
+        let persisted: SettingsState = serde_json::from_value(settings_raw).expect("解析设置快照");
+        assert!(
+            persisted
+                .custom
+                .aliases
+                .iter()
+                .any(|binding| binding.item_id == item_id && binding.alias == "settings-value")
+        );
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "main-value".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend.current_search().is_some_and(|search| {
+                search.query == "main-value" && search.results.is_empty()
+            })
+        ));
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "settings-value".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| { search.results.iter().any(|hit| hit.item.id == item_id) })
+        ));
+
+        backend.cancel_work();
+        backend.flush_persistence();
+        drop(backend);
+        live.shutdown();
+        let shutdown = host.shutdown();
+        assert!(shutdown.is_ok(), "原宿主应整洁退出");
+        let restarted_host = DesktopHost::boot(BootOptions::default()).expect("重启共享宿主");
+        let mut restarted = start_backend(&restarted_host, paths, apps);
+        assert!(pump_until(
+            &mut restarted,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready() && backend.catalog().len() == 1
+        ));
+        assert_eq!(
+            restarted.state().aliases.get(&item_id).map(String::as_str),
+            Some("settings-value")
+        );
+        stop_backend(restarted, restarted_host);
+        let _ = app;
+    }
+
     /// 隐藏态暂停周期扫描；重新显示后立即刷新并把失效条目应用到目录。
     ///
     /// 生产隐藏空闲不再每 15 秒唤醒后台线程和扫描磁盘；显示瞬间补一次增量刷新，
@@ -4134,6 +5258,95 @@ mod tests {
         stop_backend(backend, host);
     }
 
+    /// 写线程合并命令时，较新的设置页权威别名状态应清除旧主窗口快照；
+    /// 连续主窗口编辑保留最早基准与最新期望及观察版本。
+    #[test]
+    fn coalesced_commands_invalidate_stale_alias_snapshot_and_combine_edits() {
+        let mut alias_map = std::collections::BTreeMap::new();
+        alias_map.insert("app:x".to_owned(), "old".to_owned());
+        let state_old = LauncherPersistedState {
+            aliases: alias_map,
+            ..LauncherPersistedState::default()
+        };
+        let mut alias_map_new = std::collections::BTreeMap::new();
+        alias_map_new.insert("app:x".to_owned(), "settings-new".to_owned());
+        let state_new = LauncherPersistedState {
+            aliases: alias_map_new.clone(),
+            ..LauncherPersistedState::default()
+        };
+        let mut command = PersistCommand {
+            state: state_old.clone(),
+            alias_sync: Some(AliasSync {
+                base: Vec::new(),
+                desired: vec![AliasBinding {
+                    item_id: "app:x".to_owned(),
+                    alias: "launcher-old".to_owned(),
+                }],
+                observed_revision: 0,
+            }),
+            invalidate_alias_sync: false,
+            history_generation: 1,
+            ack: None,
+        };
+        let authoritative = PersistCommand {
+            state: state_new.clone(),
+            alias_sync: None,
+            invalidate_alias_sync: true,
+            history_generation: 3,
+            ack: None,
+        };
+        assert!(coalesce_persist_command(&mut command, authoritative).is_none());
+        assert!(command.alias_sync.is_none(), "权威状态必须清除旧别名快照");
+        assert_eq!(command.state, state_new);
+        assert_eq!(command.history_generation, 3);
+
+        let base = vec![AliasBinding {
+            item_id: "app:y".to_owned(),
+            alias: "base".to_owned(),
+        }];
+        let middle = vec![AliasBinding {
+            item_id: "app:y".to_owned(),
+            alias: "middle".to_owned(),
+        }];
+        let final_aliases = vec![AliasBinding {
+            item_id: "app:y".to_owned(),
+            alias: "final".to_owned(),
+        }];
+        let mut combined = PersistCommand {
+            state: state_old.clone(),
+            alias_sync: Some(AliasSync {
+                base,
+                desired: middle,
+                observed_revision: 1,
+            }),
+            invalidate_alias_sync: false,
+            history_generation: 1,
+            ack: None,
+        };
+        let next_edit = PersistCommand {
+            state: state_new,
+            alias_sync: Some(AliasSync {
+                base: Vec::new(),
+                desired: final_aliases.clone(),
+                observed_revision: 2,
+            }),
+            invalidate_alias_sync: false,
+            history_generation: 2,
+            ack: None,
+        };
+        assert!(coalesce_persist_command(&mut combined, next_edit).is_none());
+        let sync = combined.alias_sync.expect("连续编辑应保留同步意图");
+        assert_eq!(
+            sync.base,
+            vec![AliasBinding {
+                item_id: "app:y".to_owned(),
+                alias: "base".to_owned(),
+            }]
+        );
+        assert_eq!(sync.desired, final_aliases);
+        assert_eq!(sync.observed_revision, 2);
+    }
+
     /// 平台热键冲突错误卡可通过重试改绑候选快捷键恢复，状态保持事务语义。
     #[test]
     fn hotkey_conflict_notice_can_rebind_with_candidate() {
@@ -4195,6 +5408,7 @@ mod tests {
             active_index_reply: Arc::new(Mutex::new(None)),
             pending_index_reload: None,
             history_clear_generation: 0,
+            alias_runtime: Arc::new(Mutex::new(AliasRuntimeState::default())),
             instant_generation: 0,
             pending_instant: None,
             history_enabled: true,

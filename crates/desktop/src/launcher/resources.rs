@@ -54,6 +54,21 @@ struct StagedClipboardImage {
     bytes: Arc<[u8]>,
     created_at: Instant,
     expires_at: Instant,
+    /// 后台粘贴已完成读取但视图尚未按请求令牌接受时为 true；
+    /// 待接受条目不能被动作签发，也不计入当前可用的活动暂存数量。
+    pending: bool,
+}
+
+/// 写入剪贴板图片暂存的方式；区分测试/探针直接暂存与后台待接受暂存，
+/// 避免后台旧结果在令牌核验前改动当前上下文依赖的活动暂存。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipboardStageWrite {
+    /// 追加一个直接可见的活动暂存，保留既有条目直到数量上限。
+    AppendActive,
+    /// 用新图片整体替换所有暂存，供测试探针与直接替换测试使用。
+    ReplaceActive,
+    /// 只登记待接受暂存，不触碰当前活动暂存；只有视图接受对应上下文后才提升。
+    Pending,
 }
 
 /// 桌面签发的受控资源记录；真实路径只停留在宿主内存，句柄记录绑定插件/版本/授权代次。
@@ -62,6 +77,9 @@ pub struct ExplicitResource {
     plugin_id: String,
     plugin_version: String,
     epoch: u64,
+    /// 签发时插件实例绑定代次；NSH 显式资源按此连续性校验，纯新增授权保留，
+    /// 撤销/禁用/版本切换/重装等失效边界提升后旧句柄自动被拒。
+    binding_epoch: u64,
     source: ExplicitResourceSource,
     handle: ResourceHandle,
 }
@@ -128,13 +146,31 @@ impl ExplicitResources {
     /// 为用户显式提供的文件/图片上下文签发句柄并构造插件可见 Context。
     ///
     /// 文件/图片路径只接受绝对路径普通文件，拒绝符号链接、超限文件与不匹配图片类型；
-    /// 剪贴板图片上下文使用宿主暂存令牌解析为内存图片句柄并标记来源 clipboard，任一
-    /// 文件失败则不登记任何句柄，避免留下插件永远收不到的路径或内容记录。
+    /// 剪贴板图片上下文使用宿主暂存令牌解析为内存图片句柄并标记来源 clipboard；
+    /// 路径上下文按 `LauncherContext::path_origin` 区分拖入（Drop）与显式剪贴板
+    /// 粘贴（Clipboard），映射为 v1 `ResourceOrigin`；任一文件失败则不登记任何句柄，
+    /// 避免留下插件永远收不到的路径或内容记录。
+    #[cfg(test)]
     pub fn issue_launcher_context(
         &self,
         plugin_id: &str,
         plugin_version: &str,
         epoch: u64,
+        context: &runba_launcher_view::LauncherContext,
+    ) -> Result<Context, String> {
+        self.issue_launcher_context_with_binding(plugin_id, plugin_version, epoch, epoch, context)
+    }
+
+    /// 生产签发入口：除公开授权 epoch 外同时记录当前实例绑定代次。
+    ///
+    /// NSH 显式资源在纯新增授权后需要保持可用，但不能用过期 epoch 宽松放行；
+    /// 记录绑定代次后仍可对撤销、禁用、版本切换与重装严格拒绝。
+    pub fn issue_launcher_context_with_binding(
+        &self,
+        plugin_id: &str,
+        plugin_version: &str,
+        epoch: u64,
+        binding_epoch: u64,
         context: &runba_launcher_view::LauncherContext,
     ) -> Result<Context, String> {
         use runba_launcher_view::ContextKind as UiKind;
@@ -150,6 +186,7 @@ impl ExplicitResources {
                 .ok_or_else(|| "剪贴板图片缺少暂存句柄".to_owned())?;
             let staged = lock(&self.staged_clipboard)
                 .get(stage_id)
+                .filter(|entry| !entry.pending)
                 .cloned()
                 .ok_or_else(|| "剪贴板图片已过期或已被替换，请重新粘贴".to_owned())?;
             let handle = ResourceHandle {
@@ -168,6 +205,7 @@ impl ExplicitResources {
                 plugin_id: plugin_id.to_owned(),
                 plugin_version: plugin_version.to_owned(),
                 epoch,
+                binding_epoch,
                 source: ExplicitResourceSource::ClipboardImage(staged.bytes),
                 handle: handle.clone(),
             };
@@ -201,6 +239,14 @@ impl ExplicitResources {
             UiKind::Files => (ResourceKind::File, false),
             _ => return Err("当前上下文类型不需要文件资源句柄".to_owned()),
         };
+        // 只信任模型层解析出的来源标记；未标记/拖入/选择路径保守保持 v1 Drop，
+        // 剪贴板显式粘贴路径才标记 Clipboard，其他来源枚举值不在本层猜测。
+        let path_origin = match context.path_origin() {
+            runba_launcher_view::model::LauncherContextOrigin::Clipboard => {
+                ResourceOrigin::Clipboard
+            }
+            runba_launcher_view::model::LauncherContextOrigin::Drop => ResourceOrigin::Drop,
+        };
         let mut records = Vec::with_capacity(paths.len());
         for raw in &paths {
             let path = PathBuf::from(raw);
@@ -231,7 +277,7 @@ impl ExplicitResources {
                 size: u32::try_from(metadata.len())
                     .map_err(|_| "资源大小超过协议字段上限".to_owned())?,
                 sha256: None,
-                origin: ResourceOrigin::Drop,
+                origin: path_origin,
             };
             runba_contracts::validate_resource_handle(&handle)
                 .map_err(|_| "资源元数据不符合 v1 契约".to_owned())?;
@@ -239,6 +285,7 @@ impl ExplicitResources {
                 plugin_id: plugin_id.to_owned(),
                 plugin_version: plugin_version.to_owned(),
                 epoch,
+                binding_epoch,
                 source: ExplicitResourceSource::File(path),
                 handle,
             });
@@ -292,6 +339,55 @@ impl ExplicitResources {
         self.stage_clipboard_image_at(name, mime, bytes, Instant::now(), true)
     }
 
+    /// 为后台粘贴结果准备待接受图片暂存并返回不透明令牌。
+    ///
+    /// 视图令牌核验发生前不能改动当前活动暂存：旧文本/文件结果不得清除仍显示的
+    /// 图片，旧图片结果也不得替换它。待接受条目与活动条目共享数量上限和 TTL，
+    /// 数量满时优先回收最旧的待接受条目，避免新请求挤掉当前上下文依赖的活动图片。
+    pub fn prepare_staged_clipboard_image(
+        &self,
+        name: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        self.insert_staged_clipboard_image(
+            name,
+            mime,
+            bytes,
+            Instant::now(),
+            ClipboardStageWrite::Pending,
+        )
+    }
+
+    /// 把视图已接受上下文中的待接受暂存提升为活动暂存并替换旧活动图片。
+    ///
+    /// 令牌已活动时保持幂等；其他未接受条目保留，因为新请求可能已经并发准备好
+    /// 下一张图片，不能因当前上下文事件误删。返回 false 表示令牌不存在或已过期，
+    /// 调用方应清掉不再对应当前上下文的旧活动暂存。
+    pub fn commit_staged_clipboard_image(&self, stage_token: &str) -> bool {
+        self.commit_staged_clipboard_image_at(stage_token, Instant::now())
+    }
+
+    /// 按注入时间提升待接受暂存；调用方持有活动/待接受状态的一致性判定。
+    fn commit_staged_clipboard_image_at(&self, stage_token: &str, now: Instant) -> bool {
+        let mut staged = lock(&self.staged_clipboard);
+        prune_staged_clipboard(&mut staged, now);
+        let Some(entry) = staged.get_mut(stage_token) else {
+            return false;
+        };
+        entry.pending = false;
+        staged.retain(|key, entry| key == stage_token || entry.pending);
+        true
+    }
+
+    /// 仅清除已对应当前上下文的旧活动暂存，保留后台待接受条目。
+    ///
+    /// 延迟到达的旧上下文清空事件只能回收旧活动图片；直接清空全部会把较晚请求
+    /// 已准备好的新图片一并丢弃，因此隐藏/退出路径才使用 `clear_staged_clipboard`。
+    pub fn clear_active_staged_clipboard(&self) {
+        lock(&self.staged_clipboard).retain(|_, entry| entry.pending);
+    }
+
     /// 暂存实现；单元测试可注入时间验证 TTL，替换模式在同把锁内清空旧暂存。
     fn stage_clipboard_image_at(
         &self,
@@ -300,6 +396,23 @@ impl ExplicitResources {
         bytes: Vec<u8>,
         now: Instant,
         replace: bool,
+    ) -> Result<String, String> {
+        let write = if replace {
+            ClipboardStageWrite::ReplaceActive
+        } else {
+            ClipboardStageWrite::AppendActive
+        };
+        self.insert_staged_clipboard_image(name, mime, bytes, now, write)
+    }
+
+    /// 校验图片元数据并按写入模式登记暂存；所有模式共用同一锁与上限约束。
+    fn insert_staged_clipboard_image(
+        &self,
+        name: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+        now: Instant,
+        write: ClipboardStageWrite,
     ) -> Result<String, String> {
         if bytes.is_empty() {
             return Err("剪贴板图片内容为空".to_owned());
@@ -311,17 +424,15 @@ impl ExplicitResources {
         let name = normalize_clipboard_image_name(name, &mime);
         let id = runba_plugin_host::new_uuid();
         let mut staged = lock(&self.staged_clipboard);
-        if replace {
-            staged.clear();
-        } else {
-            prune_staged_clipboard(&mut staged, now);
-            if staged.len() >= MAX_STAGED_CLIPBOARD_IMAGES
-                && let Some(oldest) = staged
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.created_at)
-                    .map(|(key, _)| key.clone())
-            {
-                staged.remove(&oldest);
+        match write {
+            ClipboardStageWrite::ReplaceActive => staged.clear(),
+            ClipboardStageWrite::AppendActive => {
+                prune_staged_clipboard(&mut staged, now);
+                evict_oldest_staged(&mut staged, false, now);
+            }
+            ClipboardStageWrite::Pending => {
+                prune_staged_clipboard(&mut staged, now);
+                evict_oldest_staged(&mut staged, true, now);
             }
         }
         staged.insert(
@@ -332,21 +443,30 @@ impl ExplicitResources {
                 bytes: Arc::from(bytes),
                 created_at: now,
                 expires_at: now + STAGED_CLIPBOARD_IMAGE_TTL,
+                pending: write == ClipboardStageWrite::Pending,
             },
         );
         Ok(id)
     }
 
-    /// 清除所有尚未签发句柄的剪贴板图片暂存；新的文本/文件粘贴成功或退出时调用。
+    /// 清除所有尚未签发句柄的剪贴板图片暂存（含待接受条目）；隐藏窗口与退出时调用。
     pub fn clear_staged_clipboard(&self) {
         lock(&self.staged_clipboard).clear();
     }
 
-    /// 当前未过期的剪贴板图片暂存数量；验收用于确认替换、过期与退出回收。
+    /// 当前未过期的活动剪贴板图片暂存数量；待接受条目不计入验收可签发数量。
     pub fn staged_clipboard_count(&self) -> usize {
         let mut staged = lock(&self.staged_clipboard);
         prune_staged_clipboard(&mut staged, Instant::now());
-        staged.len()
+        staged.values().filter(|entry| !entry.pending).count()
+    }
+
+    /// 当前未过期的待接受剪贴板图片暂存数量；供乱序与延迟清理回归核对。
+    #[cfg(test)]
+    pub fn pending_staged_clipboard_count(&self) -> usize {
+        let mut staged = lock(&self.staged_clipboard);
+        prune_staged_clipboard(&mut staged, Instant::now());
+        staged.values().filter(|entry| entry.pending).count()
     }
 
     /// 清理已过期剪贴板图片暂存；只影响尚未签发句柄的暂存条目。
@@ -387,6 +507,33 @@ impl ExplicitResources {
             return Err(HostServiceError::new(
                 ErrorCode::PermissionDenied,
                 "资源句柄不属于当前插件或授权代次",
+            ));
+        }
+        if record.plugin_version != plugin_version {
+            return Err(HostServiceError::new(
+                ErrorCode::PermissionDenied,
+                "资源句柄版本与当前插件版本不一致",
+            ));
+        }
+        Ok(record)
+    }
+
+    /// 按绑定代次查找 NSH 显式句柄：纯新增授权后绑定不变仍可读取，失效边界后拒绝。
+    fn lookup_binding(
+        &self,
+        handle_id: &str,
+        plugin_id: &str,
+        plugin_version: &str,
+        binding_epoch: u64,
+    ) -> HostServiceResult<ExplicitResource> {
+        let record = lock(&self.handles)
+            .get(handle_id)
+            .cloned()
+            .ok_or_else(|| HostServiceError::new(ErrorCode::NotFound, "资源句柄不存在或已失效"))?;
+        if record.plugin_id != plugin_id || record.binding_epoch != binding_epoch {
+            return Err(HostServiceError::new(
+                ErrorCode::PermissionDenied,
+                "资源句柄不属于当前插件或实例绑定代次",
             ));
         }
         if record.plugin_version != plugin_version {
@@ -442,6 +589,32 @@ fn validate_display_name(path: &Path) -> Result<String, String> {
 /// 清理过期的剪贴板图片暂存；调用方持有暂存表锁，保证过期判定与移除原子。
 fn prune_staged_clipboard(staged: &mut HashMap<String, StagedClipboardImage>, now: Instant) {
     staged.retain(|_, entry| entry.expires_at > now);
+}
+
+/// 在总数达到上限时移除一条暂存；待接受写入优先移除最旧的待接受条目，
+/// 没有可回收待接受项时才退回最旧条目，保持总内存上限且不挤掉当前活动图片。
+fn evict_oldest_staged(
+    staged: &mut HashMap<String, StagedClipboardImage>,
+    prefer_pending: bool,
+    now: Instant,
+) {
+    if staged.len() < MAX_STAGED_CLIPBOARD_IMAGES {
+        return;
+    }
+    let oldest = staged
+        .iter()
+        .filter(|(_, entry)| !prefer_pending || entry.pending)
+        .min_by_key(|(_, entry)| entry.created_at)
+        .or_else(|| {
+            staged
+                .iter()
+                .filter(|(_, entry)| entry.expires_at > now)
+                .min_by_key(|(_, entry)| entry.created_at)
+        })
+        .map(|(key, _)| key.clone());
+    if let Some(oldest) = oldest {
+        staged.remove(&oldest);
+    }
 }
 
 /// 校验并归一化剪贴板图片 MIME；只接受安全位图类型，拒绝 SVG 等需要解释器的格式。
@@ -505,10 +678,22 @@ fn infer_mime(path: &Path) -> String {
     .to_owned()
 }
 
-/// 校验当前授权快照、版本、代次、冻结 grants、命令级权限与实时权限。
+/// 显式资源授权核对方式：脚本句柄严格匹配公开 epoch；NSH 句柄按绑定代次连续。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceAccess {
+    /// 脚本请求仍按请求冻结的公开授权 epoch 精确核验。
+    ExactEpoch(u64),
+    /// NSH 显式资源核对绑定代次，并确保当前公开 epoch 不倒退到签发前。
+    Continuity {
+        binding_epoch: u64,
+        minimum_epoch: u64,
+    },
+}
+
+/// 校验当前授权快照、版本、代次/绑定连续性、冻结 grants、命令级权限与实时权限。
 ///
 /// 显式资源绕开 P17h 内部资源表，因此在本包装层重做与 P17h `authorize` 同等约束，
-/// 避免因 UI 包装而放大插件权限或接受旧代次句柄。
+/// 避免因 UI 包装而放大插件权限或接受失效句柄。
 #[allow(clippy::too_many_arguments)]
 fn authorize(
     manager: &PluginManager,
@@ -516,16 +701,21 @@ fn authorize(
     plugin_version: &str,
     command_id: &str,
     base: &str,
-    required_epoch: u64,
+    access: ResourceAccess,
     frozen_grants: Option<&[Permission]>,
 ) -> HostServiceResult<AuthorizationSnapshot> {
-    let snapshot = manager.authorization(plugin_id).map_err(|_| {
-        HostServiceError::new(ErrorCode::PermissionDenied, "插件当前未激活或授权不可用")
-    })?;
-    if !snapshot.effective
-        || snapshot.plugin_version != plugin_version
-        || snapshot.epoch != required_epoch
-    {
+    let (snapshot, binding_epoch) =
+        manager.authorization_with_binding(plugin_id).map_err(|_| {
+            HostServiceError::new(ErrorCode::PermissionDenied, "插件当前未激活或授权不可用")
+        })?;
+    let access_matches = match access {
+        ResourceAccess::ExactEpoch(epoch) => snapshot.epoch == epoch,
+        ResourceAccess::Continuity {
+            binding_epoch: expected_binding,
+            minimum_epoch,
+        } => binding_epoch == expected_binding && snapshot.epoch >= minimum_epoch,
+    };
+    if !snapshot.effective || snapshot.plugin_version != plugin_version || !access_matches {
         return Err(HostServiceError::new(
             ErrorCode::PermissionDenied,
             "插件授权状态、版本或代次已变化，请重新解析运行时",
@@ -820,7 +1010,7 @@ impl DesktopHostCalls {
             &descriptor.version,
             request.command_id.as_str(),
             base,
-            record.epoch,
+            ResourceAccess::ExactEpoch(record.epoch),
             Some(context.grants),
         )
         .map_err(host_call_error)?;
@@ -951,17 +1141,17 @@ impl DesktopHostServices {
     ) -> HostServiceResult<(NshInner, ExplicitResource)> {
         let inner = self.inner()?;
         validate_nsh_context(&inner.manager, context)?;
-        let record = self.resources.lookup(
+        let (_, binding_epoch) = inner
+            .manager
+            .authorization_with_binding(&context.plugin_id)
+            .map_err(|_| {
+                HostServiceError::new(ErrorCode::PermissionDenied, "插件当前未激活或授权不可用")
+            })?;
+        let record = self.resources.lookup_binding(
             handle_id,
             &context.plugin_id,
             &context.plugin_version,
-            inner
-                .manager
-                .authorization(&context.plugin_id)
-                .map_err(|_| {
-                    HostServiceError::new(ErrorCode::PermissionDenied, "插件当前未激活或授权不可用")
-                })?
-                .epoch,
+            binding_epoch,
         )?;
         authorize(
             &inner.manager,
@@ -969,7 +1159,10 @@ impl DesktopHostServices {
             &context.plugin_version,
             &context.command_id,
             "files.open",
-            record.epoch,
+            ResourceAccess::Continuity {
+                binding_epoch: record.binding_epoch,
+                minimum_epoch: record.epoch,
+            },
             None,
         )?;
         Ok((inner, record))
@@ -984,17 +1177,17 @@ impl DesktopHostServices {
     ) -> HostServiceResult<()> {
         let inner = self.inner()?;
         validate_nsh_context(&inner.manager, context)?;
-        let snapshot = inner
+        let (_, binding_epoch) = inner
             .manager
-            .authorization(&context.plugin_id)
+            .authorization_with_binding(&context.plugin_id)
             .map_err(|_| {
                 HostServiceError::new(ErrorCode::PermissionDenied, "插件当前未激活或授权不可用")
             })?;
-        let record = self.resources.lookup(
+        let record = self.resources.lookup_binding(
             handle_id,
             &context.plugin_id,
             &context.plugin_version,
-            snapshot.epoch,
+            binding_epoch,
         )?;
         authorize(
             &inner.manager,
@@ -1002,7 +1195,10 @@ impl DesktopHostServices {
             &context.plugin_version,
             &context.command_id,
             "clipboard.write",
-            record.epoch,
+            ResourceAccess::Continuity {
+                binding_epoch: record.binding_epoch,
+                minimum_epoch: record.epoch,
+            },
             None,
         )?;
         if record.handle.kind != ResourceKind::Image {
@@ -1286,11 +1482,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use runba_launcher_view::LauncherContext;
+    use runba_launcher_view::model::LauncherContextOrigin;
+    use runba_launcher_view::{ContextKind as UiContextKind, LauncherContext};
 
     /// 构造不与真实插件绑定的测试插件元数据。
     const PLUGIN_ID: &str = "dev.runba.p25c2.test";
     const PLUGIN_VERSION: &str = "1.0.0";
+
+    /// 按给定身份查询显式句柄；成功时 panic 以替代未实现 Debug 的记录类型。
+    fn lookup_error(
+        resources: &ExplicitResources,
+        handle_id: &str,
+        plugin_id: &str,
+        plugin_version: &str,
+        epoch: u64,
+    ) -> HostServiceError {
+        match resources.lookup(handle_id, plugin_id, plugin_version, epoch) {
+            Err(error) => error,
+            Ok(_) => panic!("错误插件/版本/代次或已撤销句柄不得被读取"),
+        }
+    }
 
     /// 暂存剪贴板图片在选中动作时签发来源为 clipboard 的图片句柄，内存读取遵守偏移、
     /// 截断与图片上限，且文本读取被拒绝；清空暂存不影响已签发句柄。
@@ -1437,12 +1648,92 @@ mod tests {
         assert_eq!(resources.len(), 0);
     }
 
+    /// 待接受图片不计入活动暂存且不可签发；提交只替换活动条目并保留其他待接受
+    /// 条目，清活动保留待接受项，整体清空/过期回收全部。
+    #[test]
+    fn pending_clipboard_image_requires_commit_without_disturbing_other_stages() {
+        let resources = ExplicitResources::new();
+        let active_token = resources
+            .stage_clipboard_image("active.png", "image/png", vec![1, 2])
+            .expect("活动图片");
+        let pending_token = resources
+            .prepare_staged_clipboard_image("pending.png", "image/png", vec![3, 4])
+            .expect("待接受图片");
+        assert_eq!(resources.staged_clipboard_count(), 1);
+        assert_eq!(resources.pending_staged_clipboard_count(), 1);
+        assert!(
+            resources
+                .issue_launcher_context(
+                    PLUGIN_ID,
+                    PLUGIN_VERSION,
+                    1,
+                    &LauncherContext::image_handle(pending_token.clone(), None)
+                )
+                .is_err(),
+            "待接受令牌在提交前不得签发"
+        );
+        assert!(
+            resources
+                .issue_launcher_context(
+                    PLUGIN_ID,
+                    PLUGIN_VERSION,
+                    1,
+                    &LauncherContext::image_handle(active_token.clone(), None)
+                )
+                .is_ok()
+        );
+
+        let other_pending = resources
+            .prepare_staged_clipboard_image("other.png", "image/png", vec![5, 6])
+            .expect("另一待接受图片");
+        assert!(resources.commit_staged_clipboard_image(&pending_token));
+        assert_eq!(resources.staged_clipboard_count(), 1);
+        assert_eq!(resources.pending_staged_clipboard_count(), 1);
+        assert!(
+            resources
+                .issue_launcher_context(
+                    PLUGIN_ID,
+                    PLUGIN_VERSION,
+                    1,
+                    &LauncherContext::image_handle(active_token, None)
+                )
+                .is_err(),
+            "提交新活动图片后旧活动令牌失效"
+        );
+        assert!(
+            resources.commit_staged_clipboard_image(&pending_token),
+            "已活动令牌提交保持幂等"
+        );
+        assert_eq!(resources.pending_staged_clipboard_count(), 1);
+        assert!(
+            resources
+                .issue_launcher_context(
+                    PLUGIN_ID,
+                    PLUGIN_VERSION,
+                    1,
+                    &LauncherContext::image_handle(other_pending.clone(), None)
+                )
+                .is_err(),
+            "提交当前图片不得提升其他待接受条目"
+        );
+
+        resources.clear_active_staged_clipboard();
+        assert_eq!(resources.staged_clipboard_count(), 0);
+        assert_eq!(resources.pending_staged_clipboard_count(), 1);
+        assert!(resources.commit_staged_clipboard_image(&other_pending));
+        assert_eq!(resources.staged_clipboard_count(), 1);
+        resources.clear_staged_clipboard();
+        assert_eq!(resources.staged_clipboard_count(), 0);
+        assert_eq!(resources.pending_staged_clipboard_count(), 0);
+    }
+
     /// 文件上下文仍按路径签发并绑定插件/代次；非法路径与符号链接在登记前拒绝。
     #[test]
     fn file_context_contract_is_unchanged() {
         let resources = ExplicitResources::new();
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let ui = LauncherContext::from_paths(std::slice::from_ref(&path)).expect("文件上下文");
+        assert_eq!(ui.path_origin(), LauncherContextOrigin::Drop);
         let context = resources
             .issue_launcher_context(PLUGIN_ID, PLUGIN_VERSION, 3, &ui)
             .expect("签发文件句柄");
@@ -1460,5 +1751,601 @@ mod tests {
         assert_eq!(epoch_error.code, ErrorCode::PermissionDenied);
         resources.clear();
         assert_eq!(resources.len(), 0);
+    }
+
+    /// 剪贴板单文件/多文件按路径签发 v1 句柄，来源为 clipboard，名称/顺序/读取
+    /// 与拖入一致，并继续绑定插件/版本/授权代次；错误身份不得读取句柄。
+    #[test]
+    fn clipboard_file_and_multi_file_handles_keep_v1_contract_and_permissions() {
+        let resources = ExplicitResources::new();
+        let first = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let second = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+        let single_ui = LauncherContext::from_clipboard_paths(std::slice::from_ref(&first))
+            .expect("剪贴板单文件上下文");
+        assert_eq!(single_ui.kind, UiContextKind::File);
+        assert_eq!(single_ui.label, "Cargo.toml");
+        assert_eq!(single_ui.path_origin(), LauncherContextOrigin::Clipboard);
+        assert_eq!(
+            single_ui.origin_paths,
+            vec![first.to_string_lossy().to_string()]
+        );
+        let single = resources
+            .issue_launcher_context(PLUGIN_ID, PLUGIN_VERSION, 7, &single_ui)
+            .expect("签发剪贴板文件句柄");
+        assert_eq!(single.kind, ContextKind::File);
+        let handle = single.handle.expect("单文件句柄");
+        assert_eq!(handle.kind, ResourceKind::File);
+        assert_eq!(handle.origin, ResourceOrigin::Clipboard);
+        assert_eq!(handle.name, "Cargo.toml");
+        runba_contracts::validate_resource_handle(&handle).expect("句柄保持 v1 契约");
+        let record = resources
+            .lookup(handle.id.as_str(), PLUGIN_ID, PLUGIN_VERSION, 7)
+            .expect("授权身份可查找句柄");
+        assert!(!record.read_text(Some(64)).expect("读取文本").0.is_empty());
+        for (plugin, version, epoch) in [
+            ("dev.runba.other", PLUGIN_VERSION, 7),
+            (PLUGIN_ID, "9.9.9", 7),
+            (PLUGIN_ID, PLUGIN_VERSION, 8),
+        ] {
+            let error = lookup_error(&resources, handle.id.as_str(), plugin, version, epoch);
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+        }
+
+        let multi_ui = LauncherContext::from_clipboard_paths(&[first.clone(), second.clone()])
+            .expect("剪贴板多文件上下文");
+        assert_eq!(multi_ui.kind, UiContextKind::Files);
+        assert_eq!(multi_ui.label, "Cargo.toml 等 2 个文件");
+        assert_eq!(multi_ui.path_origin(), LauncherContextOrigin::Clipboard);
+        let multi = resources
+            .issue_launcher_context(PLUGIN_ID, PLUGIN_VERSION, 7, &multi_ui)
+            .expect("签发多文件句柄");
+        assert_eq!(multi.kind, ContextKind::Files);
+        assert!(multi.handle.is_none());
+        let handles = multi.handles.expect("多文件句柄列表");
+        assert_eq!(handles.len(), 2);
+        assert_eq!(handles[0].name, "Cargo.toml");
+        assert_eq!(handles[1].name, "lib.rs");
+        for handle in &handles {
+            assert_eq!(handle.kind, ResourceKind::File);
+            assert_eq!(handle.origin, ResourceOrigin::Clipboard);
+            runba_contracts::validate_resource_handle(handle).expect("多文件句柄保持 v1 契约");
+            let record = resources
+                .lookup(handle.id.as_str(), PLUGIN_ID, PLUGIN_VERSION, 7)
+                .expect("多文件句柄可按授权身份查找");
+            assert!(!record.read_text(Some(64)).expect("读取文本").0.is_empty());
+        }
+
+        resources.revoke_plugin(PLUGIN_ID);
+        assert_eq!(resources.len(), 0, "撤销插件必须回收全部剪贴板文件句柄");
+        assert_eq!(
+            lookup_error(&resources, handle.id.as_str(), PLUGIN_ID, PLUGIN_VERSION, 7).code,
+            ErrorCode::NotFound
+        );
+    }
+
+    /// 剪贴板中的单张图片文件走路径签发但保留 Image 类型与 clipboard 来源；
+    /// 拖入/选择的同一路径仍为 Drop，证明来源由显式上下文标记而非路径推断。
+    #[test]
+    fn clipboard_image_file_uses_clipboard_origin_while_drag_stays_drop() {
+        let resources = ExplicitResources::new();
+        let image_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../launcher-view/assets/icons/calculator.png");
+        assert!(image_path.is_file(), "需要仓库内图片样例");
+        let clipboard_ui = LauncherContext::from_clipboard_paths(std::slice::from_ref(&image_path))
+            .expect("剪贴板图片文件上下文");
+        assert_eq!(clipboard_ui.kind, UiContextKind::Image);
+        assert_eq!(clipboard_ui.path_origin(), LauncherContextOrigin::Clipboard);
+        let clipboard = resources
+            .issue_launcher_context(PLUGIN_ID, PLUGIN_VERSION, 9, &clipboard_ui)
+            .expect("签发剪贴板图片文件");
+        let clipboard_handle = clipboard.handle.expect("图片句柄");
+        assert_eq!(clipboard_handle.kind, ResourceKind::Image);
+        assert_eq!(clipboard_handle.origin, ResourceOrigin::Clipboard);
+        assert_eq!(clipboard_handle.name, "calculator.png");
+        let record = resources
+            .lookup(clipboard_handle.id.as_str(), PLUGIN_ID, PLUGIN_VERSION, 9)
+            .expect("查找图片句柄");
+        assert_eq!(
+            &record.read_image_bytes().expect("读取图片")[..4],
+            &[137, 80, 78, 71]
+        );
+
+        let drag_ui = LauncherContext::from_paths(std::slice::from_ref(&image_path))
+            .expect("拖入图片文件上下文");
+        assert_eq!(drag_ui.kind, UiContextKind::Image);
+        assert_eq!(drag_ui.path_origin(), LauncherContextOrigin::Drop);
+        let drag = resources
+            .issue_launcher_context(PLUGIN_ID, PLUGIN_VERSION, 9, &drag_ui)
+            .expect("签发拖入图片文件");
+        assert_eq!(
+            drag.handle.expect("拖入图片句柄").origin,
+            ResourceOrigin::Drop
+        );
+    }
+
+    /// 剪贴板多文件签发是原子的：任一文件路径失效时不登记任何句柄，便于 UI
+    /// 取消/失败反馈后重试且不遗留半授予资源；空路径与错误上下文也不得产生句柄。
+    #[test]
+    fn failed_clipboard_file_issue_registers_no_partial_handles() {
+        let resources = ExplicitResources::new();
+        let valid = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let missing =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/definitely-missing-p25c6.txt");
+        let ui =
+            LauncherContext::from_clipboard_paths(&[valid, missing]).expect("剪贴板多文件上下文");
+        assert_eq!(ui.kind, UiContextKind::Files);
+        assert_eq!(ui.path_origin(), LauncherContextOrigin::Clipboard);
+        assert!(
+            resources
+                .issue_launcher_context(PLUGIN_ID, PLUGIN_VERSION, 11, &ui)
+                .is_err(),
+            "含缺失路径的剪贴板文件列表必须整体拒绝"
+        );
+        assert_eq!(resources.len(), 0, "失败签发不得登记部分句柄");
+        let error = resources
+            .issue_launcher_context(
+                PLUGIN_ID,
+                PLUGIN_VERSION,
+                11,
+                &LauncherContext::from_text("not a file context"),
+            )
+            .expect_err("非路径上下文不得签发文件句柄");
+        assert!(error.contains("不需要文件资源句柄"));
+        assert_eq!(resources.len(), 0);
+    }
+
+    /// 显式句柄的撤销/清理彼此隔离：仅清理目标插件的句柄，clear 清空全部并阻止复用。
+    #[test]
+    fn revoke_and_clear_cancel_clipboard_file_handles_without_leaking_other_plugins() {
+        let resources = ExplicitResources::new();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let ui = LauncherContext::from_clipboard_paths(std::slice::from_ref(&path))
+            .expect("剪贴板文件上下文");
+        let first = resources
+            .issue_launcher_context(PLUGIN_ID, PLUGIN_VERSION, 12, &ui)
+            .expect("签发第一插件句柄");
+        let other_id = "dev.runba.p25c6.other";
+        let other = resources
+            .issue_launcher_context(other_id, PLUGIN_VERSION, 12, &ui)
+            .expect("签发第二插件句柄");
+        let first_handle = first.handle.expect("第一句柄");
+        let other_handle = other.handle.expect("第二句柄");
+        assert_eq!(resources.len(), 2);
+        resources.revoke_plugin(PLUGIN_ID);
+        assert_eq!(resources.len(), 1);
+        assert_eq!(
+            lookup_error(
+                &resources,
+                first_handle.id.as_str(),
+                PLUGIN_ID,
+                PLUGIN_VERSION,
+                12
+            )
+            .code,
+            ErrorCode::NotFound
+        );
+        assert!(
+            resources
+                .lookup(other_handle.id.as_str(), other_id, PLUGIN_VERSION, 12)
+                .is_ok(),
+            "撤销其他插件不得误删本插件句柄"
+        );
+        resources.clear();
+        assert_eq!(resources.len(), 0);
+        assert_eq!(
+            lookup_error(
+                &resources,
+                other_handle.id.as_str(),
+                other_id,
+                PLUGIN_VERSION,
+                12
+            )
+            .code,
+            ErrorCode::NotFound
+        );
+    }
+
+    /// 单次图片写入记录：名称、MIME、字节与敏感标记。
+    type RecordingImageWrite = (String, String, Vec<u8>, bool);
+
+    /// 测试用图片剪贴板后端：只记录写入的图片元数据/字节，不触碰真实系统剪贴板。
+    #[derive(Default)]
+    struct RecordingImageClipboard {
+        writes: Mutex<Vec<RecordingImageWrite>>,
+    }
+
+    impl ClipboardBackend for RecordingImageClipboard {
+        /// 记录宿主经显式图片句柄解析后的真实写入调用。
+        fn write_image(
+            &self,
+            _context: &HostAccessContext,
+            image: &ClipboardImage,
+            sensitive: bool,
+        ) -> HostServiceResult<()> {
+            self.writes.lock().unwrap().push((
+                image.name.clone(),
+                image.mime.clone(),
+                image.bytes.clone(),
+                sensitive,
+            ));
+            Ok(())
+        }
+    }
+
+    /// 构造最小合法 NSH 包；入口复用 P13 夹具编译 JS，覆盖文件与图片上下文。
+    fn resource_package(plugin_id: &str, version: &str, permissions: &[&str]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": plugin_id,
+            "name": "P25p5 资源面板",
+            "version": version,
+            "description": "P25p5 explicit resource continuity fixture",
+            "author": "Runba Test",
+            "license": "MIT",
+            "apiVersion": 1,
+            "minHostVersion": "1.0.0",
+            "platforms": ["windows", "macos", "linux"],
+            "runtime": "nsh",
+            "entry": "dist/main.js",
+            "commands": [{
+                "id": "panel",
+                "title": "资源面板",
+                "accepts": ["empty", "text", "json", "file", "image"],
+                "mode": "view",
+                "permissions": permissions
+            }],
+            "permissions": permissions
+        });
+        let source = include_str!("../../../nsh-runtime/fixtures/p13-plugin/dist/main.js");
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("plugin.json", options).expect("写入清单");
+        writer
+            .write_all(&serde_json::to_vec(&manifest).expect("编码清单"))
+            .expect("写入清单内容");
+        writer
+            .start_file("dist/main.js", options)
+            .expect("写入入口");
+        writer.write_all(source.as_bytes()).expect("写入入口源码");
+        writer.finish().expect("完成包").into_inner()
+    }
+
+    /// 构造与真实 NSH 会话关联的 v1 HostCall 载荷。
+    fn resource_call_payload(
+        session: &runba_nsh_runtime::NshSession,
+        seq: u32,
+        method: &str,
+        args: Value,
+    ) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "type": "host-call",
+            "callId": format!("4c000000-0000-4000-8000-{seq:012}"),
+            "requestId": session.request.request_id.as_str(),
+            "instanceId": session.request.instance_id.as_str(),
+            "generation": session.request.generation,
+            "method": method,
+            "args": args
+        })
+    }
+
+    /// 从真实 NSH 会话与描述符构造显式资源服务上下文。
+    fn resource_host_context(
+        descriptor: &runba_plugin_manager::RuntimeDescriptor,
+        session: &runba_nsh_runtime::NshSession,
+    ) -> HostServiceContext {
+        HostServiceContext {
+            plugin_id: descriptor.plugin_id.clone(),
+            plugin_version: descriptor.version.clone(),
+            command_id: session.request.command_id.as_str().to_owned(),
+            request_id: session.request.request_id.as_str().to_owned(),
+            instance_id: session.request.instance_id.as_str().to_owned(),
+            generation: session.request.generation,
+            data_dir: descriptor.data_dir.clone(),
+            settings_namespace: descriptor.settings_namespace.clone(),
+            storage_namespace: descriptor.storage_namespace.clone(),
+            dark: false,
+        }
+    }
+
+    /// 真实 PluginHostEngine + DesktopHostServices 多层回归：文件/图片句柄在
+    /// 纯新增授权后保持可用，并在撤销重授、禁用重启、版本切换后全部拒绝。
+    #[test]
+    fn nsh_explicit_file_and_image_handles_continue_across_pure_grant_and_expire() {
+        use runba_infrastructure::IsolatedWorkspace;
+        use runba_nsh_runtime::NshLaunch;
+        use runba_plugin_host::{HostServiceBindings, PluginHostConfig, PluginHostEngine};
+
+        let workspace = IsolatedWorkspace::create("p25p5-resources").expect("创建隔离工作区");
+        let root = workspace.root().join("isolated");
+        let plugin_id = "dev.runba.p25p5.resources";
+        let permissions = ["storage", "clipboard.write", "clipboard.read", "files.open"];
+        let package_path = workspace.root().join("resource-v1.runba");
+        fs::write(
+            &package_path,
+            resource_package(plugin_id, "1.0.0", &permissions),
+        )
+        .expect("写入 v1 包");
+
+        let clipboard = Arc::new(RecordingImageClipboard::default());
+        let resources = Arc::new(ExplicitResources::new());
+        let nsh_services = Arc::new(DesktopHostServices::new(
+            resources.clone(),
+            clipboard.clone(),
+        ));
+        let bindings = HostServiceBindings::default().with_clipboard(clipboard.clone());
+        let config = PluginHostConfig {
+            host_services: nsh_services.clone(),
+            ..PluginHostConfig::default()
+        };
+        let engine = PluginHostEngine::open_isolated_with_bindings(&root, config, bindings)
+            .expect("打开真实隔离引擎");
+        nsh_services.attach(engine.host_service_stack(), engine.manager().clone());
+        let report = engine.preflight(&package_path).expect("预检 v1");
+        engine
+            .confirm(&report.preflight_id, report.required_approval)
+            .expect("确认安装 v1");
+        let descriptor = engine
+            .resolve_descriptor(plugin_id)
+            .expect("解析 v1 描述符");
+        let (snapshot_before, binding_before) = engine
+            .manager()
+            .authorization_with_binding(plugin_id)
+            .expect("初始授权与绑定");
+        assert!(!snapshot_before.has_permission("files.open"));
+
+        let file_path = workspace.root().join("p25p5-resource.txt");
+        fs::write(&file_path, b"p25p5-file-content").expect("写入资源文件");
+        let file_ui =
+            LauncherContext::from_paths(std::slice::from_ref(&file_path)).expect("文件上下文");
+        let file_context = resources
+            .issue_launcher_context_with_binding(
+                plugin_id,
+                &descriptor.version,
+                snapshot_before.epoch,
+                binding_before,
+                &file_ui,
+            )
+            .expect("签发文件句柄");
+        let file_handle = file_context.handle.clone().expect("文件句柄");
+
+        let image_token = resources
+            .stage_clipboard_image("pixel.png", "image/png", vec![137, 80, 78, 71])
+            .expect("暂存测试图片");
+        let image_ui = LauncherContext::image_handle(image_token, Some("pixel.png"));
+        let image_context = resources
+            .issue_launcher_context_with_binding(
+                plugin_id,
+                &descriptor.version,
+                snapshot_before.epoch,
+                binding_before,
+                &image_ui,
+            )
+            .expect("签发图片句柄");
+        let image_handle = image_context.handle.clone().expect("图片句柄");
+        assert_eq!(resources.len(), 2);
+
+        let launch = |context: Context| NshLaunch {
+            command_id: "panel".to_owned(),
+            context,
+            locale: None,
+            timeout_ms: None,
+        };
+        let file_session = engine
+            .nsh_runtime()
+            .open_instance(&descriptor, &launch(file_context.clone()))
+            .expect("带文件上下文打开 NSH 面板");
+        let image_session = engine
+            .nsh_runtime()
+            .open_instance(&descriptor, &launch(image_context.clone()))
+            .expect("带图片上下文打开 NSH 面板");
+        let denied = engine.nsh_runtime().dispatch_host_call(
+            &file_session.token.instance_id,
+            resource_call_payload(
+                &file_session,
+                1,
+                "files.readText",
+                json!({"handleId": file_handle.id.as_str(), "maxBytes": 4096}),
+            ),
+        );
+        assert_eq!(denied.status, runba_contracts::HostCallResultStatus::Error);
+        assert_eq!(
+            denied.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::PermissionDenied)
+        );
+
+        // 两个纯新增授权只推进公开 epoch，绑定代次保持不变。
+        let granted_files = engine
+            .manager()
+            .grant_permission(plugin_id, "files.open")
+            .expect("授予 files.open");
+        let granted_read = engine
+            .manager()
+            .grant_permission(plugin_id, "clipboard.read")
+            .expect("授予 clipboard.read");
+        let (snapshot_after, binding_after) = engine
+            .manager()
+            .authorization_with_binding(plugin_id)
+            .expect("授权后绑定");
+        assert!(granted_files.epoch > snapshot_before.epoch);
+        assert!(granted_read.epoch > granted_files.epoch);
+        assert_eq!(binding_after, binding_before);
+        assert_eq!(snapshot_after.epoch, granted_read.epoch);
+
+        let read = engine.nsh_runtime().dispatch_host_call(
+            &file_session.token.instance_id,
+            resource_call_payload(
+                &file_session,
+                2,
+                "files.readText",
+                json!({"handleId": file_handle.id.as_str(), "maxBytes": 4096}),
+            ),
+        );
+        assert_eq!(read.status, runba_contracts::HostCallResultStatus::Ok);
+        assert_eq!(
+            read.result.as_ref().and_then(|value| value.get("text")),
+            Some(&json!("p25p5-file-content"))
+        );
+        let written = engine.nsh_runtime().dispatch_host_call(
+            &image_session.token.instance_id,
+            resource_call_payload(
+                &image_session,
+                3,
+                "clipboard.writeImage",
+                json!({"handleId": image_handle.id.as_str(), "sensitive": true}),
+            ),
+        );
+        assert_eq!(written.status, runba_contracts::HostCallResultStatus::Ok);
+        assert_eq!(
+            clipboard.writes.lock().unwrap().last().cloned(),
+            Some((
+                "pixel.png".to_owned(),
+                "image/png".to_owned(),
+                vec![137, 80, 78, 71],
+                true
+            ))
+        );
+        assert_eq!(
+            engine
+                .manager()
+                .authorization_with_binding(plugin_id)
+                .unwrap()
+                .1,
+            binding_before
+        );
+
+        // 撤销后旧句柄立即因绑定变化被拒绝，即使当前面板仍由服务层直接调用。
+        let file_host_ctx = resource_host_context(&descriptor, &file_session);
+        let image_host_ctx = resource_host_context(&descriptor, &image_session);
+        engine
+            .manager()
+            .revoke_permission(plugin_id, "files.open")
+            .expect("撤销 files.open");
+        let file_error = nsh_services
+            .files_read_text(&file_host_ctx, file_handle.id.as_str(), None)
+            .expect_err("撤销后旧文件句柄必须拒绝");
+        assert_eq!(file_error.code, ErrorCode::PermissionDenied);
+        let image_error = nsh_services
+            .clipboard_write_image(&image_host_ctx, image_handle.id.as_str(), false)
+            .expect_err("撤销后无关授权变更也不得放行旧图片句柄");
+        assert_eq!(image_error.code, ErrorCode::PermissionDenied);
+
+        // 撤销后重新授予：绑定再次推进，旧句柄仍拒绝；新签发句柄可用。
+        engine
+            .manager()
+            .grant_permission(plugin_id, "files.open")
+            .expect("重新授予 files.open");
+        let regrant_error = nsh_services
+            .files_read_text(&file_host_ctx, file_handle.id.as_str(), None)
+            .expect_err("撤销重授后旧文件句柄不得复活");
+        assert_eq!(regrant_error.code, ErrorCode::PermissionDenied);
+        let (regrant_snapshot, regrant_binding) = engine
+            .manager()
+            .authorization_with_binding(plugin_id)
+            .expect("重授后绑定");
+        let new_file_context = resources
+            .issue_launcher_context_with_binding(
+                plugin_id,
+                &descriptor.version,
+                regrant_snapshot.epoch,
+                regrant_binding,
+                &file_ui,
+            )
+            .expect("重授后签发新文件句柄");
+        let new_file_handle = new_file_context.handle.clone().expect("新文件句柄");
+        let new_read = nsh_services
+            .files_read_text(&file_host_ctx, new_file_handle.id.as_str(), None)
+            .expect("当前绑定新句柄可读");
+        assert_eq!(new_read.text, "p25p5-file-content");
+
+        // 禁用再启用推进绑定并清理运行时权限：旧句柄不能复活。
+        engine
+            .manager()
+            .disable_plugin(plugin_id)
+            .expect("禁用插件");
+        let disabled_error = nsh_services
+            .files_read_text(&file_host_ctx, new_file_handle.id.as_str(), None)
+            .expect_err("禁用后旧句柄必须拒绝");
+        assert_eq!(disabled_error.code, ErrorCode::PermissionDenied);
+        engine
+            .manager()
+            .enable_plugin(plugin_id)
+            .expect("重新启用插件");
+        engine
+            .manager()
+            .grant_permission(plugin_id, "files.open")
+            .expect("启用后授予 files.open");
+        let (enabled_snapshot, enabled_binding) = engine
+            .manager()
+            .authorization_with_binding(plugin_id)
+            .expect("启用后绑定");
+        let enabled_context = resources
+            .issue_launcher_context_with_binding(
+                plugin_id,
+                &descriptor.version,
+                enabled_snapshot.epoch,
+                enabled_binding,
+                &file_ui,
+            )
+            .expect("启用后签发文件句柄");
+        let enabled_handle = enabled_context.handle.clone().expect("启用后句柄");
+        let enabled_read = nsh_services
+            .files_read_text(&file_host_ctx, enabled_handle.id.as_str(), None)
+            .expect("启用后当前绑定新句柄可读");
+        assert_eq!(enabled_read.text, "p25p5-file-content");
+
+        // 版本切换后旧 v1 文件/图片句柄全部拒绝，v2 新句柄按当前绑定恢复。
+        let package_v2 = workspace.root().join("resource-v2.runba");
+        fs::write(
+            &package_v2,
+            resource_package(plugin_id, "2.0.0", &permissions),
+        )
+        .expect("写入 v2 包");
+        let report_v2 = engine.preflight(&package_v2).expect("预检 v2");
+        engine
+            .confirm(&report_v2.preflight_id, report_v2.required_approval)
+            .expect("升级 v2");
+        let version_error = nsh_services
+            .files_read_text(&file_host_ctx, enabled_handle.id.as_str(), None)
+            .expect_err("版本切换后旧文件句柄必须拒绝");
+        assert_eq!(version_error.code, ErrorCode::PermissionDenied);
+        let version_image_error = nsh_services
+            .clipboard_write_image(&image_host_ctx, image_handle.id.as_str(), false)
+            .expect_err("版本切换后旧图片句柄必须拒绝");
+        assert_eq!(version_image_error.code, ErrorCode::PermissionDenied);
+        engine
+            .manager()
+            .grant_permission(plugin_id, "files.open")
+            .expect("v2 授予 files.open");
+        let (v2_snapshot, v2_binding) = engine
+            .manager()
+            .authorization_with_binding(plugin_id)
+            .expect("v2 绑定");
+        let descriptor_v2 = engine
+            .resolve_descriptor(plugin_id)
+            .expect("解析 v2 描述符");
+        let v2_context = resources
+            .issue_launcher_context_with_binding(
+                plugin_id,
+                &descriptor_v2.version,
+                v2_snapshot.epoch,
+                v2_binding,
+                &file_ui,
+            )
+            .expect("v2 签发文件句柄");
+        let v2_handle = v2_context.handle.clone().expect("v2 句柄");
+        let v2_session = engine
+            .nsh_runtime()
+            .open_instance(&descriptor_v2, &NshLaunch::empty("panel"))
+            .expect("打开 v2 面板");
+        let v2_host_ctx = resource_host_context(&descriptor_v2, &v2_session);
+        let v2_read = nsh_services
+            .files_read_text(&v2_host_ctx, v2_handle.id.as_str(), None)
+            .expect("v2 当前绑定新句柄可读");
+        assert_eq!(v2_read.text, "p25p5-file-content");
     }
 }

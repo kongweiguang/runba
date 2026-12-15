@@ -228,6 +228,7 @@ struct FakePaste {
     available: AtomicBool,
     fail: AtomicBool,
     calls: AtomicUsize,
+    cancelled: AtomicUsize,
 }
 
 impl FakePaste {
@@ -250,6 +251,11 @@ impl FakePaste {
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    /// 返回撤权/退出触发取消未完成交接的次数。
+    fn cancelled(&self) -> usize {
+        self.cancelled.load(Ordering::SeqCst)
+    }
 }
 
 impl ClipboardAutoPasteBackend for FakePaste {
@@ -266,6 +272,11 @@ impl ClipboardAutoPasteBackend for FakePaste {
         } else {
             Ok(())
         }
+    }
+
+    /// 记录取消调用，验证撤权/退出会收尾等待中的主线程交接。
+    fn cancel_pending(&self) {
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1671,6 +1682,10 @@ fn clipboard_history_revoke_disable_uninstall_stop_source() {
         .expect("撤销 clipboard.watch");
     assert!(!rig.source.started());
     assert!(rig.source.stops() >= 1);
+    assert!(
+        rig.paste.cancelled() >= 1,
+        "撤销 clipboard.watch 必须取消未完成的自动粘贴交接"
+    );
     let stale = call_history(&engine, &session, &mut seq, "status", json!({}));
     assert_eq!(stale.status, HostCallResultStatus::Error);
     assert_eq!(
@@ -1744,7 +1759,12 @@ fn clipboard_history_revoke_disable_uninstall_stop_source() {
     assert!(!rig.source.started());
     let stale = call_history(&engine, &session, &mut seq, "status", json!({}));
     assert_eq!(stale.status, HostCallResultStatus::Error);
+    let cancelled_before_shutdown = rig.paste.cancelled();
     let cleanup = engine.shutdown();
+    assert!(
+        rig.paste.cancelled() > cancelled_before_shutdown,
+        "引擎退出清理必须取消未完成的自动粘贴交接"
+    );
     assert!(cleanup.is_clean());
 }
 

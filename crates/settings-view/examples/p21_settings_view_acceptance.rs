@@ -1358,7 +1358,16 @@ async fn run_all(
         "plugins_developer_mode_toggle_clicked",
         dev_state.plugins.developer_mode
             && main.env.host.applied().plugins.developer_mode
-            && cx.update(|app| main.view.read(app).plugins()[0].permissions.len()) == 2,
+            && cx.update(|app| {
+                let view = main.view.read(app);
+                let plugin = &view.plugins()[0];
+                plugin.permissions.len() == 2
+                    && plugin.runtime == "nsh"
+                    && plugin
+                        .commands
+                        .iter()
+                        .any(|command| command.command_id == "open")
+            }),
         format!("developer_mode={}", dev_state.plugins.developer_mode),
     );
     dismiss_notice(cx, &main).await?;

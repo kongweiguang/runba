@@ -761,6 +761,29 @@ fn brand_menu_item_point(
     None
 }
 
+/// 按动作定位品牌菜单项索引，避免新增菜单项后依赖旧位置误触其他动作。
+fn brand_menu_action_index(
+    entries: &[MenuEntryView<BrandMenuAction>],
+    action: BrandMenuAction,
+) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| entry.action == action && entry.enabled)
+}
+
+/// 按动作计算品牌菜单项点击点，与按位置定位共用同一真实渲染几何。
+///
+/// 固定/取消固定与隐藏等动作在菜单中位置可能随产品迭代改变；用动作查找索引
+/// 再计算坐标，既不绕过真实鼠标路径，也不会在菜单新增项后点错动作。
+fn brand_menu_action_point(
+    width: f32,
+    entries: &[MenuEntryView<BrandMenuAction>],
+    action: BrandMenuAction,
+) -> Option<(f32, f32)> {
+    let index = brand_menu_action_index(entries, action)?;
+    brand_menu_item_point(width, entries, index)
+}
+
 /// 当前项操作菜单第 `index` 项的点击点，按渲染常量（内距 6、标签 24、项高 33）计算。
 fn action_menu_item_point(menu: &ActionMenuState, index: usize) -> (f32, f32) {
     let placement = menu.placement;
@@ -1554,21 +1577,59 @@ async fn run_all(
             .iter()
             .map(|entry| entry.label.clone())
             .collect();
+        let brand_actions: Vec<BrandMenuAction> =
+            brand_entries.iter().map(|entry| entry.action).collect();
+        let pin_entry = brand_entries
+            .iter()
+            .find(|entry| entry.action == BrandMenuAction::ToggleWindowPin);
+        let hide_entry = brand_entries
+            .iter()
+            .find(|entry| entry.action == BrandMenuAction::Hide);
+        let quit_entry = brand_entries
+            .iter()
+            .find(|entry| entry.action == BrandMenuAction::Quit);
+        let six_entry_semantics = brand_entries.iter().all(|entry| entry.enabled)
+            && pin_entry.is_some_and(|entry| {
+                entry.label == "固定窗口"
+                    && entry.shortcut.is_none()
+                    && !entry.dot
+                    && !entry.danger
+                    && !entry.separator_before
+            })
+            && hide_entry.is_some_and(|entry| {
+                entry.label == "隐藏窗口"
+                    && entry.shortcut.as_deref() == Some("Alt+Space")
+                    && !entry.dot
+                    && entry.separator_before
+            })
+            && quit_entry.is_some_and(|entry| {
+                entry.label == "退出 Runba" && entry.shortcut.is_none() && entry.danger
+            });
         record(
             &mut checks,
-            "brand_button_opens_menu_with_five_entries",
+            "brand_button_opens_menu_with_six_entries",
             harness.brand_active(cx) == Some(0)
                 && brand_labels
                     == vec![
                         "插件中心".to_owned(),
                         "设置".to_owned(),
                         "检查更新".to_owned(),
+                        "固定窗口".to_owned(),
                         "隐藏窗口".to_owned(),
                         "退出 Runba".to_owned(),
                     ]
-                && brand_entries[3].shortcut.as_deref() == Some("Alt+Space"),
+                && brand_actions
+                    == vec![
+                        BrandMenuAction::PluginCenter,
+                        BrandMenuAction::Settings,
+                        BrandMenuAction::CheckUpdates,
+                        BrandMenuAction::ToggleWindowPin,
+                        BrandMenuAction::Hide,
+                        BrandMenuAction::Quit,
+                    ]
+                && six_entry_semantics,
             format!(
-                "labels={brand_labels:?} active={:?}",
+                "labels={brand_labels:?} actions={brand_actions:?} active={:?} semantics={six_entry_semantics}",
                 harness.brand_active(cx)
             ),
         );
@@ -1607,7 +1668,9 @@ async fn run_all(
         dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
         pump(cx, 2).await;
         let entries = harness.brand_menu_entries(cx);
-        let (item_x, item_y) = brand_menu_item_point(800.0, &entries, 0).ok_or("品牌菜单项坐标")?;
+        let (item_x, item_y) =
+            brand_menu_action_point(800.0, &entries, BrandMenuAction::PluginCenter)
+                .ok_or("品牌菜单插件中心入口坐标")?;
         let before_center = harness.events_len();
         dispatch_mouse_click(cx, &harness, item_x, item_y, MouseButton::Left).await?;
         pump(cx, 2).await;
@@ -1630,17 +1693,28 @@ async fn run_all(
             view.set_update_available(true, cx)
         })?;
         let updated_entries = harness.brand_menu_entries(cx);
-        let dot_on = updated_entries[2].dot && updated_entries[2].shortcut.is_none();
+        let dot_on = updated_entries
+            .iter()
+            .find(|entry| entry.action == BrandMenuAction::CheckUpdates)
+            .is_some_and(|entry| entry.dot && entry.shortcut.is_none());
         with_view(cx, harness.window, |view, _, cx| {
             view.set_update_available(false, cx)
         })?;
         let plain_entries = harness.brand_menu_entries(cx);
-        let dot_off = !plain_entries[2].dot && plain_entries[2].shortcut.as_deref() == Some("最新");
+        let dot_off = plain_entries
+            .iter()
+            .find(|entry| entry.action == BrandMenuAction::CheckUpdates)
+            .is_some_and(|entry| !entry.dot && entry.shortcut.as_deref() == Some("最新"));
+        let check_updates_index =
+            brand_menu_action_index(&plain_entries, BrandMenuAction::CheckUpdates)
+                .ok_or("品牌菜单缺少检查更新动作")?;
         dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
         pump(cx, 2).await;
-        dispatch_key(cx, &harness, "down", None, false, false, false)?;
-        dispatch_key(cx, &harness, "down", None, false, false, false)?;
+        for _ in 0..check_updates_index {
+            dispatch_key(cx, &harness, "down", None, false, false, false)?;
+        }
         pump(cx, 1).await;
+        let active_before_update = harness.brand_active(cx);
         let before_update = harness.events_len();
         dispatch_key(cx, &harness, "enter", None, false, false, false)?;
         pump(cx, 2).await;
@@ -1651,29 +1725,137 @@ async fn run_all(
         record(
             &mut checks,
             "update_dot_and_check_updates_action",
-            dot_on && dot_off && check_update && harness.brand_active(cx).is_none(),
-            format!("dot_on={dot_on} dot_off={dot_off} check_update={check_update}"),
+            dot_on
+                && dot_off
+                && active_before_update == Some(check_updates_index)
+                && check_update
+                && harness.brand_active(cx).is_none(),
+            format!(
+                "dot_on={dot_on} dot_off={dot_off} index={check_updates_index} active={active_before_update:?} check_update={check_update}"
+            ),
         );
 
-        // 退出与隐藏动作只发事件，不直接关窗口。
+        // 固定与取消固定：按动作定位真实菜单项，先固定再取消固定，分别校验事件、
+        // 控制器状态与菜单文案/提示点，避免依赖旧五项位置。
         dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
         pump(cx, 2).await;
-        dispatch_key(cx, &harness, "down", None, false, false, false)?;
-        dispatch_key(cx, &harness, "down", None, false, false, false)?;
-        dispatch_key(cx, &harness, "down", None, false, false, false)?;
-        pump(cx, 1).await;
-        let before_hide = harness.events_len();
-        dispatch_key(cx, &harness, "enter", None, false, false, false)?;
+        let pin_entries = harness.brand_menu_entries(cx);
+        let pin_index = brand_menu_action_index(&pin_entries, BrandMenuAction::ToggleWindowPin)
+            .ok_or("品牌菜单缺少固定窗口动作")?;
+        let pin_label_before = pin_entries[pin_index].label.clone();
+        let (pin_x, pin_y) =
+            brand_menu_action_point(800.0, &pin_entries, BrandMenuAction::ToggleWindowPin)
+                .ok_or("品牌菜单固定窗口项坐标")?;
+        let before_pin = harness.events_len();
+        dispatch_mouse_click(cx, &harness, pin_x, pin_y, MouseButton::Left).await?;
         pump(cx, 2).await;
-        let hide_sent = harness
-            .events_since(before_hide)
+        let pin_events = harness.events_since(before_pin);
+        let pin_event = pin_events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::WindowPinChanged { pinned: true }));
+        let pin_menu_closed = harness.brand_active(cx).is_none();
+        let pinned_now = with_view(cx, harness.window, |view, _, _| {
+            view.controller().window_pinned()
+        })?;
+        let unpin_entries = harness.brand_menu_entries(cx);
+        let unpin_entry = unpin_entries
+            .iter()
+            .find(|entry| entry.action == BrandMenuAction::ToggleWindowPin);
+        let unpin_label_ready = unpin_entry
+            .is_some_and(|entry| entry.label == "取消固定窗口" && entry.dot && entry.enabled);
+        let pin_index_stable =
+            brand_menu_action_index(&unpin_entries, BrandMenuAction::ToggleWindowPin)
+                == Some(pin_index);
+        record(
+            &mut checks,
+            "brand_menu_toggle_window_pin_updates_state_and_label",
+            pin_index_stable
+                && pin_label_before == "固定窗口"
+                && pin_event
+                && pin_menu_closed
+                && pinned_now
+                && unpin_label_ready,
+            format!(
+                "pin_index={pin_index} label_before={pin_label_before:?} pinned={pinned_now} event={pin_event} menu_closed={pin_menu_closed} unpin_label={:?}",
+                unpin_entry.map(|entry| entry.label.clone())
+            ),
+        );
+
+        dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
+        pump(cx, 2).await;
+        let unpin_entries = harness.brand_menu_entries(cx);
+        let unpin_index = brand_menu_action_index(&unpin_entries, BrandMenuAction::ToggleWindowPin)
+            .ok_or("品牌菜单缺少取消固定窗口动作")?;
+        let unpin_label = unpin_entries[unpin_index].label.clone();
+        let (unpin_x, unpin_y) =
+            brand_menu_action_point(800.0, &unpin_entries, BrandMenuAction::ToggleWindowPin)
+                .ok_or("品牌菜单取消固定窗口项坐标")?;
+        let before_unpin = harness.events_len();
+        dispatch_mouse_click(cx, &harness, unpin_x, unpin_y, MouseButton::Left).await?;
+        pump(cx, 2).await;
+        let unpin_events = harness.events_since(before_unpin);
+        let unpin_event = unpin_events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::WindowPinChanged { pinned: false }));
+        let unpin_menu_closed = harness.brand_active(cx).is_none();
+        let unpinned_now = with_view(cx, harness.window, |view, _, _| {
+            !view.controller().window_pinned()
+        })?;
+        let pin_restored_entries = harness.brand_menu_entries(cx);
+        let pin_restored = pin_restored_entries
+            .iter()
+            .find(|entry| entry.action == BrandMenuAction::ToggleWindowPin)
+            .is_some_and(|entry| entry.label == "固定窗口" && !entry.dot && entry.enabled);
+        let unpin_index_stable =
+            brand_menu_action_index(&pin_restored_entries, BrandMenuAction::ToggleWindowPin)
+                == Some(unpin_index);
+        record(
+            &mut checks,
+            "brand_menu_unpin_window_restores_unpinned_state",
+            unpin_label == "取消固定窗口"
+                && unpin_index_stable
+                && unpin_event
+                && unpin_menu_closed
+                && unpinned_now
+                && pin_restored,
+            format!(
+                "unpin_index={unpin_index} label={unpin_label:?} unpinned={unpinned_now} event={unpin_event} menu_closed={unpin_menu_closed} restored={pin_restored}"
+            ),
+        );
+
+        // 隐藏动作按动作定位真实菜单项；只发 HideRequested，不得误触固定或关闭窗口。
+        dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
+        pump(cx, 2).await;
+        let hide_entries = harness.brand_menu_entries(cx);
+        let hide_index = brand_menu_action_index(&hide_entries, BrandMenuAction::Hide)
+            .ok_or("品牌菜单缺少隐藏窗口动作")?;
+        let hide_label = hide_entries[hide_index].label.clone();
+        let hide_shortcut = hide_entries[hide_index].shortcut.clone();
+        let (hide_x, hide_y) = brand_menu_action_point(800.0, &hide_entries, BrandMenuAction::Hide)
+            .ok_or("品牌菜单隐藏窗口项坐标")?;
+        let before_hide = harness.events_len();
+        dispatch_mouse_click(cx, &harness, hide_x, hide_y, MouseButton::Left).await?;
+        pump(cx, 2).await;
+        let hide_events = harness.events_since(before_hide);
+        let hide_sent = hide_events
             .iter()
             .any(|event| matches!(event, LauncherEvent::HideRequested));
+        let hide_no_pin_change = !hide_events
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::WindowPinChanged { .. }));
+        let hide_menu_closed = harness.brand_active(cx).is_none();
         record(
             &mut checks,
             "brand_menu_hide_emits_hide_requested",
-            hide_sent && harness.brand_active(cx).is_none(),
-            format!("hide_sent={hide_sent}"),
+            hide_index == 4
+                && hide_label == "隐藏窗口"
+                && hide_shortcut.as_deref() == Some("Alt+Space")
+                && hide_sent
+                && hide_no_pin_change
+                && hide_menu_closed,
+            format!(
+                "hide_index={hide_index} label={hide_label:?} shortcut={hide_shortcut:?} hide_sent={hide_sent} no_pin_change={hide_no_pin_change} menu_closed={hide_menu_closed}"
+            ),
         );
         drop(harness);
     }

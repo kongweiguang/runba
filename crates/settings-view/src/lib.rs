@@ -51,10 +51,11 @@ pub use ports::{
     HostReadback, HostSessionId, MemoryHostPort, PortError, SettingsHostPort, ShortcutReadback,
 };
 pub use service::{
-    ApplyOutcome, ConfigOutcome, ExportedFile, HistoryClearReport, PermissionRowView,
-    PluginDataClearReport, PluginPermissionOutcome, PluginPermissionView, SettingsEvent,
-    SettingsHostEffect, SettingsInitial, SettingsService, block_on_handle,
-    recover_database_with_backup, reset_database_preserving, restore_database_backup,
+    AliasSync, ApplyOutcome, ConfigOutcome, ExportedFile, HistoryClearReport, PermissionRowView,
+    PluginCommandDebug, PluginDataClearReport, PluginPermissionOutcome, PluginPermissionView,
+    SettingsEvent, SettingsHostEffect, SettingsInitial, SettingsService,
+    apply_alias_sync_to_settings, block_on_handle, recover_database_with_backup,
+    reset_database_preserving, restore_database_backup,
 };
 pub use view::{
     ADD_BUTTON_WIDTH, BANNER_GAP, BANNER_HEIGHT, BUTTON_HEIGHT, CAPTURE_BUTTON_WIDTH,

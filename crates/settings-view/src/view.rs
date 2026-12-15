@@ -4545,6 +4545,124 @@ impl SettingsView {
                         ),
                 );
             }
+            if self.state.plugins.developer_mode {
+                // 只读调试区块放在权限行之后，不移动已有权限按钮坐标；
+                // 仅展示现有清单/授权诊断摘要，不提供任何回写或授权入口。
+                let effective_scope: Vec<String> = plugin
+                    .permissions
+                    .iter()
+                    .filter(|row| row.effective)
+                    .map(|row| row.permission.clone())
+                    .collect();
+                let effective_text = if effective_scope.is_empty() {
+                    "—".to_owned()
+                } else {
+                    effective_scope.join(", ")
+                };
+                let mut details = div()
+                    .w_full()
+                    .px(px(ROW_PAD_X))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(palette.line)
+                    .bg(palette.card_strong)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .font(ui_font(560.0))
+                            .text_size(px(10.5 * scale))
+                            .text_color(palette.muted)
+                            .child(tr(lang, "plugins.debug.title")),
+                    )
+                    .child(
+                        div()
+                            .font(ui_font(430.0))
+                            .text_size(px(10.0 * scale))
+                            .text_color(palette.text)
+                            .child(format!(
+                                "{}: {}",
+                                tr(lang, "plugins.debug.runtime"),
+                                plugin.runtime
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font(ui_font(430.0))
+                            .text_size(px(10.0 * scale))
+                            .text_color(palette.text)
+                            .child(format!(
+                                "{}: {}",
+                                tr(lang, "plugins.debug.scope"),
+                                effective_text
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font(ui_font(520.0))
+                            .text_size(px(10.0 * scale))
+                            .text_color(palette.muted)
+                            .child(format!(
+                                "{} ({})",
+                                tr(lang, "plugins.debug.commands"),
+                                plugin.commands.len()
+                            )),
+                    );
+                if plugin.commands.is_empty() {
+                    details = details.child(
+                        div()
+                            .font(ui_font(420.0))
+                            .text_size(px(10.0 * scale))
+                            .text_color(palette.muted)
+                            .child(tr(lang, "plugins.debug.empty")),
+                    );
+                } else {
+                    for command in &plugin.commands {
+                        let accepts = if command.accepts.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            command.accepts.join(", ")
+                        };
+                        let permissions = if command.permissions.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            command.permissions.join(", ")
+                        };
+                        details = details.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .font(ui_font(520.0))
+                                        .text_size(px(10.0 * scale))
+                                        .text_color(palette.text)
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            command.command_id, command.stable_key, command.mode
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font(ui_font(420.0))
+                                        .text_size(px(9.5 * scale))
+                                        .line_height(px(13.0 * scale))
+                                        .text_color(palette.muted)
+                                        .child(format!(
+                                            "{}: {} · {}: {}",
+                                            tr(lang, "plugins.debug.contexts"),
+                                            accepts,
+                                            tr(lang, "plugins.debug.permissions"),
+                                            permissions
+                                        )),
+                                ),
+                        );
+                    }
+                }
+                card = card.child(details);
+            }
             cards.push(card.into_any_element());
         }
         cards

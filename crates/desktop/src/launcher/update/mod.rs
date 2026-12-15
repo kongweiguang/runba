@@ -15,4 +15,4 @@ mod manifest;
 mod runtime;
 mod service;
 
-pub(crate) use runtime::UpdateRuntime;
+pub(crate) use runtime::{UpdateRuntime, UpdateStart};

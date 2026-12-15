@@ -381,6 +381,12 @@ impl GpuiLauncherDriver {
                                 crate::host_ui::HostUiUpdate::Feedback(feedback) => {
                                     view.apply_feedback(feedback, cx);
                                 }
+                                crate::host_ui::HostUiUpdate::UpdateCheck { state, feedback } => {
+                                    view.set_update_check_state(state, cx);
+                                    if let Some(feedback) = feedback {
+                                        view.apply_feedback(feedback, cx);
+                                    }
+                                }
                             }
                         }
                     });
@@ -389,8 +395,15 @@ impl GpuiLauncherDriver {
         } else {
             crate::host_ui::clear_host_ui_updates();
             cx.update(|app| {
-                self.view.update(app, |view, _cx| {
+                self.view.update(app, |view, cx| {
                     view.cancel_pending_host_ui_actions();
+                    // 隐藏会丢弃尚未消费的宿主更新；把进行中的检查态归零，避免
+                    // 重显示后菜单永久停在“检查中…”且无法再次点击。
+                    if view.controller().update_check_state()
+                        == crate::model::UpdateCheckState::Checking
+                    {
+                        view.set_update_check_state(crate::model::UpdateCheckState::Initial, cx);
+                    }
                 });
             });
         }

@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -28,7 +28,9 @@ use crate::backend::{
     CenterError, ConfirmOutcome, InitialData, InstallMode, ManagementOutcome, PluginCenterBackend,
     PreparedInstall, RefreshOutcome,
 };
-use crate::controller::{ManagementAction, PluginCenterController};
+use crate::controller::{
+    LocalImportDispatchOutcome, LocalImportQueueOutcome, ManagementAction, PluginCenterController,
+};
 use crate::market::{now_unix_ms, relative_time_text};
 use crate::model::{
     CenterTab, InstallConfirmation, InstallStatus, JobKind, Notice, NoticeAction, NoticeKind,
@@ -179,6 +181,10 @@ pub struct PluginCenterView {
     backend: PluginCenterBackend,
     options: PluginCenterViewOptions,
     query_field: TextField,
+    /// 当前本地预检/确认对应的包路径；用于忙碌时同路径去重而不丢新请求。
+    active_local_import_path: Option<PathBuf>,
+    /// 当前本地预检任务的 job_id；确认弹层出现后转为 None 但保留路径直到取消/确认结束。
+    active_local_import_job: Option<u64>,
     /// 显式粘贴请求代次；按键、文本编辑或弹层变化后使尚未完成的异步剪贴板结果失效。
     paste_generation: u64,
     focus_handle: FocusHandle,
@@ -203,6 +209,8 @@ impl PluginCenterView {
             backend,
             options,
             query_field: TextField::default(),
+            active_local_import_path: None,
+            active_local_import_job: None,
             paste_generation: 0,
             focus_handle: cx.focus_handle(),
             field_metrics: Rc::new(Cell::new(FieldMetrics::default())),
@@ -406,27 +414,94 @@ impl PluginCenterView {
         cx.notify();
     }
 
-    /// 在后台预检本地 `.runba` 包；拖入、文件选择与测试共用同一入口。
-    pub fn import_local_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.has_active_modal() {
-            return;
+    /// 本地打开路径展示名；只取文件名，不把完整目录写进提示或日志。
+    fn local_import_display_name(path: &Path) -> String {
+        crate::model::QueuedLocalImport::from_path(path.to_path_buf()).display_name
+    }
+
+    /// 判断当前是否存在会阻止立即预检的忙碌状态：后台任务、安装/清除确认、恢复提示。
+    ///
+    /// 恢复提示按“修复模态”同等对待，避免打开请求在用户尚未确认恢复结论时
+    /// 抢占界面；所有这些状态解除后由 drain_queued_imports 自动继续队列。
+    fn import_queue_busy(&self) -> bool {
+        self.has_active_modal()
+            || self.controller.state().job.is_some()
+            || self.controller.state().recovery.is_some()
+    }
+
+    /// 当前路径是否正在预检或等待确认；用于同一路径重复打开时只回复执不重复排队。
+    fn local_import_active(&self, path: &Path) -> bool {
+        self.active_local_import_path.as_deref() == Some(path)
+    }
+
+    /// 提示当前路径正在处理或已在队列中，避免重复请求覆盖当前确认。
+    fn notify_local_import_duplicate_active(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let display_name = Self::local_import_display_name(path);
+        self.controller.set_notice(Notice::new(
+            NoticeKind::Info,
+            "该插件包正在处理中",
+            format!("「{display_name}」正在预检或等待确认，未重复加入打开队列。"),
+            None,
+            None,
+        ));
+        cx.notify();
+    }
+
+    /// 仅在提示内容变化时写入，避免后台重试或重复请求反复刷新同一 toast。
+    fn set_notice_if_changed(&mut self, kind: NoticeKind, title: &str, message: String) -> bool {
+        let unchanged = self
+            .controller
+            .state()
+            .notice
+            .as_ref()
+            .is_some_and(|notice| {
+                notice.kind == kind && notice.title == title && notice.message == message
+            });
+        if !unchanged {
+            self.controller
+                .set_notice(Notice::new(kind, title, message, None, None));
         }
-        if self.controller.state().job.is_some() {
-            self.controller.set_notice(Notice::new(
+        !unchanged
+    }
+
+    /// 把忙碌时收到的路径加入有界队列并给出明确回执；重复/满额也分别提示。
+    fn queue_local_import(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> LocalImportQueueOutcome {
+        let display_name = Self::local_import_display_name(&path);
+        let outcome = self.controller.enqueue_local_import(path);
+        let changed = match &outcome {
+            LocalImportQueueOutcome::Queued { position } => self.set_notice_if_changed(
+                NoticeKind::Info,
+                "已加入打开队列",
+                format!(
+                    "当前有任务或确认弹层进行中；「{display_name}」已排在第 {position} 位，空闲后将自动预检并逐个确认。"
+                ),
+            ),
+            LocalImportQueueOutcome::Duplicate { position } => self.set_notice_if_changed(
+                NoticeKind::Info,
+                "已在打开队列中",
+                format!("「{display_name}」已在队列第 {position} 位，重复请求不会重复预检。"),
+            ),
+            LocalImportQueueOutcome::Full { limit } => self.set_notice_if_changed(
                 NoticeKind::Warning,
-                "请等待当前任务结束",
-                "请先完成或取消当前任务再导入新的插件包。",
-                None,
-                None,
-            ));
+                "打开队列已满",
+                format!(
+                    "当前最多排队 {limit} 个插件包，未加入「{display_name}」；请等待当前任务或确认结束后重试。"
+                ),
+            ),
+        };
+        if changed {
             cx.notify();
-            return;
         }
-        let display_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("本地插件包")
-            .to_owned();
+        outcome
+    }
+
+    /// 立即启动一个本地包预检并记录其路径与任务号，供去重和后续队列自动推进。
+    fn start_local_import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let display_name = Self::local_import_display_name(&path);
         let (job_id, cancel) = self.controller.begin_job(
             JobKind::InstallPrepare,
             None,
@@ -435,6 +510,8 @@ impl PluginCenterView {
             10.0,
             true,
         );
+        self.active_local_import_path = Some(path.clone());
+        self.active_local_import_job = Some(job_id);
         let backend = self.backend.clone();
         let (tx, rx) = mpsc::channel();
         let tx_progress = tx.clone();
@@ -458,15 +535,81 @@ impl PluginCenterView {
         cx.notify();
     }
 
+    /// 在无任务、无弹层且无恢复提示时按 FIFO 启动下一个排队本地包；只预检，不自动确认。
+    fn drain_queued_imports(&mut self, cx: &mut Context<Self>) {
+        if self.import_queue_busy() || self.active_local_import_path.is_some() {
+            return;
+        }
+        let Some(path) = self.controller.pop_queued_local_import() else {
+            return;
+        };
+        self.start_local_import(path, cx);
+    }
+
+    /// 关闭恢复提示后推进等待中的打开队列；只清提示不触碰 P11 状态。
+    fn dismiss_recovery_and_continue(&mut self, cx: &mut Context<Self>) {
+        self.controller.dismiss_recovery();
+        let _ = self.backend.take_recovery_report();
+        self.drain_queued_imports(cx);
+        cx.notify();
+    }
+
+    /// 在后台预检本地 `.runba` 包；拖入、文件选择与测试共用同一入口。
+    ///
+    /// 当前忙碌时不丢弃请求：同路径去重，新路径进入有界 FIFO 队列并显示回执；
+    /// 空闲后自动逐个预检，每个包仍需用户单独确认，绝不自动安装。
+    pub fn import_local_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let _ = self.try_import_local_path(path, cx);
+    }
+
+    /// 尝试接收本地打开请求并返回可判断回执；运行时仅在确认入队/启动后移除在途路径。
+    pub fn try_import_local_path(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> LocalImportDispatchOutcome {
+        if self.local_import_active(&path) {
+            self.notify_local_import_duplicate_active(&path, cx);
+            return LocalImportDispatchOutcome::DuplicateActive;
+        }
+        if self.import_queue_busy() {
+            return match self.queue_local_import(path, cx) {
+                LocalImportQueueOutcome::Queued { position } => {
+                    LocalImportDispatchOutcome::Queued { position }
+                }
+                LocalImportQueueOutcome::Duplicate { position } => {
+                    LocalImportDispatchOutcome::DuplicateQueued { position }
+                }
+                LocalImportQueueOutcome::Full { limit } => {
+                    LocalImportDispatchOutcome::RejectedFull { limit }
+                }
+            };
+        }
+        if !self.controller.state().queued_local_imports.is_empty() {
+            let outcome = self.queue_local_import(path, cx);
+            self.drain_queued_imports(cx);
+            return match outcome {
+                LocalImportQueueOutcome::Queued { position } => {
+                    LocalImportDispatchOutcome::Queued { position }
+                }
+                LocalImportQueueOutcome::Duplicate { position } => {
+                    LocalImportDispatchOutcome::DuplicateQueued { position }
+                }
+                LocalImportQueueOutcome::Full { limit } => {
+                    LocalImportDispatchOutcome::RejectedFull { limit }
+                }
+            };
+        }
+        self.start_local_import(path, cx);
+        LocalImportDispatchOutcome::Started
+    }
+
     /// 公开拖入入口：真实 OS 拖放与验收都走这里，只接受 `.runba` 文件并立即进入预检。
     pub fn drop_paths<P: AsRef<std::path::Path>>(
         &mut self,
         paths: &[P],
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.has_active_modal() {
-            return false;
-        }
         self.controller.set_drag_hover(false);
         let package = paths.iter().map(|path| path.as_ref()).find(|path| {
             path.extension()
@@ -582,9 +725,15 @@ impl PluginCenterView {
         let Some(confirmation) = self.controller.dismiss_confirmation() else {
             return;
         };
+        let was_local = confirmation.local;
         let backend = self.backend.clone();
         let preflight_id = confirmation.preflight_id;
         std::thread::spawn(move || backend.discard_preflight(&preflight_id));
+        if was_local {
+            self.active_local_import_job = None;
+            self.active_local_import_path = None;
+        }
+        self.drain_queued_imports(cx);
         self.controller.set_notice(Notice::new(
             NoticeKind::Warning,
             "已取消安装",
@@ -667,6 +816,7 @@ impl PluginCenterView {
     /// 取消清除数据确认：只关闭弹层，不调用后台且不修改任何数据。
     pub fn cancel_clear_data_confirmation(&mut self, cx: &mut Context<Self>) {
         if self.controller.cancel_clear_data_confirmation().is_some() {
+            self.drain_queued_imports(cx);
             self.controller.set_notice(Notice::new(
                 NoticeKind::Info,
                 "已取消清除数据",
@@ -848,9 +998,7 @@ impl PluginCenterView {
                 self.emit_use_plugin(&plugin_id, &version, cx);
             }
             NoticeAction::DismissRecovery => {
-                self.controller.dismiss_recovery();
-                let _ = self.backend.take_recovery_report();
-                cx.notify();
+                self.dismiss_recovery_and_continue(cx);
             }
         }
     }
@@ -931,16 +1079,38 @@ impl PluginCenterView {
                 job_id,
                 plugin_id,
                 version,
-                local: _local,
+                local,
                 result,
             } => {
+                let current_local_job = local && self.active_local_import_job == Some(job_id);
+                let local_path = if current_local_job {
+                    self.active_local_import_path.clone()
+                } else {
+                    None
+                };
+                let mut confirmed_local = false;
+                let mut requeue_local = None;
                 match result {
                     Ok(prepared) => {
-                        self.controller.apply_prepare_success(job_id, *prepared);
+                        let applied = self.controller.apply_prepare_success(job_id, *prepared);
+                        if applied && current_local_job {
+                            self.active_local_import_job = None;
+                            self.active_local_import_path = local_path;
+                            confirmed_local = true;
+                        } else if !applied && current_local_job {
+                            requeue_local = local_path;
+                        }
                     }
                     Err(error) => {
                         self.controller
                             .apply_prepare_error(job_id, plugin_id, version, error);
+                    }
+                }
+                if current_local_job && !confirmed_local {
+                    self.active_local_import_job = None;
+                    self.active_local_import_path = None;
+                    if let Some(path) = requeue_local {
+                        let _ = self.queue_local_import(path, cx);
                     }
                 }
                 cx.notify();
@@ -953,18 +1123,19 @@ impl PluginCenterView {
                 result,
                 failure_snapshot,
             } => {
-                match result {
+                let settled = match result {
                     Ok(outcome) => {
                         let outcome = *outcome;
                         let changed_id = outcome.receipt.plugin_id.clone();
-                        if self
-                            .controller
-                            .apply_confirm_success(job_id, outcome, local_import)
-                        {
+                        let applied =
+                            self.controller
+                                .apply_confirm_success(job_id, outcome, local_import);
+                        if applied {
                             cx.emit(PluginCenterEvent::PluginsChanged {
                                 plugin_id: changed_id,
                             });
                         }
+                        applied
                     }
                     Err(error) => {
                         if let Some(snapshot) = failure_snapshot {
@@ -977,8 +1148,12 @@ impl PluginCenterView {
                             version,
                             local_import,
                             error,
-                        );
+                        )
                     }
+                };
+                if settled && local_import {
+                    self.active_local_import_job = None;
+                    self.active_local_import_path = None;
                 }
                 cx.notify();
             }
@@ -1013,6 +1188,8 @@ impl PluginCenterView {
                 cx.notify();
             }
         }
+        // 任一后台任务的当前 job 完成/失败后，如果没有弹层或恢复提示则自动推进排队预检。
+        self.drain_queued_imports(cx);
     }
 
     /// 同步查询文本缓冲到控制器；只在文本实际变化时刷新筛选结果。
@@ -1367,7 +1544,7 @@ impl PluginCenterView {
             .job
             .as_ref()
             .is_some_and(|job| job.kind == JobKind::Refresh);
-        let subtitle = if !state.market.configured {
+        let mut subtitle = if !state.market.configured {
             "正式市场未配置 · 仅本地导入".to_owned()
         } else if state.market.is_isolated_snapshot() {
             match state.market.sequence {
@@ -1385,6 +1562,12 @@ impl PluginCenterView {
         } else {
             "已签名目录 · 等待同步".to_owned()
         };
+        if state.queued_local_import_count() > 0 {
+            subtitle = format!(
+                "{subtitle} · 待打开 {} 个",
+                state.queued_local_import_count()
+            );
+        }
         div()
             .flex_none()
             .h(px(TOPBAR_HEIGHT))
@@ -4267,7 +4450,7 @@ impl PluginCenterView {
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         this.controller.dismiss_notice();
                         if let Some(NoticeAction::DismissRecovery) = close_action {
-                            this.controller.dismiss_recovery();
+                            this.dismiss_recovery_and_continue(cx);
                         }
                         cx.notify();
                     }))

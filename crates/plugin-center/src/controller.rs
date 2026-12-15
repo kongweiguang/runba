@@ -7,6 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use runba_application::CancelToken;
 use runba_contracts::{CatalogPlugin, CatalogVersion, compare_semver};
@@ -20,9 +21,28 @@ use crate::backend::{
     PreparedInstall, RefreshOutcome, failure_notice_text,
 };
 use crate::model::{
-    CenterTab, ClearDataConfirmation, InstallConfirmation, InstallStatus, JobKind, JobView, Notice,
-    NoticeAction, NoticeKind, PluginCenterState, PluginEntryView, RetentionEntry,
+    CenterTab, ClearDataConfirmation, InstallConfirmation, InstallStatus, JobKind, JobView,
+    MAX_QUEUED_LOCAL_IMPORTS, Notice, NoticeAction, NoticeKind, PluginCenterState, PluginEntryView,
+    QueuedLocalImport, RetentionEntry,
 };
+
+/// 本地打开请求入队结果；用于区分新排队、重复请求和队列已满三种明确回执。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalImportQueueOutcome {
+    Queued { position: usize },
+    Duplicate { position: usize },
+    Full { limit: usize },
+}
+
+/// 视图接收本地打开请求后的回执结果；运行时至路径确认已入队或已开始预检后才移除。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalImportDispatchOutcome {
+    Started,
+    Queued { position: usize },
+    DuplicateActive,
+    DuplicateQueued { position: usize },
+    RejectedFull { limit: usize },
+}
 
 /// 管理动作类别，用于完成后选择提示文案与是否需要额外提示保留数据。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,6 +701,58 @@ impl PluginCenterController {
         self.state.recovery = None;
     }
 
+    /// 将忙碌期间收到的本地包加入有界队列；重复路径保留原位置且不重复入队。
+    ///
+    /// 队列只存路径和显示名，不读包内容；容量由共享常量限制，剩余请求明确返回
+    /// Full 让视图呈现拒绝回执，避免后台冲突或连续外部打开造成静默丢失。
+    pub fn enqueue_local_import(&mut self, path: PathBuf) -> LocalImportQueueOutcome {
+        if let Some(index) = self
+            .state
+            .queued_local_imports
+            .iter()
+            .position(|queued| queued.matches_path(&path))
+        {
+            return LocalImportQueueOutcome::Duplicate {
+                position: index + 1,
+            };
+        }
+        if self.state.queued_local_imports.len() >= MAX_QUEUED_LOCAL_IMPORTS {
+            return LocalImportQueueOutcome::Full {
+                limit: MAX_QUEUED_LOCAL_IMPORTS,
+            };
+        }
+        self.state
+            .queued_local_imports
+            .push(QueuedLocalImport::from_path(path));
+        LocalImportQueueOutcome::Queued {
+            position: self.state.queued_local_imports.len(),
+        }
+    }
+
+    /// 按 FIFO 取出下一个待预检本地路径；视图仅在无后台任务、弹层与恢复提示时调用。
+    pub fn pop_queued_local_import(&mut self) -> Option<PathBuf> {
+        if self.state.queued_local_imports.is_empty() {
+            return None;
+        }
+        Some(self.state.queued_local_imports.remove(0).path)
+    }
+
+    /// 检查某路径是否已经在排队；用于拒绝重复请求时不暴露内部位置索引。
+    pub fn queued_local_import_position(&self, path: &Path) -> Option<usize> {
+        self.state
+            .queued_local_imports
+            .iter()
+            .position(|queued| queued.matches_path(path))
+            .map(|index| index + 1)
+    }
+
+    /// 清空待打开队列；仅在视图销毁/显式恢复清理时使用，返回丢弃数量供诊断。
+    pub fn clear_queued_local_imports(&mut self) -> usize {
+        let count = self.state.queued_local_imports.len();
+        self.state.queued_local_imports.clear();
+        count
+    }
+
     /// 用后台权威快照替换已安装/保留数据列表；确认失败后尤其需要刷新 Failed 记录。
     pub fn set_installed(
         &mut self,
@@ -1093,5 +1165,76 @@ mod tests {
         assert!(controller.visible_entries().is_empty());
         assert_eq!(category_label("missing"), "missing");
         assert_eq!(category_label("developer-tools"), "开发工具");
+    }
+
+    /// 本地打开队列必须有界、去重且 FIFO；重复不新增，满额明确返回 Full。
+    #[test]
+    fn local_import_queue_is_bounded_deduped_and_fifo() {
+        let initial = InitialData {
+            market: MarketStatusView::default(),
+            catalog: None,
+            installed: Vec::new(),
+            retained: Vec::new(),
+            recovery: None,
+        };
+        let mut controller = PluginCenterController::new(initial);
+        assert_eq!(controller.state().queued_local_import_count(), 0);
+
+        let first_path = PathBuf::from("alpha.runba");
+        assert_eq!(
+            controller.enqueue_local_import(first_path.clone()),
+            LocalImportQueueOutcome::Queued { position: 1 }
+        );
+        assert_eq!(
+            controller.enqueue_local_import(first_path.clone()),
+            LocalImportQueueOutcome::Duplicate { position: 1 }
+        );
+        assert_eq!(controller.state().queued_local_import_count(), 1);
+        assert_eq!(
+            controller.state().queued_local_imports[0].display_name,
+            "alpha.runba"
+        );
+
+        for index in 2..=MAX_QUEUED_LOCAL_IMPORTS {
+            let path = PathBuf::from(format!("queued-{index}.runba"));
+            assert_eq!(
+                controller.enqueue_local_import(path),
+                LocalImportQueueOutcome::Queued { position: index }
+            );
+        }
+        assert_eq!(
+            controller.enqueue_local_import(PathBuf::from("overflow.runba")),
+            LocalImportQueueOutcome::Full {
+                limit: MAX_QUEUED_LOCAL_IMPORTS
+            }
+        );
+        assert_eq!(
+            controller.state().queued_local_import_count(),
+            MAX_QUEUED_LOCAL_IMPORTS
+        );
+        assert_eq!(
+            controller.queued_local_import_position(&first_path),
+            Some(1)
+        );
+        assert_eq!(
+            controller.pop_queued_local_import(),
+            Some(first_path.clone())
+        );
+        assert_eq!(controller.queued_local_import_position(&first_path), None);
+        assert_eq!(
+            controller.pop_queued_local_import(),
+            Some(PathBuf::from("queued-2.runba"))
+        );
+        assert_eq!(
+            controller.enqueue_local_import(first_path),
+            LocalImportQueueOutcome::Queued {
+                position: MAX_QUEUED_LOCAL_IMPORTS - 1
+            }
+        );
+        assert_eq!(
+            controller.clear_queued_local_imports(),
+            MAX_QUEUED_LOCAL_IMPORTS - 1
+        );
+        assert!(controller.pop_queued_local_import().is_none());
     }
 }

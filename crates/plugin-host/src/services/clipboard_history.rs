@@ -1301,6 +1301,9 @@ impl ClipboardHistoryService {
             state.paused = false;
             state.pending_echoes.clear();
             self.persist_locked(&mut state);
+            drop(state);
+            // 授权已撤销，立即取消可能仍等待主线程隐藏回执的自动粘贴，尽快退回复制。
+            self.auto_paste.cancel_pending();
         }
         // 停止失败由 reconcile_source 记录为可见 last_error/sourceStopPending，
         // 后续 status/configure/revoke 会继续重试；确认停止前拒绝新授权与事件。
@@ -1311,12 +1314,16 @@ impl ClipboardHistoryService {
     /// 不清空持久化启用/授权配置；真正关闭由后续 `shutdown` 完成。
     pub fn begin_shutdown(&self) {
         self.lock_state().shutdown = true;
+        // 退出开始即取消未完成的自动粘贴交接，避免引擎线程继续等待主线程回执。
+        self.auto_paste.cancel_pending();
     }
 
     /// 宿主退出清理：停止事件源并幂等标记关闭；停止失败保持待重试/可见状态，
     /// 不谎报已停止；不写入或删除历史文件。
     pub fn shutdown(&self) {
         self.lock_state().shutdown = true;
+        // 最终清理再次取消交接，覆盖未经过 begin_shutdown 的直接关闭路径。
+        self.auto_paste.cancel_pending();
         let _ = self.reconcile_source();
     }
 }

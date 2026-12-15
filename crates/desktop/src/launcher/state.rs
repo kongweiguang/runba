@@ -59,6 +59,9 @@ pub struct LauncherPersistedState {
     pub recent_ids: Vec<String>,
     #[serde(default)]
     pub history: Vec<LauncherHistoryEvent>,
+    /// 主窗口固定态；旧状态缺失该字段时默认不固定，保持失焦自动隐藏的默认行为。
+    #[serde(default)]
+    pub window_pinned: bool,
 }
 
 /// 新建空状态时写入当前版本；旧版本/缺失版本在载入时也会被收敛到此版本。
@@ -75,6 +78,7 @@ impl Default for LauncherPersistedState {
             pinned_ids: Vec::new(),
             recent_ids: Vec::new(),
             history: Vec::new(),
+            window_pinned: false,
         }
     }
 }
@@ -529,8 +533,10 @@ mod tests {
             pinned_ids,
             recent_ids,
             history,
+            window_pinned: true,
         }
         .sanitized();
+        assert!(state.window_pinned);
         assert_eq!(state.version, PERSISTED_STATE_VERSION);
         assert_eq!(state.aliases.len(), 1);
         assert_eq!(state.aliases.get("app:a").map(String::as_str), Some("chat"));
@@ -617,6 +623,32 @@ mod tests {
         assert_eq!(state.pinned_ids, before);
     }
 
+    /// 旧持久化状态缺少 windowPinned 时按未固定恢复；新状态可完整往返保留固定值。
+    #[test]
+    fn window_pinned_defaults_for_legacy_state_and_roundtrips() {
+        let legacy = serde_json::json!({
+            "version": 1,
+            "aliases": {},
+            "pinnedIds": ["app:a"],
+            "recentIds": ["app:b"],
+            "history": [],
+        });
+        let decoded: LauncherPersistedState =
+            serde_json::from_value(legacy).expect("旧状态可反序列化");
+        assert!(!decoded.window_pinned);
+        assert_eq!(decoded.pinned_ids, vec!["app:a"]);
+
+        let pinned = LauncherPersistedState {
+            window_pinned: true,
+            ..Default::default()
+        }
+        .sanitized();
+        let value = serde_json::to_value(&pinned).expect("状态可序列化");
+        assert_eq!(value["windowPinned"], serde_json::Value::Bool(true));
+        let roundtrip: LauncherPersistedState = serde_json::from_value(value).expect("状态可回读");
+        assert!(roundtrip.window_pinned);
+    }
+
     /// 别名冲突不覆盖旧值，设置页整组别名互换可原子生效，损坏重复项只保留首个。
     #[test]
     fn alias_conflicts_and_swaps_match_settings_validation() {
@@ -651,6 +683,7 @@ mod tests {
         assert_eq!(state.aliases.get("app:b").map(String::as_str), Some("demo"));
 
         let sanitized = LauncherPersistedState {
+            window_pinned: false,
             aliases: [
                 ("app:a".to_owned(), "Demo".to_owned()),
                 ("app:b".to_owned(), "demo".to_owned()),

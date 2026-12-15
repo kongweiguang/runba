@@ -243,6 +243,21 @@ fn install_demo_host(cx: &mut App, view: &Entity<LauncherView>) -> Subscription 
                 });
             }
             LauncherEvent::PanelBackRequested => {}
+            LauncherEvent::WindowFocusLost => {
+                println!("[demo] 窗口失焦（演示不自动隐藏，由真实宿主决定）");
+            }
+            LauncherEvent::WindowPinChanged { pinned } => {
+                println!("[demo] 主窗口固定态：{pinned}");
+            }
+            LauncherEvent::PanelDetachRequested => {
+                println!("[demo] 请求独立打开面板（演示无真实面板宿主）");
+            }
+            LauncherEvent::PanelPinChanged { pinned } => {
+                println!("[demo] 面板固定态：{pinned}");
+            }
+            LauncherEvent::PanelDetachChoice { proceed } => {
+                println!("[demo] 分离提示选择：proceed={proceed}");
+            }
             LauncherEvent::HideRequested => {
                 println!("[demo] 隐藏窗口请求（演示退出）");
                 cx.quit();

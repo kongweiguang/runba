@@ -560,10 +560,38 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
             Lang::EnUs => "Developer mode",
         },
         (_, "plugins.dev_mode.desc") => match lang {
-            Lang::ZhCn => "打开本地开发与诊断入口；不会自动授予任何插件权限。",
+            Lang::ZhCn => "开启后在插件页显示只读调试详情；不会自动授予或撤销任何插件权限。",
             Lang::EnUs => {
-                "Enables local development and diagnostics entry points without granting plugin permissions."
+                "Shows read-only plugin debug details below without granting or revoking permissions."
             }
+        },
+        (_, "plugins.debug.title") => match lang {
+            Lang::ZhCn => "调试详情（只读）",
+            Lang::EnUs => "Debug details (read-only)",
+        },
+        (_, "plugins.debug.runtime") => match lang {
+            Lang::ZhCn => "运行时",
+            Lang::EnUs => "Runtime",
+        },
+        (_, "plugins.debug.scope") => match lang {
+            Lang::ZhCn => "当前生效权限",
+            Lang::EnUs => "Effective scope",
+        },
+        (_, "plugins.debug.commands") => match lang {
+            Lang::ZhCn => "已声明命令",
+            Lang::EnUs => "Declared commands",
+        },
+        (_, "plugins.debug.empty") => match lang {
+            Lang::ZhCn => "清单未声明命令。",
+            Lang::EnUs => "No commands declared in the manifest.",
+        },
+        (_, "plugins.debug.contexts") => match lang {
+            Lang::ZhCn => "上下文",
+            Lang::EnUs => "Contexts",
+        },
+        (_, "plugins.debug.permissions") => match lang {
+            Lang::ZhCn => "权限范围",
+            Lang::EnUs => "Permission scope",
         },
         (_, "plugins.permissions") => match lang {
             Lang::ZhCn => "插件权限",
@@ -811,6 +839,8 @@ mod tests {
                 "nav.appearance",
                 "shortcuts.conflict.title",
                 "plugins.permissions",
+                "plugins.debug.title",
+                "plugins.debug.scope",
                 "config.import.button",
             ] {
                 assert_ne!(tr(lang, key), key);

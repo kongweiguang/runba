@@ -5,6 +5,8 @@
 //! 这里只放可克隆、可序列化或可直接渲染的数据，不触碰网络、磁盘或 GPUI；
 //! 控制器、后台服务与视图共享这一份结构，避免界面从多处自行拼装来源和版本。
 
+use std::path::{Path, PathBuf};
+
 use runba_contracts::{CatalogPlugin, CatalogVersion, Manifest, Permission};
 
 use runba_plugin_manager::{
@@ -334,6 +336,34 @@ pub enum PluginCenterEvent {
     Uninstalled { plugin_id: String },
 }
 
+/// 本地 `.runba` 打开队列上限；与桌面平台/运行时的打开请求上限保持一致，
+/// 避免连续打开或外部 IPC 洪泛把插件中心内存拖成无界队列。
+pub const MAX_QUEUED_LOCAL_IMPORTS: usize = 16;
+
+/// 排队等待插件中心空闲后预检的本地包；只保留路径与展示名，不读取包内容。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedLocalImport {
+    pub path: PathBuf,
+    pub display_name: String,
+}
+
+impl QueuedLocalImport {
+    /// 由路径派生稳定展示名；不把完整路径放入提示文案，避免界面泄露目录信息。
+    pub fn from_path(path: PathBuf) -> Self {
+        let display_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("本地插件包")
+            .to_owned();
+        Self { path, display_name }
+    }
+
+    /// 路径相等性用于入队去重与当前激活项比对，避免同一包重复排队或重复预检。
+    pub fn matches_path(&self, path: &Path) -> bool {
+        self.path == path
+    }
+}
+
 /// 控制器对外暴露的完整只读快照，界面每次重绘直接消费。
 #[derive(Clone, Debug)]
 pub struct PluginCenterState {
@@ -351,6 +381,8 @@ pub struct PluginCenterState {
     pub notice: Option<Notice>,
     pub recovery: Option<RecoveryReport>,
     pub drag_hover: bool,
+    /// 忙碌期间暂存、空闲后按 FIFO 逐个预检的本地 `.runba` 队列。
+    pub queued_local_imports: Vec<QueuedLocalImport>,
 }
 
 impl PluginCenterState {
@@ -370,7 +402,13 @@ impl PluginCenterState {
             notice: None,
             recovery: None,
             drag_hover: false,
+            queued_local_imports: Vec::new(),
         }
+    }
+
+    /// 当前等待打开队列的长度；供视图提示和验收核对显式回执。
+    pub fn queued_local_import_count(&self) -> usize {
+        self.queued_local_imports.len()
     }
 }
 

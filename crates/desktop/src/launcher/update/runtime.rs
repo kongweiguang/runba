@@ -19,11 +19,21 @@ use runba_plugin_center::{HttpTransport, MarketTransport};
 use semver::Version;
 use tokio::runtime::Handle;
 
+use runba_launcher_view::{ActionFeedback, FeedbackKind, UpdateCheckState};
+
 use super::manifest::{Artifact, TargetPlatform, UpdateSource};
 use super::service::{
     DialogAction, DialogRequest, HandoffError, InstallationMode, InstallerLauncher, UpdateEngine,
-    UpdateLocale, UpdatePaths, UpdateUi,
+    UpdateLocale, UpdateOutcome, UpdatePaths, UpdateUi,
 };
+
+/// 主菜单请求更新检查的启动结果；用于区分已启动、正在运行与当前环境不可用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateStart {
+    Started,
+    Busy,
+    Unavailable,
+}
 
 /// 生产更新运行时；插件组合根只持有该薄封装，真正引擎在隔离测试中可独立注入。
 pub(crate) struct UpdateRuntime {
@@ -85,12 +95,30 @@ impl UpdateRuntime {
         }
     }
 
-    /// 主线程点击“检查更新”入口：单飞启动后台任务，重复点击立即返回 false。
-    pub(crate) fn check(&self, handle: &Handle, system_locale: &str) -> bool {
+    /// 主线程点击“检查更新”入口：单飞启动后台任务，并在完成后回传可信状态与反馈。
+    ///
+    /// Test/Development 没有真实协调器时返回 `Unavailable`，不创建网络传输也不弹对话框；
+    /// 回调只在校验结果产生后由阻塞池调用一次，界面层负责核对 HostUi 会话代次。
+    pub(crate) fn check<F>(&self, handle: &Handle, system_locale: &str, on_finish: F) -> UpdateStart
+    where
+        F: FnOnce(UpdateCheckState, Option<ActionFeedback>) + Send + 'static,
+    {
         let Some(coordinator) = lock(&self.coordinator).clone() else {
-            return false;
+            return UpdateStart::Unavailable;
         };
-        coordinator.try_start(handle, UpdateLocale::from_tag(system_locale))
+        if coordinator.try_start_with(
+            handle,
+            UpdateLocale::from_tag(system_locale),
+            move |outcome| {
+                if let Some((state, feedback)) = present_update_outcome(outcome) {
+                    on_finish(state, feedback);
+                }
+            },
+        ) {
+            UpdateStart::Started
+        } else {
+            UpdateStart::Busy
+        }
     }
 
     /// 取消进行中的更新并关闭入口；退出、恢复备份或测试收尾时幂等调用。
@@ -142,9 +170,25 @@ impl UpdateCoordinator {
 
     /// 尝试启动一次后台检查；正在运行或已关闭时立即返回 false，不排队重复任务。
     ///
+    /// 既有测试入口不带结果回调；生产入口经 `try_start_with` 在引擎终态后投递主界面反馈。
+    #[cfg(test)]
+    pub(crate) fn try_start(self: &Arc<Self>, handle: &Handle, locale: UpdateLocale) -> bool {
+        self.try_start_with(handle, locale, |_| {})
+    }
+
+    /// 启动后台检查并在终态回调中交付可信结果；回调与任务守卫同为一次执行。
+    ///
     /// 在锁内完成“检查忙闲 + 建立取消令牌 + 登记代次”，避免关闭操作恰好发生在登记之前
     /// 导致活动任务收不到取消令牌。
-    pub(crate) fn try_start(self: &Arc<Self>, handle: &Handle, locale: UpdateLocale) -> bool {
+    pub(crate) fn try_start_with<F>(
+        self: &Arc<Self>,
+        handle: &Handle,
+        locale: UpdateLocale,
+        on_finish: F,
+    ) -> bool
+    where
+        F: FnOnce(UpdateOutcome) + Send + 'static,
+    {
         let (token, guard) = {
             let mut state = lock(&self.state);
             if state.closed || state.active.is_some() {
@@ -163,7 +207,8 @@ impl UpdateCoordinator {
         let engine = Arc::clone(&self.engine);
         handle.spawn_blocking(move || {
             let _guard = guard;
-            let _ = engine.run(&token, locale);
+            let outcome = engine.run(&token, locale);
+            on_finish(outcome);
         });
         true
     }
@@ -213,6 +258,9 @@ struct RfdUpdateUi;
 
 impl UpdateUi for RfdUpdateUi {
     /// 使用 rfd 消息框展示更新文案并按按钮标签映射结果；关闭窗口一律映射为取消。
+    ///
+    /// 原生弹窗期间登记模态守卫，防止父启动器因系统失焦而隐藏；`show()` 返回或 panic
+    /// 展开都通过 RAII 归还计数。
     fn ask(&self, request: &DialogRequest) -> DialogAction {
         let mut dialog = rfd::MessageDialog::new()
             .set_title(&request.title)
@@ -231,8 +279,106 @@ impl UpdateUi for RfdUpdateUi {
             }
             _ => dialog.set_buttons(rfd::MessageButtons::Ok),
         };
-        let result = dialog.show();
+        let result = with_update_modal(|| dialog.show());
         map_rfd_result(request, result)
+    }
+}
+
+/// 在原生模态守卫内执行更新对话框调用；取消、错误返回和 panic 展开都自动归还计数。
+fn with_update_modal<T>(f: impl FnOnce() -> T) -> T {
+    let _modal = super::super::native_services::enter_native_modal();
+    f()
+}
+
+/// 将更新引擎终态映射为菜单状态与主界面反馈；仅验签确认有更新时返回 Available。
+///
+/// 取消（仅退出/恢复触发的令牌取消）不覆盖界面，其余终态都清空过期提示点或给出
+/// 明确的不可用/失败原因；原生更新对话框已提供细节时这里保持简短可读的反馈。
+fn present_update_outcome(
+    outcome: UpdateOutcome,
+) -> Option<(UpdateCheckState, Option<ActionFeedback>)> {
+    let feedback = |kind, title: &str, detail: Option<String>| {
+        Some(ActionFeedback {
+            kind,
+            title: title.to_owned(),
+            detail,
+            action: None,
+        })
+    };
+    match outcome {
+        UpdateOutcome::Cancelled => None,
+        UpdateOutcome::Unconfigured { .. } => Some((
+            UpdateCheckState::Unavailable,
+            feedback(
+                FeedbackKind::Warning,
+                "更新检查不可用",
+                Some("当前构建未配置有效的更新源，请按提示手动升级。".to_owned()),
+            ),
+        )),
+        UpdateOutcome::UnsupportedPlatform => Some((
+            UpdateCheckState::Unavailable,
+            feedback(
+                FeedbackKind::Warning,
+                "更新检查不可用",
+                Some("当前平台没有可用的更新包，请按提示手动升级。".to_owned()),
+            ),
+        )),
+        UpdateOutcome::UpToDate { current } => Some((
+            UpdateCheckState::UpToDate,
+            feedback(
+                FeedbackKind::Info,
+                "当前已是最新版本",
+                Some(format!("Runba {current}")),
+            ),
+        )),
+        UpdateOutcome::Declined => Some((
+            UpdateCheckState::Available,
+            feedback(
+                FeedbackKind::Info,
+                "发现新版本",
+                Some("已取消本次下载，可稍后再次检查更新。".to_owned()),
+            ),
+        )),
+        UpdateOutcome::Deferred { .. } => Some((
+            UpdateCheckState::Available,
+            feedback(
+                FeedbackKind::Info,
+                "更新已暂存",
+                Some("可稍后再次检查并确认安装。".to_owned()),
+            ),
+        )),
+        UpdateOutcome::FolderOpened { .. } => Some((
+            UpdateCheckState::Available,
+            feedback(
+                FeedbackKind::Info,
+                "已打开暂存文件夹",
+                Some("可在其中手动运行已校验的安装包。".to_owned()),
+            ),
+        )),
+        UpdateOutcome::HandoffRequested { .. } => Some((
+            UpdateCheckState::Available,
+            feedback(
+                FeedbackKind::Success,
+                "正在安排安装",
+                Some("应用退出后将交接已验证的安装包。".to_owned()),
+            ),
+        )),
+        UpdateOutcome::PortableManualGuide { version } => Some((
+            UpdateCheckState::Available,
+            feedback(
+                FeedbackKind::Info,
+                "发现新版本",
+                Some(format!("便携版 Runba {version} 请按提示手动升级。")),
+            ),
+        )),
+        UpdateOutcome::Failed => Some((
+            UpdateCheckState::Failed,
+            feedback(
+                FeedbackKind::Error,
+                "更新检查失败",
+                Some("未完成检查，可稍后重试。".to_owned()),
+            ),
+        )),
     }
 }
 
@@ -723,6 +869,74 @@ mod tests {
             launcher.validate_handoff_target(&path, &wrong_name),
             Err(HandoffError::Verification(_))
         ));
+    }
+
+    /// 更新终态只在可信清单确认有更新时进入 Available；不可用/失败必须清空旧提示点。
+    #[test]
+    fn update_outcomes_drive_menu_state_without_false_latest() {
+        assert!(present_update_outcome(UpdateOutcome::Cancelled).is_none());
+        for outcome in [
+            UpdateOutcome::Unconfigured { invalid: false },
+            UpdateOutcome::Unconfigured { invalid: true },
+            UpdateOutcome::UnsupportedPlatform,
+        ] {
+            let (state, feedback) = present_update_outcome(outcome).expect("不可用应有反馈");
+            assert_eq!(state, UpdateCheckState::Unavailable);
+            assert!(!state.has_update());
+            assert!(feedback.is_some());
+        }
+        let (state, feedback) = present_update_outcome(UpdateOutcome::UpToDate {
+            current: "1.0.0".to_owned(),
+        })
+        .expect("最新应有反馈");
+        assert_eq!(state, UpdateCheckState::UpToDate);
+        assert!(!state.has_update());
+        assert!(
+            feedback
+                .as_ref()
+                .is_some_and(|item| item.title.contains("最新"))
+        );
+        for outcome in [
+            UpdateOutcome::Declined,
+            UpdateOutcome::Deferred {
+                staged_path: PathBuf::from("unused"),
+            },
+            UpdateOutcome::FolderOpened {
+                staged_path: PathBuf::from("unused"),
+            },
+            UpdateOutcome::HandoffRequested {
+                staged_path: PathBuf::from("unused"),
+            },
+            UpdateOutcome::PortableManualGuide {
+                version: "2.0.0".to_owned(),
+            },
+        ] {
+            let (state, feedback) = present_update_outcome(outcome).expect("有更新应有反馈");
+            assert_eq!(state, UpdateCheckState::Available);
+            assert!(state.has_update());
+            assert!(feedback.is_some());
+        }
+        let (state, feedback) =
+            present_update_outcome(UpdateOutcome::Failed).expect("失败应有反馈");
+        assert_eq!(state, UpdateCheckState::Failed);
+        assert!(!state.has_update());
+        assert!(feedback.is_some_and(|item| item.kind == FeedbackKind::Error));
+    }
+
+    /// 更新对话框模态辅助在正常返回与 panic 展开后都归还计数，避免父窗口永久不隐藏。
+    #[test]
+    fn update_modal_helper_releases_count_on_return_and_panic() {
+        let _serial = super::super::super::native_services::modal::modal_test_lock();
+        assert!(!super::super::super::native_services::native_modal_active());
+        let active_inside =
+            with_update_modal(super::super::super::native_services::native_modal_active);
+        assert!(active_inside);
+        assert!(!super::super::super::native_services::native_modal_active());
+        let panicked = std::panic::catch_unwind(|| {
+            with_update_modal(|| panic!("模拟更新对话框异常"));
+        });
+        assert!(panicked.is_err());
+        assert!(!super::super::super::native_services::native_modal_active());
     }
 
     /// rfd 按钮结果映射对关闭/取消和自定义按钮标签保持保守，避免误触发安装。

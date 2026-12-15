@@ -504,16 +504,21 @@ mod acceptance {
     use super::*;
 
     use gpui_kit::{
-        App, AppContext as _, AsyncApp, Bounds, EntityInputHandler as _, Focusable as _, Keystroke,
-        Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Render, Window,
-        WindowBounds, WindowHandle, WindowOptions, point, px, size,
+        App, AppContext as _, AsyncApp, Bounds, Entity, EntityInputHandler as _, Focusable as _,
+        Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Render,
+        Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
     };
     use runba_app_index::IndexConfig;
-    use runba_desktop::launcher::{LauncherRuntime, LauncherStartOptions, LivePlugins};
+    use runba_desktop::launcher::{LauncherRuntime, LauncherStartOptions, LivePlugins, PanelHost};
     use runba_infrastructure::{StorageEnvironment, StoragePaths};
-    use runba_launcher_view::{LauncherContext, ThemeKind};
+    use runba_launcher_view::{
+        BrandMenuAction, FeedbackKind, LauncherContext, ThemeKind, UpdateCheckState,
+        pending_host_ui_count,
+    };
+    use runba_nsh_runtime::HostServiceResult;
     use runba_platform::SessionConfig;
     use runba_plugin_center::{CenterTab, ManagementAction, NoticeAction, PluginCenterView};
+    use runba_plugin_host::{ClipboardBackend, ClipboardHistoryContent, HostAccessContext};
     use runba_plugin_manager::PluginState;
     use runba_settings_view::{CommandTab, FieldId, SettingsView, ThemeSetting, WindowWidth};
 
@@ -521,6 +526,183 @@ mod acceptance {
     const NSH_ID: &str = "dev.runba.p17.panel";
     const SCRIPT_COMMAND: &str = "plugin:dev.runba.p17.script:count";
     const PANEL_COMMAND: &str = "plugin:dev.runba.p17.panel:panel";
+
+    /// 主界面显式粘贴验收替身：只在内存保存文本并支持阻塞读取，不触碰真实剪贴板。
+    struct MockPasteClipboard {
+        content: std::sync::Mutex<Option<ClipboardHistoryContent>>,
+        reads: std::sync::atomic::AtomicUsize,
+        gate: std::sync::Mutex<Option<Arc<MockPasteGate>>>,
+    }
+
+    /// 可控阻塞闸门；用于在读取进行中关闭/分离面板并释放迟到回调。
+    struct MockPasteGate {
+        entered: std::sync::atomic::AtomicBool,
+        released: std::sync::atomic::AtomicBool,
+        lock: std::sync::Mutex<()>,
+        condvar: std::sync::Condvar,
+    }
+
+    impl MockPasteGate {
+        /// 创建未进入、未释放的读取闸门。
+        fn new() -> Self {
+            Self {
+                entered: std::sync::atomic::AtomicBool::new(false),
+                released: std::sync::atomic::AtomicBool::new(false),
+                lock: std::sync::Mutex::new(()),
+                condvar: std::sync::Condvar::new(),
+            }
+        }
+
+        /// 标记读取已进入闸门并等待测试释放。
+        fn wait_in_read(&self) {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                guard = self
+                    .condvar
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        /// 测试断言后台读取已到达阻塞点。
+        fn has_entered(&self) -> bool {
+            self.entered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// 释放阻塞读取；可重复调用。
+        fn release(&self) {
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.condvar.notify_all();
+        }
+    }
+
+    impl MockPasteClipboard {
+        /// 创建空文本剪贴板替身与阻塞闸门槽位。
+        fn new() -> Self {
+            Self {
+                content: std::sync::Mutex::new(None),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+                gate: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// 设置当前可粘贴文本；仅内存有效，不读取系统剪贴板。
+        fn set_text(&self, text: &str) {
+            *self
+                .content
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(ClipboardHistoryContent::Text(text.to_owned()));
+        }
+
+        /// 让下一次显式读取在读取计数后阻塞，返回可释放闸门。
+        fn block_next_read(&self) -> Arc<MockPasteGate> {
+            let gate = Arc::new(MockPasteGate::new());
+            *self
+                .gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate.clone());
+            gate
+        }
+
+        /// 当前累计显式读取次数；用于断言粘贴请求确实进入宿主通道。
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ClipboardBackend for MockPasteClipboard {
+        /// 兼容旧文本入口，复用同一显式粘贴读取。
+        fn read_text(&self, context: &HostAccessContext) -> HostServiceResult<Option<String>> {
+            match self.read_for_paste(context)? {
+                Some(ClipboardHistoryContent::Text(text)) => Ok(Some(text)),
+                _ => Ok(None),
+            }
+        }
+
+        /// 记录一次显式粘贴读取；按闸门阻塞后再返回内存快照。
+        fn read_for_paste(
+            &self,
+            _context: &HostAccessContext,
+        ) -> HostServiceResult<Option<ClipboardHistoryContent>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let content = self
+                .content
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait_in_read();
+            }
+            Ok(content)
+        }
+    }
+
+    /// 读取当前启动器逻辑宽度；面板顶栏按钮坐标与布局宽度共用，避免硬编码 800/680。
+    fn launcher_logical_width(cx: &mut AsyncApp, session: &LauncherRuntime) -> f32 {
+        let view = session.view().clone();
+        cx.update(|app| view.read(app).controller().width())
+    }
+
+    /// 嵌入面板顶栏按钮中心坐标：返回/关闭共用 48 高顶栏，右侧依次为独立/固定/关闭。
+    fn panel_topbar_button_x(width: f32, slot_from_right: usize) -> f32 {
+        width - 12.0 - 15.0 - slot_from_right as f32 * 40.0
+    }
+
+    /// 错误页操作按钮点击坐标：48 顶栏 + PanelHost 内部固定几何（132/34/24/132+8）。
+    fn panel_error_action_center(action_index: usize) -> (f32, f32) {
+        (
+            24.0 + action_index as f32 * (132.0 + 8.0) + 66.0,
+            48.0 + 132.0 + 17.0,
+        )
+    }
+
+    /// 读取面板 AppView 输入框文本；兼容嵌入与独立窗口两种宿主。
+    fn read_panel_input(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        detached: bool,
+    ) -> Result<Option<String>, String> {
+        let host = if detached {
+            session.detached_panel_entity()
+        } else {
+            session.active_panel_entity()
+        }
+        .ok_or("读取面板输入时面板不存在")?;
+        let app_entity = cx
+            .update(|app| host.read(app).app_entity())
+            .ok_or("读取面板输入时 AppView 缺失")?;
+        if detached {
+            let text = session
+                .with_detached_panel_window(cx, |window, app| {
+                    app_entity.update(app, |view, cx| {
+                        let mut adjusted = None;
+                        view.text_for_range(0..512, &mut adjusted, window, cx)
+                    })
+                })
+                .flatten();
+            Ok(text)
+        } else {
+            let window = session.window().ok_or("启动器窗口未打开")?;
+            with_window(cx, window, |window, app| {
+                app_entity.update(app, |view, cx| {
+                    let mut adjusted = None;
+                    view.text_for_range(0..512, &mut adjusted, window, cx)
+                })
+            })
+        }
+    }
 
     /// 等待用阻塞循环驱动主会话，同时让 GPUI 定时任务与后台线程有机会推进。
     async fn tick_once(cx: &mut AsyncApp, session: &mut LauncherRuntime) -> Result<(), String> {
@@ -879,6 +1061,142 @@ mod acceptance {
         pump(cx, session, 2).await
     }
 
+    /// 通过真实品牌菜单切换主窗口固定态，供多个阶段共享同一用户路径与持久化回读。
+    async fn set_window_pin_via_menu(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        desired: bool,
+    ) -> Result<(), String> {
+        let current = cx.update(|app| session.view().read(app).controller().window_pinned());
+        if current == desired {
+            return Ok(());
+        }
+        let view = session.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| view.open_brand_menu(cx));
+        });
+        pump(cx, session, 2).await?;
+        let launcher = session.window().ok_or("固定菜单前启动器窗口未打开")?;
+        for _ in 0..3 {
+            dispatch_key(cx, launcher, "down", None, false, false, false)?;
+        }
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        wait_until(cx, session, Duration::from_secs(5), |session| {
+            session.state().window_pinned == desired
+        })
+        .await?;
+        pump(cx, session, 2).await?;
+        Ok(())
+    }
+
+    /// 从真实搜索路径打开 NSH 面板并等待实例就绪；复用 P17 入口，不绕过权限链。
+    async fn open_nsh_panel_from_search(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+    ) -> Result<Entity<PanelHost>, String> {
+        set_query(cx, session, "p17panel").await?;
+        wait_for(cx, session, Duration::from_secs(10), |_cx, session| {
+            if session
+                .current_search()
+                .is_some_and(|search| search.matches.iter().any(|item| item.id == PANEL_COMMAND))
+            {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 2).await?;
+        let launcher = session.window().ok_or("打开面板前启动器窗口未显示")?;
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.active_panel_entity().is_some()
+        })
+        .await?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let Some(panel) = session.active_panel_entity() else {
+                return Ok(None);
+            };
+            let ready = cx.update(|app| {
+                let host = panel.read(app);
+                host.is_open() && host.request().is_some()
+            });
+            if ready { Ok(Some(())) } else { Ok(None) }
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        session
+            .active_panel_entity()
+            .ok_or_else(|| "搜索打开后面板实体缺失".to_owned())
+    }
+
+    /// 向当前面板发送一个测试宿主事件；兼容嵌入与独立窗口持有的同一实体。
+    fn send_panel_event(
+        cx: &mut AsyncApp,
+        session: &LauncherRuntime,
+        detached: bool,
+        event: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), String> {
+        let host = if detached {
+            session.detached_panel_entity()
+        } else {
+            session.active_panel_entity()
+        }
+        .ok_or_else(|| "发送面板事件时面板不存在".to_owned())?;
+        let channel = cx
+            .update(|app| host.read(app).host_channel())
+            .ok_or_else(|| "发送面板事件时 HostChannel 缺失".to_owned())?;
+        channel
+            .send(event, payload)
+            .map_err(|error| format!("发送面板事件失败：{error}"))
+    }
+
+    /// 在独立面板窗口派发真实鼠标点击；只操作本进程私有桌面窗口。
+    fn click_detached_at(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        x: f32,
+        y: f32,
+    ) -> Result<(), String> {
+        session
+            .with_detached_panel_window(cx, |window, app| {
+                let position = point(px(x), px(y));
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    app,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }),
+                    app,
+                );
+            })
+            .ok_or_else(|| "独立面板窗口不存在".to_owned())?;
+        Ok(())
+    }
+
+    /// 读取独立面板窗口逻辑视口宽度；窗口不存在时返回 None。
+    fn detached_panel_viewport(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+    ) -> Option<(f32, f32)> {
+        session.with_detached_panel_window(cx, |window, _| {
+            let viewport = window.viewport_size();
+            (viewport.width.as_f32(), viewport.height.as_f32())
+        })
+    }
+
     /// 打开插件中心：使用真实品牌菜单（默认首项插件中心）+ Enter 键盘路径。
     async fn open_center_via_menu(
         cx: &mut AsyncApp,
@@ -1171,6 +1489,1471 @@ mod acceptance {
         Ok(())
     }
 
+    /// P25p 第 7 项：主窗口失焦隐藏、菜单与固定抑制、真实品牌菜单持久固定。
+    async fn run_p25p_focus_pin(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        runba_exe: &Path,
+        profile: &str,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        // 7. 主窗口失焦自动隐藏、菜单/固定抑制与持久固定态。
+        let probe = open_activation_probe_window(cx).await?;
+        wait_launcher_active(cx, session, false).await?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_none() && !session.status().visible
+        })
+        .await?;
+        pump(cx, session, 3).await?;
+        let hidden_on_blur = session.window().is_none() && !session.status().visible;
+        cx.update(|app| {
+            let _ = probe.update(app, |_, window, _| window.remove_window());
+        });
+        pump(cx, session, 2).await?;
+        let toggle_hidden =
+            client_while_pumping(cx, session, runba_exe, &["toggle", "--profile", profile]).await?;
+        if !toggle_hidden.status.success() {
+            return Err(format!(
+                "自动隐藏后 toggle 重显失败：{}",
+                String::from_utf8_lossy(&toggle_hidden.stderr)
+            ));
+        }
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_some() && session.status().visible
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let (query_after_blur, _) = launcher_query_selected(cx, session);
+        record(
+            checks,
+            "focus_loss_hides_unpinned_launcher_and_toggle_restores",
+            hidden_on_blur && query_after_blur.is_empty(),
+            format!("hidden={hidden_on_blur} query_after={query_after_blur:?}"),
+        );
+
+        // 菜单打开时失焦不隐藏：品牌菜单 overlay 抑制误隐藏。
+        let view = session.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| view.open_brand_menu(cx));
+        });
+        pump(cx, session, 2).await?;
+        let probe = open_activation_probe_window(cx).await?;
+        wait_launcher_active(cx, session, false).await?;
+        pump(cx, session, 6).await?;
+        let menu_suppressed_hide = session.window().is_some() && session.status().visible;
+        cx.update(|app| {
+            let _ = probe.update(app, |_, window, _| window.remove_window());
+        });
+        pump(cx, session, 2).await?;
+        let launcher = session.window().ok_or("菜单抑制后启动器窗口丢失")?;
+        with_window(cx, launcher, |window, _| window.activate_window())?;
+        wait_launcher_active(cx, session, true).await?;
+        dispatch_key(cx, launcher, "escape", None, false, false, false)?;
+        pump(cx, session, 2).await?;
+        let menu_closed = cx.update(|app| !session.view().read(app).controller().overlay_open());
+
+        // 通过品牌菜单真实切换持久固定，再验证固定后失焦保持可见。
+        let view = session.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| view.open_brand_menu(cx));
+        });
+        pump(cx, session, 2).await?;
+        let launcher = session.window().ok_or("固定菜单前启动器窗口未打开")?;
+        for _ in 0..3 {
+            dispatch_key(cx, launcher, "down", None, false, false, false)?;
+        }
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        wait_until(cx, session, Duration::from_secs(5), |session| {
+            session.state().window_pinned
+        })
+        .await?;
+        pump(cx, session, 2).await?;
+        let view_pinned = cx.update(|app| session.view().read(app).controller().window_pinned());
+        let probe = open_activation_probe_window(cx).await?;
+        wait_launcher_active(cx, session, false).await?;
+        pump(cx, session, 6).await?;
+        let pinned_suppressed_hide = session.window().is_some() && session.status().visible;
+        cx.update(|app| {
+            let _ = probe.update(app, |_, window, _| window.remove_window());
+        });
+        pump(cx, session, 2).await?;
+        let launcher = session.window().ok_or("固定失焦后启动器窗口丢失")?;
+        with_window(cx, launcher, |window, _| window.activate_window())?;
+        wait_launcher_active(cx, session, true).await?;
+        pump(cx, session, 2).await?;
+        record(
+            checks,
+            "menu_and_window_pin_suppress_blur_hide",
+            menu_closed
+                && menu_suppressed_hide
+                && session.state().window_pinned
+                && view_pinned
+                && pinned_suppressed_hide,
+            format!(
+                "menu_closed={menu_closed} menu_suppressed_hide={menu_suppressed_hide} state_pinned={} view_pinned={view_pinned} pinned_suppressed_hide={pinned_suppressed_hide}",
+                session.state().window_pinned
+            ),
+        );
+        // 后续子窗口/分离提示抑制验收必须在未固定主窗口状态下完成；
+        // 退出前再通过同一菜单路径重新固定以验证重启恢复。
+        set_window_pin_via_menu(cx, session, false).await?;
+        Ok(())
+    }
+
+    /// P25p3：原生模态期间失焦不误隐藏、计数恢复，以及主菜单更新检查状态与反馈。
+    async fn run_p25p3_native_modal_and_update_menu(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        runba_exe: &Path,
+        profile: &str,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        let view = session.view().clone();
+        let check_updates_entry = |cx: &mut AsyncApp| -> Option<(Option<String>, bool, bool)> {
+            cx.update(|app| {
+                view.read(app)
+                    .controller()
+                    .brand_menu_entries()
+                    .into_iter()
+                    .find(|entry| entry.action == BrandMenuAction::CheckUpdates)
+                    .map(|entry| (entry.shortcut, entry.dot, entry.enabled))
+            })
+        };
+
+        // 1) 未检查不得显示“最新”或提示点；可信 Available 才显示提示点。
+        let initial_entry = check_updates_entry(cx).ok_or("品牌菜单缺少检查更新入口")?;
+        let initial_ok = initial_entry.0.is_none() && !initial_entry.1 && initial_entry.2;
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.set_update_check_state(UpdateCheckState::Available, cx);
+            });
+        });
+        let available_entry = check_updates_entry(cx).ok_or("品牌菜单缺少检查更新入口")?;
+        let available_ok = available_entry.1 && available_entry.0.is_none();
+
+        // 2) 通过真实品牌菜单触发检查：Test 环境无协调器，进入不可用并给出清晰反馈，
+        // 同时清空旧更新提示点；菜单不再保留“检查中…”或旧的提示点。
+        cx.update(|app| {
+            view.update(app, |view, cx| view.open_brand_menu(cx));
+        });
+        pump(cx, session, 2).await?;
+        let launcher = session.window().ok_or("更新菜单验收前启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "down", None, false, false, false)?;
+        dispatch_key(cx, launcher, "down", None, false, false, false)?;
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        wait_for(cx, session, Duration::from_secs(5), |cx, session| {
+            let view = session.view().clone();
+            let state = cx.update(|app| view.read(app).controller().update_check_state());
+            if state == UpdateCheckState::Unavailable {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let unavailable_entry = check_updates_entry(cx).ok_or("品牌菜单缺少检查更新入口")?;
+        let unavailable_feedback = cx.update(|app| {
+            let controller = view.read(app).controller();
+            (
+                controller.update_available(),
+                controller.feedback().cloned(),
+                controller.update_check_state(),
+            )
+        });
+        let unavailable_ok = !unavailable_feedback.0
+            && unavailable_feedback.2 == UpdateCheckState::Unavailable
+            && !unavailable_entry.1
+            && unavailable_entry.2
+            && matches!(
+                unavailable_entry.0.as_deref(),
+                Some("不可用" | "Unavailable")
+            )
+            && unavailable_feedback.1.as_ref().is_some_and(|feedback| {
+                feedback.kind == FeedbackKind::Warning
+                    && feedback.title.contains("更新检查不可用")
+                    && feedback.detail.is_some()
+            });
+
+        // 3) 可信最新/失败状态互斥：仅“最新”显示文案且不显示提示点，失败清空提示点。
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.set_update_check_state(UpdateCheckState::UpToDate, cx);
+            });
+        });
+        let up_to_date_entry = check_updates_entry(cx).ok_or("品牌菜单缺少检查更新入口")?;
+        let up_to_date_ok = !up_to_date_entry.1
+            && matches!(up_to_date_entry.0.as_deref(), Some("最新" | "Up to date"));
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.set_update_check_state(UpdateCheckState::Failed, cx);
+            });
+        });
+        let failed_entry = check_updates_entry(cx).ok_or("品牌菜单缺少检查更新入口")?;
+        let failed_ok =
+            !failed_entry.1 && matches!(failed_entry.0.as_deref(), Some("失败" | "Failed"));
+        cx.update(|app| {
+            view.update(app, |view, cx| {
+                view.set_update_check_state(UpdateCheckState::Initial, cx);
+            });
+        });
+        record(
+            checks,
+            "update_menu_initial_not_latest_and_unavailable_feedback_clears_dot",
+            initial_ok && available_ok && unavailable_ok && up_to_date_ok && failed_ok,
+            format!(
+                "initial={initial_ok} available_dot={available_ok} unavailable={unavailable_ok} latest={up_to_date_ok} failed={failed_ok} feedback={:?}",
+                unavailable_feedback.1.map(|feedback| feedback.title)
+            ),
+        );
+
+        // 4) 原生模态期间失焦不隐藏；结束后计数归零，普通失焦隐藏恢复。
+        wait_launcher_active(cx, session, true).await?;
+        let modal_begun = session.begin_native_modal_for_testing();
+        let probe = open_activation_probe_window(cx).await?;
+        wait_launcher_active(cx, session, false).await?;
+        pump(cx, session, 6).await?;
+        let modal_suppressed = session.window().is_some()
+            && session.status().visible
+            && !session.native_modal_inactive_for_testing();
+        cx.update(|app| {
+            let _ = probe.update(app, |_, window, _| window.remove_window());
+        });
+        let launcher = session.window().ok_or("模态抑制后启动器窗口丢失")?;
+        with_window(cx, launcher, |window, _| window.activate_window())?;
+        wait_launcher_active(cx, session, true).await?;
+        pump(cx, session, 2).await?;
+        let modal_ended = session.end_native_modal_for_testing();
+        let modal_restored = modal_ended && session.native_modal_inactive_for_testing();
+        let probe = open_activation_probe_window(cx).await?;
+        wait_launcher_active(cx, session, false).await?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_none() && !session.status().visible
+        })
+        .await?;
+        pump(cx, session, 3).await?;
+        let hidden_after_modal = session.window().is_none() && !session.status().visible;
+        cx.update(|app| {
+            let _ = probe.update(app, |_, window, _| window.remove_window());
+        });
+        pump(cx, session, 2).await?;
+        let toggle =
+            client_while_pumping(cx, session, runba_exe, &["toggle", "--profile", profile]).await?;
+        if !toggle.status.success() {
+            return Err(format!(
+                "模态验收后 toggle 重显失败：{}",
+                String::from_utf8_lossy(&toggle.stderr)
+            ));
+        }
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_some() && session.status().visible
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let launcher = session.window().ok_or("模态验收重显后启动器窗口丢失")?;
+        with_window(cx, launcher, |window, _| window.activate_window())?;
+        wait_launcher_active(cx, session, true).await?;
+        pump(cx, session, 2).await?;
+        record(
+            checks,
+            "native_modal_suppresses_blur_hide_and_restores_after_close",
+            modal_begun && modal_suppressed && modal_restored && hidden_after_modal,
+            format!(
+                "begun={modal_begun} suppressed={modal_suppressed} restored={modal_restored} hidden_after={hidden_after_modal}"
+            ),
+        );
+        Ok(())
+    }
+
+    /// P25p 第 8 项：独立打开原地转移实时保留输入与实例，并验证缩放和关闭回收。
+    async fn run_p25p_detach_in_place(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        let engine = session
+            .live_plugins()
+            .and_then(|live| live.engine())
+            .ok_or("P25p 面板验收缺少插件引擎")?;
+        // 8. 独立打开：原位转移保留面板实例、输入与启动器查询；窗口真实可缩放并可从关闭按钮回收。
+        let panel = open_nsh_panel_from_search(cx, session).await?;
+        send_panel_event(cx, session, false, "p13.focus-input", serde_json::json!({}))?;
+        send_panel_event(
+            cx,
+            session,
+            false,
+            "p13.set-draft",
+            serde_json::json!({"text": "P25保留输入"}),
+        )?;
+        wait_for(
+            cx,
+            session,
+            Duration::from_secs(10),
+            |cx, session| match read_panel_input(cx, session, false)? {
+                Some(text) if text.contains("P25保留输入") => Ok(Some(text)),
+                _ => Ok(None),
+            },
+        )
+        .await?;
+        let old_instance = cx
+            .update(|app| panel.read(app).instance_id().map(str::to_owned))
+            .ok_or("面板实例缺失")?;
+        let old_app_entity =
+            cx.update(|app| panel.read(app).app_entity().map(|app| app.entity_id()));
+        let launcher = session.window().ok_or("分离前启动器窗口未打开")?;
+        let width = launcher_logical_width(cx, session);
+        click_at(cx, launcher, panel_topbar_button_x(width, 2), 24.0)?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.detached_panel_entity().is_some() && session.active_panel_entity().is_none()
+        })
+        .await?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            if detached_panel_viewport(cx, session).is_some() {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let detached_active = wait_for(cx, session, Duration::from_secs(5), |cx, session| {
+            if session.with_detached_panel_window(cx, |window, _| window.is_window_active())
+                == Some(true)
+            {
+                Ok(Some(true))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 6).await?;
+        let detached_host = session
+            .detached_panel_entity()
+            .ok_or("分离后面板实体缺失")?;
+        let detached_instance = cx
+            .update(|app| detached_host.read(app).instance_id().map(str::to_owned))
+            .unwrap_or_default();
+        let detached_app_entity = cx.update(|app| {
+            detached_host
+                .read(app)
+                .app_entity()
+                .map(|app| app.entity_id())
+        });
+        let detached_input = read_panel_input(cx, session, true)?;
+        let launcher_kept = session.window().is_some() && session.status().visible;
+        let viewport_before = detached_panel_viewport(cx, session).unwrap_or((0.0, 0.0));
+        session.with_detached_panel_window(cx, |window, _| {
+            window.resize(size(px(860.0), px(560.0)));
+        });
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let now = detached_panel_viewport(cx, session).unwrap_or((0.0, 0.0));
+            if (now.0 - viewport_before.0).abs() > 20.0 || (now.1 - viewport_before.1).abs() > 20.0
+            {
+                Ok(Some(now))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let viewport_after = detached_panel_viewport(cx, session).unwrap_or((0.0, 0.0));
+        // P25j3：关闭 NSH 独立面板只移除自身链，不得删除其他存活面板以它为祖先的链。
+        let live_child_instance = "p25p3-live-child-panel";
+        let live_child_chain = vec![NSH_ID.to_owned(), "dev.runba.p17.live-child".to_owned()];
+        let live_chain_bound =
+            session.bind_instance_chain_for_testing(live_child_instance, live_child_chain.clone());
+        pump(cx, session, 4).await?;
+        click_detached_at(cx, session, viewport_after.0 - 27.0, 24.0)?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.detached_panel_entity().is_none()
+        })
+        .await?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_some() && session.status().visible
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let (query_after_detached, _) = launcher_query_selected(cx, session);
+        let released = engine
+            .nsh_runtime()
+            .instance_status(&old_instance)
+            .is_none();
+        let live_chain_preserved =
+            session.instance_chain_for_testing(live_child_instance) == Some(live_child_chain);
+        let live_chain_released = session.release_instance_chain_for_testing(live_child_instance);
+        record(
+            checks,
+            "panel_close_keeps_other_live_ancestor_chain",
+            live_chain_bound && live_chain_preserved && live_chain_released,
+            format!(
+                "bound={live_chain_bound} preserved={live_chain_preserved} released={live_chain_released}"
+            ),
+        );
+        record(
+            checks,
+            "panel_detach_moves_live_instance_resizable_and_closes_cleanly",
+            detached_instance == old_instance
+                && detached_app_entity == old_app_entity
+                && detached_input
+                    .as_deref()
+                    .is_some_and(|text| text.contains("P25保留输入"))
+                && launcher_kept
+                && detached_active
+                && (viewport_after.0 - viewport_before.0).abs() > 20.0
+                && query_after_detached == "p17panel"
+                && released,
+            format!(
+                "same_instance={} same_app={} input={detached_input:?} launcher_kept={launcher_kept} detached_active={detached_active} viewport_before={viewport_before:?} viewport_after={viewport_after:?} query={query_after_detached:?} released={released}",
+                detached_instance == old_instance,
+                detached_app_entity == old_app_entity
+            ),
+        );
+        set_query(cx, session, "").await?;
+
+        Ok(())
+    }
+
+    /// P25p 第 9 项：IME 组合下不安全转移显示提示与选择，确认后新实例重开。
+    async fn run_p25p_detach_prompt(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        let engine = session
+            .live_plugins()
+            .and_then(|live| live.engine())
+            .ok_or("P25p 面板验收缺少插件引擎")?;
+        // 9. 不能安全转移时显示提示与选择：IME 组合态取消保持嵌入，确认后新实例重开。
+        let panel = open_nsh_panel_from_search(cx, session).await?;
+        let old_instance = cx
+            .update(|app| panel.read(app).instance_id().map(str::to_owned))
+            .unwrap_or_default();
+        let app_entity = cx
+            .update(|app| panel.read(app).app_entity())
+            .ok_or("分离提示前 AppView 缺失")?;
+        let launcher = session.window().ok_or("分离提示前启动器窗口未打开")?;
+        with_window(cx, launcher, |window, app| {
+            app_entity.update(app, |view, cx| {
+                view.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        })?;
+        pump(cx, session, 2).await?;
+        let width = launcher_logical_width(cx, session);
+        click_at(cx, launcher, panel_topbar_button_x(width, 2), 24.0)?;
+        wait_for(cx, session, Duration::from_secs(5), |cx, session| {
+            if cx.update(|app| session.view().read(app).panel_detach_prompt().is_some()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let prompt_pending =
+            session.active_panel_entity().is_some() && session.detached_panel_entity().is_none();
+        // 分离确认弹层本身属于宿主对话框：失焦必须保持父窗口与提示不丢失。
+        let probe = open_activation_probe_window(cx).await?;
+        wait_launcher_active(cx, session, false).await?;
+        pump(cx, session, 6).await?;
+        let prompt_suppressed_hide = session.window().is_some()
+            && session.status().visible
+            && cx.update(|app| session.view().read(app).panel_detach_prompt().is_some());
+        cx.update(|app| {
+            let _ = probe.update(app, |_, window, _| window.remove_window());
+        });
+        pump(cx, session, 2).await?;
+        let launcher = session.window().ok_or("提示抑制后启动器窗口丢失")?;
+        with_window(cx, launcher, |window, _| window.activate_window())?;
+        wait_launcher_active(cx, session, true).await?;
+        pump(cx, session, 2).await?;
+        let (cancel_x, cancel_y) = cx
+            .update(|app| {
+                session
+                    .view()
+                    .read(app)
+                    .panel_detach_prompt_button_center(false)
+            })
+            .ok_or("分离提示取消按钮坐标缺失")?;
+        let launcher = session.window().ok_or("取消提示前启动器窗口未打开")?;
+        click_at(cx, launcher, cancel_x, cancel_y)?;
+        wait_for(cx, session, Duration::from_secs(5), |cx, session| {
+            if cx.update(|app| session.view().read(app).panel_detach_prompt().is_none()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let cancelled_kept =
+            session.active_panel_entity().is_some() && session.detached_panel_entity().is_none();
+        let width = launcher_logical_width(cx, session);
+        click_at(cx, launcher, panel_topbar_button_x(width, 2), 24.0)?;
+        wait_for(cx, session, Duration::from_secs(5), |cx, session| {
+            if cx.update(|app| session.view().read(app).panel_detach_prompt().is_some()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let (confirm_x, confirm_y) = cx
+            .update(|app| {
+                session
+                    .view()
+                    .read(app)
+                    .panel_detach_prompt_button_center(true)
+            })
+            .ok_or("分离提示确认按钮坐标缺失")?;
+        pump(cx, session, 4).await?;
+        let launcher = session.window().ok_or("确认提示前启动器窗口未打开")?;
+        click_at(cx, launcher, confirm_x, confirm_y)?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.detached_panel_entity().is_some() && session.active_panel_entity().is_none()
+        })
+        .await?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            if detached_panel_viewport(cx, session).is_some() {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 6).await?;
+        let fresh_host = session
+            .detached_panel_entity()
+            .ok_or("确认分离后面板缺失")?;
+        let fresh_instance = cx
+            .update(|app| fresh_host.read(app).instance_id().map(str::to_owned))
+            .unwrap_or_default();
+        let fresh_open = cx.update(|app| fresh_host.read(app).is_open());
+        let old_released = engine
+            .nsh_runtime()
+            .instance_status(&old_instance)
+            .is_none();
+        let viewport = detached_panel_viewport(cx, session).unwrap_or((0.0, 0.0));
+        click_detached_at(cx, session, viewport.0 - 27.0, 24.0)?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.detached_panel_entity().is_none()
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        record(
+            checks,
+            "panel_detach_unsafe_prompts_and_reopens_fresh_on_confirm",
+            prompt_pending
+                && prompt_suppressed_hide
+                && cancelled_kept
+                && fresh_instance != old_instance
+                && fresh_open
+                && old_released,
+            format!(
+                "prompt_pending={prompt_pending} prompt_suppressed_hide={prompt_suppressed_hide} cancelled_kept={cancelled_kept} old={old_instance:?} fresh={fresh_instance:?} fresh_open={fresh_open} old_released={old_released}"
+            ),
+        );
+        set_query(cx, session, "").await?;
+
+        Ok(())
+    }
+
+    /// P25p2 第 4 项：强制重建分离失败时必须保留原嵌入面板、祖先链与已输入内容。
+    ///
+    /// 通过暂时移走已安装入口文件注入读取失败，真实走 ForceFresh 确认路径；失败后
+    /// 恢复文件并验证旧实例/AppView/输入与错误卡，随后从顶栏返回清理面板。
+    async fn run_p25p_force_detach_failure_preserves_input(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        let engine = session
+            .live_plugins()
+            .and_then(|live| live.engine())
+            .ok_or("P25p2 强制分离失败验收缺少插件引擎")?;
+        let panel = open_nsh_panel_from_search(cx, session).await?;
+        send_panel_event(cx, session, false, "p13.focus-input", serde_json::json!({}))?;
+        send_panel_event(
+            cx,
+            session,
+            false,
+            "p13.set-draft",
+            serde_json::json!({"text": "强制分离保留输入"}),
+        )?;
+        wait_for(
+            cx,
+            session,
+            Duration::from_secs(10),
+            |cx, session| match read_panel_input(cx, session, false)? {
+                Some(text) if text.contains("强制分离保留输入") => Ok(Some(text)),
+                _ => Ok(None),
+            },
+        )
+        .await?;
+        let old_instance = cx
+            .update(|app| panel.read(app).instance_id().map(str::to_owned))
+            .ok_or("P25p2 强制分离前面板实例缺失")?;
+        let old_app_entity = cx.update(|app| {
+            panel
+                .read(app)
+                .app_entity()
+                .map(|app_entity| app_entity.entity_id())
+        });
+        let app_entity = cx
+            .update(|app| panel.read(app).app_entity())
+            .ok_or("P25p2 强制分离前 AppView 缺失")?;
+        let launcher = session.window().ok_or("P25p2 强制分离前启动器窗口未打开")?;
+        with_window(cx, launcher, |window, app| {
+            app_entity.update(app, |view, cx| {
+                view.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        })?;
+        pump(cx, session, 2).await?;
+        let descriptor = engine
+            .resolve_descriptor(NSH_ID)
+            .map_err(|error| format!("读取 NSH 描述符失败：{}", error.message()))?;
+        let entry_path = descriptor.entry_path.ok_or("NSH 描述符缺少入口文件路径")?;
+        let backup_path = entry_path.with_extension("js.p25p2-bak");
+        let _ = fs::remove_file(&backup_path);
+        fs::rename(&entry_path, &backup_path)
+            .map_err(|error| format!("注入入口文件故障失败：{error}"))?;
+        let width = launcher_logical_width(cx, session);
+        click_at(cx, launcher, panel_topbar_button_x(width, 2), 24.0)?;
+        let wait_prompt = wait_for(cx, session, Duration::from_secs(5), |cx, session| {
+            if cx.update(|app| session.view().read(app).panel_detach_prompt().is_some()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await;
+        if let Err(error) = wait_prompt {
+            let _ = fs::rename(&backup_path, &entry_path);
+            return Err(error);
+        }
+        pump(cx, session, 4).await?;
+        let (confirm_x, confirm_y) = cx
+            .update(|app| {
+                session
+                    .view()
+                    .read(app)
+                    .panel_detach_prompt_button_center(true)
+            })
+            .ok_or("P25p2 强制分离确认按钮坐标缺失")?;
+        let launcher = session.window().ok_or("P25p2 强制分离确认前窗口丢失")?;
+        click_at(cx, launcher, confirm_x, confirm_y)?;
+        let wait_failure = wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let failed = cx.update(|app| {
+                let view = view.read(app);
+                view.panel_detach_prompt().is_none()
+                    && view
+                        .controller()
+                        .launch_error()
+                        .is_some_and(|error| error.reason.contains("强制独立打开失败"))
+            });
+            if failed
+                && session.active_panel_entity().is_some()
+                && session.detached_panel_entity().is_none()
+            {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await;
+        let restore_result = fs::rename(&backup_path, &entry_path)
+            .map_err(|error| format!("恢复入口文件失败：{error}"));
+        restore_result?;
+        wait_failure?;
+        pump(cx, session, 4).await?;
+        let active_host = session
+            .active_panel_entity()
+            .ok_or("P25p2 强制分离失败后原面板被关闭")?;
+        let (same_instance, same_app, still_open) = cx.update(|app| {
+            let host = active_host.read(app);
+            (
+                host.instance_id() == Some(old_instance.as_str()),
+                host.app_entity().map(|app_entity| app_entity.entity_id()) == old_app_entity,
+                host.is_open(),
+            )
+        });
+        let input = read_panel_input(cx, session, false)?;
+        let error_card = cx.update(|app| {
+            session
+                .view()
+                .read(app)
+                .controller()
+                .launch_error()
+                .is_some_and(|error| error.reason.contains("强制独立打开失败"))
+        });
+        let no_new_detached = session
+            .with_detached_panel_window(cx, |_window, _app| ())
+            .is_none();
+        record(
+            checks,
+            "panel_force_detach_failure_preserves_original_panel_and_input",
+            same_instance
+                && same_app
+                && still_open
+                && input
+                    .as_deref()
+                    .is_some_and(|text| text.contains("强制分离保留输入"))
+                && error_card
+                && no_new_detached,
+            format!(
+                "same_instance={same_instance} same_app={same_app} still_open={still_open} input={input:?} error_card={error_card} no_new_detached={no_new_detached}"
+            ),
+        );
+        let view = session.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| view.clear_launch_error(cx));
+        });
+        let launcher = session
+            .window()
+            .ok_or("P25p2 强制分离失败后启动器窗口丢失")?;
+        click_at(cx, launcher, 24.0, 24.0)?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.active_panel_entity().is_none()
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        set_query(cx, session, "").await?;
+        Ok(())
+    }
+
+    /// P25p2 第 3 项：授予运行时权限保留嵌入面板与显式资源，真实撤权才关闭并回收。
+    async fn run_p25p_permission_grant_keeps_panel(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        runba_exe: &Path,
+        profile: &str,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        let engine = session
+            .live_plugins()
+            .and_then(|live| live.engine())
+            .ok_or("P25p2 授权/撤权验收缺少插件引擎")?;
+        let service = session
+            .live_plugins()
+            .and_then(|live| live.settings_service())
+            .ok_or("P25p2 授权/撤权验收缺少设置服务")?;
+        let handle_path =
+            std::env::temp_dir().join(format!("runba-p17-p25p2-handle-{}.txt", std::process::id()));
+        fs::write(&handle_path, b"p25p2-explicit-handle")
+            .map_err(|error| format!("写入显式资源临时文件失败：{error}"))?;
+        let outcome: Result<(), String> = async {
+            let context = LauncherContext::from_paths(std::slice::from_ref(&handle_path));
+            let view = session.view().clone();
+            cx.update(|app| {
+                view.update(app, |view, cx| {
+                    if let Some(context) = context {
+                        view.set_context(context, cx);
+                    }
+                });
+            });
+            wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+                let view = session.view().clone();
+                let matched = cx.update(|app| {
+                    view.read(app)
+                        .controller()
+                        .data()
+                        .context_matches
+                        .iter()
+                        .any(|item| item.id == PANEL_COMMAND)
+                });
+                if matched { Ok(Some(())) } else { Ok(None) }
+            })
+            .await?;
+            pump(cx, session, 2).await?;
+            let launcher = session.window().ok_or("P25p2 授权验收前启动器窗口未打开")?;
+            dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+            wait_until(cx, session, Duration::from_secs(10), |session| {
+                session.active_panel_entity().is_some()
+            })
+            .await?;
+            wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+                let Some(panel) = session.active_panel_entity() else {
+                    return Ok(None);
+                };
+                if cx.update(|app| panel.read(app).is_open()) {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+            pump(cx, session, 4).await?;
+            let panel = session
+                .active_panel_entity()
+                .ok_or("P25p2 授权验收面板打开后缺失")?;
+            let old_instance = cx
+                .update(|app| panel.read(app).instance_id().map(str::to_owned))
+                .unwrap_or_default();
+            let old_app_entity = cx.update(|app| {
+                panel
+                    .read(app)
+                    .app_entity()
+                    .map(|app_entity| app_entity.entity_id())
+            });
+            send_panel_event(cx, session, false, "p13.focus-input", serde_json::json!({}))?;
+            send_panel_event(
+                cx,
+                session,
+                false,
+                "p13.set-draft",
+                serde_json::json!({"text": "P25p4授权保留输入"}),
+            )?;
+            wait_for(
+                cx,
+                session,
+                Duration::from_secs(10),
+                |cx, session| match read_panel_input(cx, session, false)? {
+                    Some(text) if text.contains("P25p4授权保留输入") => Ok(Some(text)),
+                    _ => Ok(None),
+                },
+            )
+            .await?;
+            let call_logs = || -> Vec<String> {
+                engine
+                    .nsh_runtime()
+                    .logs()
+                    .into_iter()
+                    .filter_map(|entry| {
+                        entry
+                            .message
+                            .strip_prefix("p25p4.calls:")
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            };
+            let before_calls = call_logs().len();
+            send_panel_event(cx, session, false, "p25p4.calls", serde_json::json!({}))?;
+            wait_for(cx, session, Duration::from_secs(10), |_cx, _session| {
+                if call_logs().len() > before_calls {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+            let pre_grant_call = call_logs().last().cloned().unwrap_or_default();
+            let pre_grant_denied = pre_grant_call.contains("\"clip\":\"permission-denied\"")
+                && pre_grant_call.contains("\"file\":\"permission-denied\"");
+            let resources_after_open = session
+                .live_plugins()
+                .map(|live| live.explicit_resource_count())
+                .unwrap_or(0);
+            let before_grant = engine
+                .manager()
+                .authorization(NSH_ID)
+                .is_ok_and(|snapshot| {
+                    snapshot.effective
+                        && !snapshot.has_permission("clipboard.read")
+                        && !snapshot.has_permission("files.open")
+                });
+            let clipboard_grant_ok = service.grant_permission(NSH_ID, "clipboard.read").is_ok();
+            let files_grant_ok = service.grant_permission(NSH_ID, "files.open").is_ok();
+            let grant_ok = clipboard_grant_ok && files_grant_ok;
+            pump(cx, session, 4).await?;
+            let panel = session
+                .active_panel_entity()
+                .ok_or("P25p2 grant 后面板被关闭")?;
+            let (panel_kept, same_instance, same_app) = cx.update(|app| {
+                let host = panel.read(app);
+                (
+                    host.is_open(),
+                    host.instance_id() == Some(old_instance.as_str()),
+                    host.app_entity().map(|app_entity| app_entity.entity_id())
+                        == old_app_entity,
+                )
+            });
+            let resources_kept = session
+                .live_plugins()
+                .map(|live| live.explicit_resource_count())
+                .unwrap_or(0);
+            let granted = engine.manager().authorization(NSH_ID).is_ok_and(|snapshot| {
+                snapshot.has_permission("clipboard.read") && snapshot.has_permission("files.open")
+            });
+            let after_grant_calls = call_logs().len();
+            send_panel_event(cx, session, false, "p25p4.calls", serde_json::json!({}))?;
+            wait_for(cx, session, Duration::from_secs(10), |_cx, _session| {
+                if call_logs().len() > after_grant_calls {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+            let post_grant_call = call_logs().last().cloned().unwrap_or_default();
+            let post_grant_call_ok = post_grant_call.contains("\"clip\":\"unsupported\"")
+                && post_grant_call.contains("\"file\":\"ok\"")
+                && !post_grant_call.contains("permission-denied")
+                && !post_grant_call.contains("calls-error");
+            let panel_after_call = session
+                .active_panel_entity()
+                .ok_or("P25p4 host.call 后存活面板丢失")?;
+            let (still_same_instance, still_same_app, still_open) = cx.update(|app| {
+                let host = panel_after_call.read(app);
+                (
+                    host.instance_id() == Some(old_instance.as_str()),
+                    host.app_entity().map(|app_entity| app_entity.entity_id())
+                        == old_app_entity,
+                    host.is_open(),
+                )
+            });
+            let input_after_grant = read_panel_input(cx, session, false)?;
+            let input_kept = input_after_grant
+                .as_deref()
+                .is_some_and(|text| text.contains("P25p4授权保留输入"));
+            send_panel_event(cx, session, false, "p25.hide", serde_json::json!({}))?;
+            wait_until(cx, session, Duration::from_secs(10), |session| {
+                session.window().is_none()
+                    && !session.status().visible
+                    && session.active_panel_entity().is_some()
+            })
+            .await?;
+            pump(cx, session, 4).await?;
+            let hidden_after_grant_action = session.window().is_none()
+                && !session.status().visible
+                && session.active_panel_entity().is_some();
+            let show_toggle = client_while_pumping(
+                cx,
+                session,
+                runba_exe,
+                &["toggle", "--profile", profile],
+            )
+            .await?;
+            if !show_toggle.status.success() {
+                return Err(format!(
+                    "P25p4 授权后切换显隐失败：{}",
+                    String::from_utf8_lossy(&show_toggle.stderr)
+                ));
+            }
+            wait_until(cx, session, Duration::from_secs(10), |session| {
+                session.window().is_some() && session.status().visible
+            })
+            .await?;
+            pump(cx, session, 4).await?;
+            let revoke_ok = service.revoke_permission(NSH_ID, "clipboard.read").is_ok();
+            wait_until(cx, session, Duration::from_secs(10), |session| {
+                session.active_panel_entity().is_none()
+                    && session.detached_panel_entity().is_none()
+            })
+            .await?;
+            pump(cx, session, 4).await?;
+            let resources_revoked = session
+                .live_plugins()
+                .map(|live| live.explicit_resource_count())
+                .unwrap_or(0);
+            let instance_released = engine
+                .nsh_runtime()
+                .instance_status(&old_instance)
+                .is_none();
+            record(
+                checks,
+                "grant_permission_keeps_panel_and_handles_revoke_closes",
+                before_grant
+                    && pre_grant_denied
+                    && grant_ok
+                    && panel_kept
+                    && same_instance
+                    && same_app
+                    && resources_after_open > 0
+                    && resources_kept == resources_after_open
+                    && granted
+                    && post_grant_call_ok
+                    && still_same_instance
+                    && still_same_app
+                    && still_open
+                    && input_kept
+                    && hidden_after_grant_action
+                    && revoke_ok
+                    && resources_revoked == 0
+                    && instance_released,
+                format!(
+                    "before_grant={before_grant} pre_call={pre_grant_call:?} grant_ok={grant_ok} panel_kept={panel_kept} same_instance={same_instance} same_app={same_app} resources_after_open={resources_after_open} resources_kept={resources_kept} granted={granted} post_call={post_grant_call:?} still_same={still_same_instance}/{still_same_app} still_open={still_open} input={input_after_grant:?} hidden_action={hidden_after_grant_action} revoke_ok={revoke_ok} resources_revoked={resources_revoked} instance_released={instance_released}"
+                ),
+            );
+            let view = session.view().clone();
+            cx.update(|app| {
+                view.update(app, |view, cx| view.clear_context(cx));
+            });
+            pump(cx, session, 2).await?;
+            set_query(cx, session, "").await?;
+            Ok(())
+        }
+        .await;
+        let _ = fs::remove_file(&handle_path);
+        outcome
+    }
+
+    /// P25p 第 10 项：接通 NSH window.hide / window.detach 面板动作。
+    async fn run_p25p_nsh_window_actions(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        runba_exe: &Path,
+        profile: &str,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        // 10. 接通 NSH window.hide / window.detach 面板动作。
+        let panel = open_nsh_panel_from_search(cx, session).await?;
+        let hidden_instance = cx
+            .update(|app| panel.read(app).instance_id().map(str::to_owned))
+            .unwrap_or_default();
+        send_panel_event(cx, session, false, "p25.hide", serde_json::json!({}))?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_none()
+                && !session.status().visible
+                && session.active_panel_entity().is_some()
+        })
+        .await?;
+        pump(cx, session, 3).await?;
+        let hide_survived = cx.update(|app| {
+            session.active_panel_entity().is_some_and(|panel| {
+                panel.read(app).instance_id() == Some(hidden_instance.as_str())
+            })
+        });
+        let show_hidden =
+            client_while_pumping(cx, session, runba_exe, &["toggle", "--profile", profile]).await?;
+        if !show_hidden.status.success() {
+            return Err(format!(
+                "NSH hide 后 toggle 重显失败：{}",
+                String::from_utf8_lossy(&show_hidden.stderr)
+            ));
+        }
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_some() && session.status().visible
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        send_panel_event(cx, session, false, "p25.detach", serde_json::json!({}))?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.detached_panel_entity().is_some() && session.active_panel_entity().is_none()
+        })
+        .await?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            if detached_panel_viewport(cx, session).is_some() {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 6).await?;
+        let detached_host = session
+            .detached_panel_entity()
+            .ok_or("NSH detach 后面板缺失")?;
+        let detach_same_instance = cx
+            .update(|app| detached_host.read(app).instance_id() == Some(hidden_instance.as_str()));
+        let viewport = detached_panel_viewport(cx, session).unwrap_or((0.0, 0.0));
+        click_detached_at(cx, session, viewport.0 - 27.0, 24.0)?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.detached_panel_entity().is_none()
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        record(
+            checks,
+            "nsh_window_hide_and_detach_actions_wired",
+            hide_survived && detach_same_instance,
+            format!("hide_survived={hide_survived} detach_same_instance={detach_same_instance}"),
+        );
+        set_query(cx, session, "").await?;
+
+        Ok(())
+    }
+
+    /// P25p 第 10b 项：撤权停止独立面板实例并完整回收，随后恢复授权供后续验收。
+    async fn run_p25p_revoke_cleanup(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        let engine = session
+            .live_plugins()
+            .and_then(|live| live.engine())
+            .ok_or("P25p 撤权验收缺少插件引擎")?;
+        let panel = open_nsh_panel_from_search(cx, session).await?;
+        let old_instance = cx
+            .update(|app| panel.read(app).instance_id().map(str::to_owned))
+            .unwrap_or_default();
+        let launcher = session.window().ok_or("撤权前启动器窗口未打开")?;
+        let width = launcher_logical_width(cx, session);
+        click_at(cx, launcher, panel_topbar_button_x(width, 2), 24.0)?;
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.detached_panel_entity().is_some() && session.active_panel_entity().is_none()
+        })
+        .await?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            if detached_panel_viewport(cx, session).is_some() {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 6).await?;
+        let detached_ready = session.detached_panel_entity().is_some_and(|host| {
+            cx.update(|app| host.read(app).instance_id() == Some(old_instance.as_str()))
+        });
+        let service = session
+            .live_plugins()
+            .and_then(|live| live.settings_service())
+            .ok_or("P25p 撤权验收缺少设置服务")?;
+        let revoke_ok = service.revoke_permission(NSH_ID, "window").is_ok();
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.detached_panel_entity().is_none() && session.active_panel_entity().is_none()
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let released = engine
+            .nsh_runtime()
+            .instance_status(&old_instance)
+            .is_none();
+        let grant_ok = service.grant_permission(NSH_ID, "window").is_ok();
+        pump(cx, session, 4).await?;
+        record(
+            checks,
+            "panel_permission_revoke_stops_detached_instance_and_reclaims",
+            detached_ready && revoke_ok && released && grant_ok,
+            format!(
+                "detached_ready={detached_ready} revoke_ok={revoke_ok} released={released} grant_ok={grant_ok}"
+            ),
+        );
+        set_query(cx, session, "").await?;
+        Ok(())
+    }
+
+    /// P25p 第 11 项：内存剪贴板粘贴回调出现，隐藏窗口后迟到回调销毁。
+    async fn run_p25p_paste_callback(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        runba_exe: &Path,
+        profile: &str,
+        paste_clipboard: &MockPasteClipboard,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), String> {
+        // 11. 粘贴回调出现与销毁：内存剪贴板进入上下文；隐藏窗口后迟到回调被清空。
+        paste_clipboard.set_text("p17-paste-visible");
+        let launcher = session.window().ok_or("粘贴验收前启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", Some("v"), true, false, false)?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let view = session.view().clone();
+            let applied = cx.update(|app| {
+                let view = view.read(app);
+                view.controller()
+                    .context()
+                    .is_some_and(|context| context.input == "p17-paste-visible")
+                    && !view.controller().paste_pending()
+            });
+            if applied { Ok(Some(())) } else { Ok(None) }
+        })
+        .await?;
+        let paste_appeared = cx.update(|app| {
+            session
+                .view()
+                .read(app)
+                .controller()
+                .context()
+                .is_some_and(|context| context.input == "p17-paste-visible")
+        }) && paste_clipboard.reads() == 1;
+        let view = session.view().clone();
+        cx.update(|app| {
+            view.update(app, |view, cx| view.clear_context(cx));
+        });
+        pump(cx, session, 2).await?;
+        paste_clipboard.set_text("p17-paste-late");
+        let gate = paste_clipboard.block_next_read();
+        let launcher = session.window().ok_or("迟到粘贴前启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "v", Some("v"), true, false, false)?;
+        wait_until(cx, session, Duration::from_secs(10), |_session| {
+            gate.has_entered()
+        })
+        .await?;
+        let hide_paste =
+            client_while_pumping(cx, session, runba_exe, &["toggle", "--profile", profile]).await?;
+        if !hide_paste.status.success() {
+            return Err(format!(
+                "迟到粘贴隐藏窗口失败：{}",
+                String::from_utf8_lossy(&hide_paste.stderr)
+            ));
+        }
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_none() && !session.status().visible
+        })
+        .await?;
+        gate.release();
+        pump(cx, session, 8).await?;
+        let late_cleared = pending_host_ui_count() == 0
+            && cx.update(|app| {
+                let view = session.view().read(app);
+                view.controller().context().is_none() && !view.controller().paste_pending()
+            });
+        let show_after_paste =
+            client_while_pumping(cx, session, runba_exe, &["toggle", "--profile", profile]).await?;
+        if !show_after_paste.status.success() {
+            return Err(format!(
+                "迟到粘贴后 toggle 重显失败：{}",
+                String::from_utf8_lossy(&show_after_paste.stderr)
+            ));
+        }
+        wait_until(cx, session, Duration::from_secs(10), |session| {
+            session.window().is_some() && session.status().visible
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let late_still_absent = cx.update(|app| {
+            let view = session.view().read(app);
+            view.controller().context().is_none() && !view.controller().paste_pending()
+        });
+        record(
+            checks,
+            "paste_callback_appears_and_late_result_is_destroyed_on_hide",
+            paste_appeared && late_cleared && late_still_absent,
+            format!(
+                "paste_appeared={paste_appeared} reads={} late_cleared={late_cleared} late_still_absent={late_still_absent}",
+                paste_clipboard.reads()
+            ),
+        );
+
+        Ok(())
+    }
+
+    /// P25p 第 12 项：面板错误页诊断、重新加载、重试、禁用与实例回收。
+    async fn run_p25p_panel_error_actions(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        checks: &mut Vec<Check>,
+    ) -> Result<Option<String>, String> {
+        let engine = session
+            .live_plugins()
+            .and_then(|live| live.engine())
+            .ok_or("P25p 面板验收缺少插件引擎")?;
+        // 12. 面板失败页：诊断、重新加载、重试与禁用可用并完整回收实例。
+        let panel = open_nsh_panel_from_search(cx, session).await?;
+        let first_instance = cx
+            .update(|app| panel.read(app).instance_id().map(str::to_owned))
+            .unwrap_or_default();
+        send_panel_event(cx, session, false, "p13.throw", serde_json::json!({}))?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let Some(panel) = session.active_panel_entity() else {
+                return Ok(None);
+            };
+            let failed = cx.update(|app| panel.read(app).error().is_some());
+            if failed { Ok(Some(())) } else { Ok(None) }
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let launcher = session.window().ok_or("错误页操作前启动器窗口未打开")?;
+        let (diag_x, diag_y) = panel_error_action_center(2);
+        click_at(cx, launcher, diag_x, diag_y)?;
+        wait_for(cx, session, Duration::from_secs(5), |cx, session| {
+            let Some(panel) = session.active_panel_entity() else {
+                return Ok(None);
+            };
+            if cx.update(|app| panel.read(app).diagnostics_visible()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let diagnostics_lines = cx
+            .update(|app| {
+                session
+                    .active_panel_entity()
+                    .map(|panel| panel.read(app).diagnostics_lines())
+            })
+            .unwrap_or_default();
+        let diagnostics_ok = diagnostics_lines.iter().any(|line| line.contains(NSH_ID))
+            && diagnostics_lines
+                .iter()
+                .any(|line| line.contains("Failures:"));
+        let (reload_x, reload_y) = panel_error_action_center(1);
+        click_at(cx, launcher, reload_x, reload_y)?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let Some(panel) = session.active_panel_entity() else {
+                return Ok(None);
+            };
+            if cx.update(|app| panel.read(app).is_open()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let second_instance = cx
+            .update(|app| {
+                session
+                    .active_panel_entity()
+                    .and_then(|panel| panel.read(app).instance_id().map(str::to_owned))
+            })
+            .unwrap_or_default();
+        send_panel_event(cx, session, false, "p13.throw", serde_json::json!({}))?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let Some(panel) = session.active_panel_entity() else {
+                return Ok(None);
+            };
+            if cx.update(|app| panel.read(app).error().is_some()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let launcher = session.window().ok_or("重试前启动器窗口未打开")?;
+        let (retry_x, retry_y) = panel_error_action_center(0);
+        click_at(cx, launcher, retry_x, retry_y)?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let Some(panel) = session.active_panel_entity() else {
+                return Ok(None);
+            };
+            if cx.update(|app| panel.read(app).is_open()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let third_instance = cx
+            .update(|app| {
+                session
+                    .active_panel_entity()
+                    .and_then(|panel| panel.read(app).instance_id().map(str::to_owned))
+            })
+            .unwrap_or_default();
+        send_panel_event(cx, session, false, "p13.throw", serde_json::json!({}))?;
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let Some(panel) = session.active_panel_entity() else {
+                return Ok(None);
+            };
+            if cx.update(|app| panel.read(app).error().is_some()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, session, 4).await?;
+        let launcher = session.window().ok_or("禁用前启动器窗口未打开")?;
+        // P25j3：真正禁用插件后必须回收包含该插件的祖先链，同时保留无关插件的链。
+        let revoke_chain_id = "p25p3-disable-ancestor-chain";
+        let keep_chain_id = "p25p3-disable-unrelated-chain";
+        let revoke_bound = session.bind_instance_chain_for_testing(
+            revoke_chain_id,
+            vec![
+                NSH_ID.to_owned(),
+                "dev.runba.p17.disable-dependent".to_owned(),
+            ],
+        );
+        let keep_bound = session.bind_instance_chain_for_testing(
+            keep_chain_id,
+            vec![
+                "dev.runba.p17.unrelated-a".to_owned(),
+                "dev.runba.p17.unrelated-b".to_owned(),
+            ],
+        );
+        let (disable_x, disable_y) = panel_error_action_center(3);
+        click_at(cx, launcher, disable_x, disable_y)?;
+        wait_until(cx, session, Duration::from_secs(15), |session| {
+            session.active_panel_entity().is_none()
+                && !session.catalog().contains_key(PANEL_COMMAND)
+        })
+        .await?;
+        pump(cx, session, 6).await?;
+        let disabled_state = engine
+            .manager()
+            .get_plugin(NSH_ID)
+            .is_ok_and(|details| details.summary.state == PluginState::Disabled);
+        let disable_chain_revoked = session
+            .instance_chain_for_testing(revoke_chain_id)
+            .is_none();
+        let unrelated_chain_kept = session.instance_chain_for_testing(keep_chain_id).is_some();
+        let unrelated_chain_released = session.release_instance_chain_for_testing(keep_chain_id);
+        record(
+            checks,
+            "plugin_disable_revokes_containing_chains_and_preserves_unrelated",
+            revoke_bound
+                && keep_bound
+                && disable_chain_revoked
+                && unrelated_chain_kept
+                && unrelated_chain_released,
+            format!(
+                "revoke_bound={revoke_bound} keep_bound={keep_bound} revoked={disable_chain_revoked} unrelated_kept={unrelated_chain_kept} released={unrelated_chain_released}"
+            ),
+        );
+        let stale_before = engine.nsh_runtime().stale_rejections();
+        let _ = engine
+            .nsh_runtime()
+            .dispatch_host_call(&first_instance, serde_json::json!({}));
+        let stale_rejected = engine.nsh_runtime().stale_rejections() > stale_before;
+        let instances_released = [
+            first_instance.as_str(),
+            second_instance.as_str(),
+            third_instance.as_str(),
+        ]
+        .iter()
+        .all(|id| engine.nsh_runtime().instance_status(id).is_none());
+        record(
+            checks,
+            "panel_error_actions_retry_reload_diagnostics_disable_and_reclaim",
+            diagnostics_ok
+                && first_instance != second_instance
+                && second_instance != third_instance
+                && disabled_state
+                && stale_rejected
+                && instances_released,
+            format!(
+                "diagnostics={diagnostics_ok} instances={first_instance:?}/{second_instance:?}/{third_instance:?} disabled={disabled_state} stale_rejected={stale_rejected} released={instances_released} diag_lines={}",
+                diagnostics_lines.len()
+            ),
+        );
+        // 重新启用插件并留下一个独立窗口面板，供退出流程验证关闭与实例回收。
+        let mut shutdown_instance = None;
+        let reenabled = session
+            .live_plugins()
+            .and_then(|live| live.center_backend())
+            .is_some_and(|center| center.enable_plugin(NSH_ID).is_ok());
+        if reenabled {
+            session.refresh_plugin_commands();
+            pump(cx, session, 4).await?;
+            if session.catalog().contains_key(PANEL_COMMAND) {
+                let panel = open_nsh_panel_from_search(cx, session).await?;
+                let instance_id = cx
+                    .update(|app| panel.read(app).instance_id().map(str::to_owned))
+                    .unwrap_or_default();
+                let launcher = session.window().ok_or("退出回收前启动器窗口未打开")?;
+                let width = launcher_logical_width(cx, session);
+                click_at(cx, launcher, panel_topbar_button_x(width, 2), 24.0)?;
+                wait_until(cx, session, Duration::from_secs(10), |session| {
+                    session.detached_panel_entity().is_some()
+                        && session.active_panel_entity().is_none()
+                })
+                .await?;
+                wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+                    if detached_panel_viewport(cx, session).is_some() {
+                        Ok(Some(()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await?;
+                pump(cx, session, 6).await?;
+                shutdown_instance = Some(instance_id);
+            }
+        }
+        record(
+            checks,
+            "plugin_reenabled_and_detached_panel_opened_for_exit_cleanup",
+            reenabled && shutdown_instance.is_some(),
+            format!(
+                "reenabled={reenabled} detached_open={}",
+                shutdown_instance.is_some()
+            ),
+        );
+        Ok(shutdown_instance)
+    }
+
     /// 真实桌面主验收流程；返回检查列表。
     pub async fn run_in_process(
         cx: &mut AsyncApp,
@@ -1277,8 +3060,47 @@ mod acceptance {
             }),
             &[("dist/main.js", b"globalThis.runbaMain = function ( {")],
         )?;
-        let nsh_source: &[u8] =
-            include_bytes!("../../nsh-runtime/fixtures/p13-plugin/dist/main.js");
+        let nsh_source_base = include_str!("../../nsh-runtime/fixtures/p13-plugin/dist/main.js");
+        // 验收夹具补充 NSH window.hide/window.detach 事件入口；只调用现有受控
+        // HostCall，不新增协议或绕过 window 权限校验。
+        let nsh_source = nsh_source_base.replace(
+            "report(\"ready\");",
+            r#"host.on("p25.hide", async () => {
+  try { await callHost("window.hide", {}); await report("p25.hide.ok"); }
+  catch (error) { await report("p25.hide.error:" + describe(error).code); }
+});
+host.on("p25.detach", async () => {
+  try { await callHost("window.detach", {}); await report("p25.detach.ok"); }
+  catch (error) { await report("p25.detach.error:" + describe(error).code); }
+});
+host.on("p25p4.calls", async () => {
+  try {
+    const stored = await callHost("storage.get", { key: "draft" });
+    if (!stored || stored.status !== "ok") {
+      await report("p25p4.calls-error:" + String(stored?.error?.code ?? "storage"));
+      return;
+    }
+    const clipped = await callHost("clipboard.readText", {});
+    const clip = clipped && clipped.status === "error"
+      ? String(clipped.error?.code ?? "error")
+      : "ok";
+    const fileHandle = params.context && params.context.handle && params.context.handle.id;
+    let file = "none";
+    if (fileHandle) {
+      const read = await callHost("files.readText", { handleId: fileHandle, maxBytes: 4096 });
+      if (read && read.status === "ok") {
+        file = read.result && read.result.text === "p25p2-explicit-handle" ? "ok" : "mismatch";
+      } else {
+        file = String(read && read.error && read.error.code || "error");
+      }
+    }
+    await report("p25p4.calls:" + JSON.stringify({ clip, file }));
+  } catch (error) {
+    await report("p25p4.calls-error:" + describe(error).code);
+  }
+});
+report("ready");"#,
+        );
         let nsh_package = write_runba_package(
             root,
             "p17-panel.runba",
@@ -1300,9 +3122,9 @@ mod acceptance {
                         "id": "panel",
                         "title": "P17 面板",
                         "keywords": ["p17panel", "panel"],
-                        "accepts": ["empty", "text", "json"],
+                        "accepts": ["empty", "text", "json", "file"],
                         "mode": "view",
-                        "permissions": ["storage"]
+                        "permissions": ["storage", "window", "clipboard.read", "files.open"]
                     },
                     {
                         "id": "note",
@@ -1310,12 +3132,12 @@ mod acceptance {
                         "keywords": ["p17note"],
                         "accepts": ["text"],
                         "mode": "view",
-                        "permissions": ["storage"]
+                        "permissions": ["storage", "window"]
                     }
                 ],
-                "permissions": ["storage"]
+                "permissions": ["storage", "window", "clipboard.read", "files.open"]
             }),
-            &[("dist/main.js", nsh_source)],
+            &[("dist/main.js", nsh_source.as_bytes())],
         )?;
 
         let paths = StoragePaths::under_root(StorageEnvironment::Test, root)
@@ -1351,6 +3173,8 @@ mod acceptance {
             .live_plugins()
             .ok_or_else(|| "默认启动未注入 LivePlugins".to_owned())?;
         let engine = live.engine().ok_or("PluginHostEngine 未打开")?;
+        let paste_clipboard = Arc::new(MockPasteClipboard::new());
+        live.set_host_clipboard_for_testing(paste_clipboard.clone());
         record(
             &mut checks,
             "default_composition_single_host_engine",
@@ -2088,6 +3912,20 @@ mod acceptance {
 
         // 1) 失焦再激活：打开并关闭独立探针窗口真实抢占/归还 OS 激活状态，
         // 激活观察器必须把焦点恢复到真实面板而不是启动器保留查询框。
+        // 先点击面板顶栏固定按钮，验证固定面板在真实失焦时抑制自动隐藏；
+        // 未固定时的自动隐藏另由下方独立窗口验收覆盖。
+        let launcher = session.window().ok_or("面板固定前面启动器窗口未打开")?;
+        let width = launcher_logical_width(cx, &session);
+        click_at(cx, launcher, panel_topbar_button_x(width, 1), 24.0)?;
+        wait_for(cx, &mut session, Duration::from_secs(5), |cx, session| {
+            if cx.update(|app| session.view().read(app).panel_pinned()) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        pump(cx, &mut session, 2).await?;
         let probe = open_activation_probe_window(cx).await?;
         wait_launcher_active(cx, &mut session, false).await?;
         cx.update(|app| {
@@ -2261,6 +4099,62 @@ mod acceptance {
             ),
         );
         set_query(cx, &mut session, "").await?;
+        Box::pin(run_p25p_focus_pin(
+            cx,
+            &mut session,
+            runba_exe,
+            &profile,
+            &mut checks,
+        ))
+        .await?;
+        Box::pin(run_p25p3_native_modal_and_update_menu(
+            cx,
+            &mut session,
+            runba_exe,
+            &profile,
+            &mut checks,
+        ))
+        .await?;
+        Box::pin(run_p25p_detach_in_place(cx, &mut session, &mut checks)).await?;
+        Box::pin(run_p25p_detach_prompt(cx, &mut session, &mut checks)).await?;
+        Box::pin(run_p25p_force_detach_failure_preserves_input(
+            cx,
+            &mut session,
+            &mut checks,
+        ))
+        .await?;
+        Box::pin(run_p25p_nsh_window_actions(
+            cx,
+            &mut session,
+            runba_exe,
+            &profile,
+            &mut checks,
+        ))
+        .await?;
+        Box::pin(run_p25p_permission_grant_keeps_panel(
+            cx,
+            &mut session,
+            runba_exe,
+            &profile,
+            &mut checks,
+        ))
+        .await?;
+        Box::pin(run_p25p_revoke_cleanup(cx, &mut session, &mut checks)).await?;
+        Box::pin(run_p25p_paste_callback(
+            cx,
+            &mut session,
+            runba_exe,
+            &profile,
+            &paste_clipboard,
+            &mut checks,
+        ))
+        .await?;
+        let shutdown_panel_instance =
+            Box::pin(run_p25p_panel_error_actions(cx, &mut session, &mut checks)).await?;
+        let detached_before_shutdown =
+            shutdown_panel_instance.is_some() && session.detached_panel_entity().is_some();
+        // 重新固定主窗口，让退出后的重启验证持久固定态确实被恢复。
+        set_window_pin_via_menu(cx, &mut session, true).await?;
 
         if let Some(error) = session.last_persist_error() {
             record(
@@ -2279,6 +4173,13 @@ mod acceptance {
         }
         let engine_before_shutdown = engine.clone();
         let shutdown = session.shutdown(cx).await;
+        let detached_released_after_shutdown =
+            shutdown_panel_instance.as_deref().is_some_and(|id| {
+                engine_before_shutdown
+                    .nsh_runtime()
+                    .instance_status(id)
+                    .is_none()
+            });
         record(
             &mut checks,
             "session_shutdown_stops_plugins_and_cleans_up",
@@ -2287,9 +4188,11 @@ mod acceptance {
                 && shutdown.cleanup.ipc_stopped
                 && shutdown.cleanup.mutex_released
                 && shutdown.host_error.is_none()
-                && engine_before_shutdown.script_runtime().worker_count() == 0,
+                && engine_before_shutdown.script_runtime().worker_count() == 0
+                && detached_before_shutdown
+                && detached_released_after_shutdown,
             format!(
-                "ui_closed={} hotkey={} ipc={} mutex={} host_error={:?} script_workers={}",
+                "ui_closed={} hotkey={} ipc={} mutex={} host_error={:?} script_workers={} detached_before={detached_before_shutdown} detached_released={detached_released_after_shutdown}",
                 shutdown.cleanup.ui_closed,
                 shutdown.cleanup.hotkey_unregistered,
                 shutdown.cleanup.ipc_stopped,
@@ -2356,6 +4259,15 @@ mod acceptance {
             format!(
                 "theme={restart_theme:?} controller_width={restart_layout_width} window_width={restart_window_width} shortcut={restart_shortcut:?} menu_shortcut={restart_show_shortcut:?}"
             ),
+        );
+        let restart_state_pinned = restarted.state().window_pinned;
+        let restart_view_pinned =
+            cx.update(|app| restarted.view().read(app).controller().window_pinned());
+        record(
+            &mut checks,
+            "restart_restores_persisted_window_pin",
+            restart_state_pinned && restart_view_pinned,
+            format!("state_pinned={restart_state_pinned} view_pinned={restart_view_pinned}"),
         );
         let restart_shutdown = restarted.shutdown(cx).await;
         record(

@@ -107,7 +107,107 @@ P25a 已在 Windows、macOS、Linux 注册 `.runba` 单文件打开入口，但�
 5. **隔离数据与生产 IPC 不混淆**：CLI open 与 start 共用 `resolve_start_context`，隔离根默认 `isolated`，测试使用唯一 profile + 临时根；真实 CLI 验收的 `status` 与安装状态都在隔离 profile 内，未连接生产命名管道/未触碰正式目录。
 6. **Unix `rebind`/`status` CLI 接线**：Unix IPC 与 CLI 分支均已接通；Linux 平台真实 Unix 套接字单元测试通过；Windows 上验证 Windows `status` 输出与通用 CLI 解析。
 
-## 四、限制与未覆盖
+## 四、P25o2 续派：忙碌态打开队列与逐个确认
+
+### 1. 根因与修复
+
+- **根因**：运行时先从自身队列弹出路径再调用插件中心 `import_local_path`；视图在安装确认、清除数据确认或任意后台任务进行时直接返回/仅提示，路径已从运行时的 `pending_open_files` 移除，导致打开请求被静默丢弃；CLI 在 IPC 受理后已输出“已转交打开插件包请求”，用户会误以为已排队。
+- **插件中心有界 FIFO 队列**（`plugin-center/src/{model,controller,view}.rs`）：
+  - `PluginCenterState` 新增 `queued_local_imports: Vec<QueuedLocalImport>` 与 `queued_local_import_count()`；新增 `MAX_QUEUED_LOCAL_IMPORTS = 16`、`QueuedLocalImport`（仅路径与文件名展示名，不读包内容）、`LocalImportQueueOutcome`（`Queued { position }` / `Duplicate { position }` / `Full { limit }`）。
+  - `PluginCenterController` 新增 `enqueue_local_import`、`pop_queued_local_import`、`queued_local_import_position`、`clear_queued_local_imports`；同一路径按路径相等去重并保留原位置，超过 16 个明确返回 `Full`。
+  - `PluginCenterView` 新增 `active_local_import_path` / `active_local_import_job` 跟踪当前本地预检与待确认包；同一路径正在预检/等待确认时只显示“该插件包正在处理中”回执，不重复排队也不覆盖当前确认。
+  - 忙碌判定覆盖：任意后台任务 `job`（刷新、下载/预检、确认安装、修复/管理动作）、安装确认弹层、清除数据确认弹层，以及恢复/修复提示 `recovery`。后台任务进行时视图仍不启动第二个任务；恢复提示按忙碌态等待关闭后继续。
+  - 新入队返回明确提示：`已加入打开队列`（含第 N 位与文件名），重复返回 `已在打开队列中`，满额返回 `打开队列已满`（含上限与未加入文件名）；顶栏副标题同时显示 `待打开 N 个`，即使确认弹层遮挡 toast 也能看到未丢失请求。
+  - 空闲自动推进：`apply_worker_event` 在每次完成/失败/取消事件后调用 `drain_queued_imports`；取消安装确认、确认安装完成/失败、取消清除数据、关闭恢复提示（`NoticeAction::DismissRecovery`、恢复横幅关闭按钮、toast 关闭按钮）均触发下一排队包预检。`drain_queued_imports` 只启动本地**预检**，确认弹层逐个出现，绝不自动调用 `confirm_install`；同一时间只允许一个未决确认。
+  - 预检结果失败时清理当前活动路径并继续后续队列；若 `apply_prepare_success` 因并发弹层返回 false，路径重新入队并给出回执而非丢失。
+- **运行时**（`crates/desktop/src/launcher/runtime.rs`）：
+  - `request_plugin_center` 在插件中心初始化中（`pending_center=true`）收到带导入路径的动作时，不再直接返回，而是回入有界 `pending_open_files`，待 `CenterReady` 后由下一 tick 交给插件中心排队/预检。
+  - 已打开的插件中心仍由视图统一排队、去重、回执与推进；运行时只负责校验并转交，不调用任何安装确认方法。
+  - 为保持与并行 P25p 已改的 `backend.rs`/`launcher-view` 工作树可编译，`runtime.rs` 补入既有 `ViewUpdate::WindowPinned` 到 `view.set_window_pinned` 的简单转发；P25p 接手后可按其面板接线扩展。
+- **拖放/文件选择**：移除 `drop_paths` 在确认弹层时直接静默返回的逻辑，统一走 `import_local_path` 队列/回执；恢复提示、确认或任务期间拖入 `.runba` 也保留请求。
+
+### 2. 新增/变更接口
+
+| 接口 | 说明 |
+|---|---|
+| `PluginCenterState::queued_local_imports` / `queued_local_import_count()` | 待打开本地包队列与长度，供回执、顶栏计数和验收核对 |
+| `QueuedLocalImport::{from_path, matches_path}`、`MAX_QUEUED_LOCAL_IMPORTS` | 有界队列数据与上限 16 |
+| `LocalImportQueueOutcome` | `Queued` / `Duplicate` / `Full` 三种明确入队结果 |
+| `PluginCenterController::{enqueue_local_import,pop_queued_local_import,queued_local_import_position,clear_queued_local_imports}` | 纯控制器 FIFO、去重、有界与满额拒绝 |
+| `PluginCenterView::import_local_path` | 行为变更：忙碌时入队并回执，空闲时自动逐个预检，确认仍逐个人工触发 |
+
+### 3. 验证证据（P25o2）
+
+环境：Windows 11 x64、Rust/Cargo 1.100.0、离线锁定依赖；私有桌面 `RunbaP25O-*` 与临时隔离根；安装确认仅在该隔离根 Test 环境执行，未触碰真实前台、正式用户数据、系统设置或 `target/soak`。
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p runba-plugin-center --lib --offline --locked` | **16 passed / 0 failed**（新增 `local_import_queue_is_bounded_deduped_and_fifo`） |
+| `cargo test -p runba-plugin-center --offline --locked --test input` | **4 passed / 0 failed** |
+| `cargo clippy -p runba-plugin-center --lib --tests --offline --locked -- -D warnings` | 通过，0 警告 |
+| `cargo build -p runba-desktop --offline --locked --bin runba --example p25_open_acceptance` + `target\debug\examples\p25_open_acceptance.exe --report target\p25-open-acceptance.json` | **PASS（23/23 checks）** |
+| `rustfmt --edition 2024 --check`（本轮改动文件）与 `git diff --check` | 通过（仅仓库既有 LF/CRLF 提示） |
+
+私有桌面 23 项覆盖新增场景：
+
+- 已有实例在确认打开时经真实 CLI 转交第二包：确认保持首包，第二包进入队列并显示“已加入打开队列”回执；重复 CLI 请求保持队列 1 项并显示“已在打开队列中”；同一活动包重复打开显示“该插件包正在处理中”。
+- 取消首个确认自动预检队列中的第二包且不安装；再取消回到空闲；重试首个包重新进入确认。
+- 队列中有第二包时确认安装首包：仅首包进入已安装列表，第二包安装确认逐个出现且未被自动确认；取消第二包后仅保留首包。
+- 清除数据确认弹层期间收到打开请求：弹层保持，新包排队并回执；取消清除数据后自动进入新包预检确认。
+- 后台预检任务进行时第二包排队并回执：任务完成先展示第一包确认且第二包仍在队列；取消第一包确认后第二包确认自动出现。
+- 恢复/修复提示存在时打开请求排队并回执；关闭恢复提示后自动进入确认；不触碰已安装首包和待打开包。
+- 有界满额：恢复提示忙碌下连续打开 17 个路径，队列固定 16 项，第 17 个显示“打开队列已满”明确回执，不增长、不覆盖已有请求。
+- 保留 P25o 既有冷启动、已有实例 Unicode 路径、取消不安装、非法路径拒绝、CLI `status`、真实 CLI 冷启动窗口与清理检查。
+
+### 4. P25o2 已知边界与缺口
+
+- **真实 UI 的修复动作**：本轮以恢复提示与后台预检任务覆盖忙碌态；`ManagementAction::Repair` 与其他后台动作共用 `state.job` 与 `ManagementDone`→`drain_queued_imports` 路径，未在私有桌面另行触发真实失败插件的修复按钮（后端修复事务沿用 P16 既有测试）。
+- **关闭插件中心窗口**：队列属于当前 `PluginCenterView` 生命周期；若用户在有待打开队列时主动关闭插件中心窗口，队列随视图销毁，不跨窗口持久化；已显示的回执与拒绝行为均在窗口存续期间有效。
+- **队列上限为视图级 16 项 + 运行时/平台待处理上限**：超过单层上限的请求会得到明确满额回执，不做无限堆积。
+- **并发工作树**：本轮仅改 `runtime.rs`、`plugin-center` 队列相关源码与测试、`p25_open_acceptance.rs`、`docs/P25-open.md`；当前工作树中 P25p/P25c 等并行改动（`launcher-view`、`backend.rs`、`panel.rs`、历史剪贴板等）保留未动；完整桌面全目标 clippy 可能因并行文件未完成的告警/死代码提示受影响，本轮针对 plugin-center 与本轮示例的严格检查通过。
+
+## 五、P25o3 续派：窗口失败保留重试与恢复代次隔离
+
+### 1. 根因与修复
+
+- **窗口失败/无句柄丢包**：旧实现在 `try_process_pending_open_files` 中先 `pop_front` 再调用 `request_plugin_center`；中心准备事件消费时 `open_center_window` 失败只报错，没有保留 `import`，而共享运行时句柄暂不可用时直接返回，用户已经收到 CLI“已转交”却在无窗口、无队列、仅一次错误卡的情况下丢失请求。
+  - 运行时 `pending_open_files` 改为“视图确认接收后才出队”：先校验队首路径，已有插件中心时调用视图 `try_import_local_path` 并检查 `LocalImportDispatchOutcome`；`Started`/`Queued`/`DuplicateActive`/`DuplicateQueued` 才移除，`RejectedFull` 保留队首继续退避等待。
+  - 无窗口时仅启动准备并保留队列；共享句柄缺失或 `CenterReady` 对应窗口创建失败时保留队首，按指数退避自动重试：200ms、400ms、800ms、1600ms、随后封顶 2000ms；主循环 `next_wait_timeout` 以重试截止时间截断空闲等待，避免热循环也不长期沉睡。
+  - 同一失败周期只报告一次错误卡（`host:plugin-center`/`host:open-file`），文案明确“已保留待打开插件包，将自动重试，也可点击重试”；用户点击错误卡重试时 `RetryLaunch` 由运行时接管，清除旧卡与退避并在当前 tick 立即重试保留路径；成功入队/启动后统一清理错误卡与退避状态。
+  - 插件中心视图新增 `try_import_local_path` 返回 `LocalImportDispatchOutcome`（`Started`/`Queued`/`DuplicateActive`/`DuplicateQueued`/`RejectedFull`），`set_notice_if_changed` 避免同一回执重复刷新 toast；`import_local_path` 保持原公开行为并委托新方法。
+- **备份恢复后的迟到窗口准备事件与旧队列**：旧实现只关闭窗口并清零 `pending_center`/`pending_settings`，未清空 `host_events`/`center_events`/`settings_events`/`pending_open_files`，旧代次 `CenterReady`/`SettingsReady` 会在恢复后携带恢复前 `InitialData` 重新打开窗口或覆盖新状态。
+  - 所有 `HostEvent::{CenterReady,SettingsReady,PanelDisableFinished}` 携带 `host_event_generation`；恢复开始时递增代次，并清空运行时四个事件队列、`pending_open_files`、退避/错误卡条目状态与旧面板禁用在途标记，关闭所有窗口/面板并清零 pending 标志；恢复后仅接受当前代次事件，旧代次事件直接忽略且不得改写 `pending_center`/`pending_settings`/面板禁用状态。
+  - 恢复前的 `RestoreBackupRequested` 仍先关闭插件中心/设置窗口并释放旧视图队列；`release_for_restore` 清空插件宿主动作队列并销毁旧插件中心/设置服务，恢复后由新代次重新初始化。
+- **测试注入**（仅 `debug_assertions`）：运行时新增 `inject_open_file_faults_for_test`、队列/错误报告/尝试次数查询、`queue_open_file_for_test`、`close_plugin_center_for_test`、`enqueue_stale_center_ready_for_test`（返回是否真实入队）、`begin_restore_for_test`/`restore_in_progress_for_test`，生产构建不编译。
+
+### 2. 验证证据（P25o3）
+
+环境：Windows 11 x64、Rust/Cargo 1.100.0、离线锁定依赖；私有桌面 `RunbaP25O-*` 与临时隔离根；安装确认仅在隔离 Test 环境逐个人工确认；未触碰真实前台、正式数据、系统剪贴板/跟踪、`target/soak` 或长测进程。
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p runba-plugin-center --lib --offline --locked` | **16 passed / 0 failed** |
+| `cargo test -p runba-plugin-center --offline --locked --test input` | **4 passed / 0 failed** |
+| `cargo test -p runba-desktop --lib launcher::runtime::tests --offline --locked` | **4 passed / 0 failed**（新增退避指数/上限与旧代次事件拒绝回归） |
+| `cargo clippy -p runba-plugin-center --lib --tests --offline --locked -- -D warnings` | 通过，0 警告 |
+| `cargo clippy -p runba-desktop --lib --example p25_open_acceptance --no-deps --offline --locked -- -D warnings -A clippy::too-many-arguments` | 本轮代码/示例通过；仅豁免并行 `panel.rs` 既有 `too_many_arguments` 告警（本轮未修改该文件） |
+| `cargo build -p runba-desktop --offline --locked --bin runba --example p25_open_acceptance` + `target\debug\examples\p25_open_acceptance.exe --report target\p25-open-acceptance.json` | **PASS（28/28 checks）**；报告 `target/p25-open-acceptance.json` |
+| `rustfmt --edition 2024 --check`（本轮文件）与 `git diff --check` | 通过（仅仓库既有 LF/CRLF 提示） |
+
+私有桌面新增 5 项覆盖：
+
+- `missing_runtime_handle_retains_open_path_and_reports_once`：注入一次无句柄故障，路径保留在运行时队列，错误卡仅报告 1 次，累计尝试 1 次、无中心窗口。
+- `center_window_failures_backoff_without_repeated_error_card`：再注入连续 2 次插件中心窗口创建失败并排队第二个包，最终真实 GPUI 窗口恢复；累计失败尝试恰为 3 次（无热循环）、错误卡报告仍为 1 次且成功后清除，首包进入确认、次包仍在队列、已安装仅保留既有包。
+- `preserved_inflight_paths_after_window_failure_keep_fifo_without_auto_install` / `retried_queue_drains_one_by_one_after_each_cancel`：保留的多个在途路径按 FIFO 逐个进入确认，取消后不自动安装。
+- `backup_restore_clears_inflight_open_queue_and_rejects_stale_center_ready`：恢复前运行时队列保留 1 个在途路径；经真实备份恢复后队列清空、无恢复错误；注入旧代次迟到 `CenterReady` 确认已入队但不会重新打开插件中心，队列仍为空。
+
+### 3. 已知边界
+
+- 插件中心已打开且视图内部仍有待打开队列时主动关闭中心窗口，视图队列仍随窗口销毁（与 P25o2 边界一致）；运行时已确认入队的路径不再持有副本。
+- 恢复代次隔离覆盖运行时准备事件/运行时队列/插件宿主动作；旧窗口实体关闭后由 GPUI 销毁，恢复期间新到达的打开请求按恢复后的新代次正常处理。
+- 故障注入接口仅在测试构建编译；未验证 Release 构建下手动窗口创建失败、真实无 Tokio 句柄启动和跨平台 Unix 桌面恢复路径。
+
+## 六、限制与未覆盖
 
 1. **macOS Finder 事件未实机编译/验证**：当前主机为 Windows，无 macOS 目标标准库/SDK；`native_macos.rs` 新增的 `NSAppleEventManager`/`odoc` 动态处理器与 `fileURLValue`/alias 转换仅通过 rustfmt 语法解析与源码审查，**不能声称 macOS 编译、链接或 Finder 双击实测通过**。需要在真实 macOS 上验证 `CFBundleDocumentTypes` + LaunchServices 冷启动/已运行/多文件事件、NSAppleEventManager 处理器签名与内存管理、alias 强制转换（`typeAlias`→`typeFileURL`）以及 `-psn_*` 忽略行为。
 2. **Unix 桌面接线未在 Linux/macOS 完整编译**：Linux 端 `runba-platform` 已通过 WSL 编译和 67 项单测；`crates/desktop` 的 Unix cfg 分支（`run_start_unix`、`unix_platform::start_platform`、CLI `status`/`rebind` Unix 分支）因未做桌面大型构建，仅做源码/接口/rustfmt 核对，需在 Linux/macOS 完整桌面构建中验证。`native_macos` 分支未编译。
@@ -116,7 +216,9 @@ P25a 已在 Windows、macOS、Linux 注册 `.runba` 单文件打开入口，但�
 5. **工作树并发边界**：未修改 `launcher-view`、`backend.rs`、`plugins.rs`、资源/剪贴板、根清单或 `Cargo.lock`；其他代理的并行改动保留。`cargo clippy -p runba-desktop --all-targets` 曾因并行 `p10_acceptance.rs` 的既有警告失败，并非本轮文件引入；已用 `--lib --example p25_open_acceptance --no-deps` 验证本轮代码无警告。
 6. **未提交/未发布**：按派工未提交、推送或发布；未触碰 `target/soak` 或长测进程；临时 WSL 目标 `/tmp/runba-p25o-target` 仅用于离线平台测试，不进入仓库。
 
-## 五、改动文件
+## 七、改动文件
+
+P25o 基线改动（`d339787` 已合入）：
 
 - `crates/platform/src/open_file.rs`（新增）
 - `crates/platform/src/lib.rs`、`session.rs`
@@ -127,3 +229,17 @@ P25a 已在 Windows、macOS、Linux 注册 `.runba` 单文件打开入口，但�
 - `crates/desktop/tests/cli.rs`
 - `crates/desktop/examples/p25_open_acceptance.rs`（新增）
 - `docs/P25-open.md`（本文件）
+
+P25o2 续派改动：
+
+- `crates/desktop/src/launcher/runtime.rs`（初始化间隙回入打开队列；兼容 `ViewUpdate::WindowPinned` 转发）
+- `crates/plugin-center/src/{model,controller,view,lib}.rs`（有界去重 FIFO 打开队列、忙碌态回执与空闲自动推进、逐个确认）
+- `crates/desktop/examples/p25_open_acceptance.rs`（私有桌面 23 项验收）
+- `docs/P25-open.md`（本文件补充）
+
+P25o3 续派改动：
+
+- `crates/desktop/src/launcher/runtime.rs`（窗口失败/无句柄保留队首与指数退避、错误卡去重与手动重试、恢复代次与队列清理）
+- `crates/plugin-center/src/{controller,view,lib}.rs`（`LocalImportDispatchOutcome`、`try_import_local_path` 与通知去重）
+- `crates/desktop/examples/p25_open_acceptance.rs`（私有桌面 28 项验收，含故障注入与恢复迟到事件回归）
+- `docs/P25-open.md`（本文件补充）

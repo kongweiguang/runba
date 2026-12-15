@@ -56,10 +56,13 @@ impl ResourceBackend for NativeResources {
     ) -> HostServiceResult<Vec<SelectedResource>> {
         ensure_context(context)?;
         let validated = validate_extensions(extensions)?;
-        let selected = self
-            .ui
-            .pick_files(validated.as_deref())
-            .map_err(|_| dialog_error("无法打开系统文件选择器"))?;
+        // 模态计数覆盖真实系统文件选择与隔离替身，取消/错误展开在调用结束即归还。
+        let selected = {
+            let _modal = super::enter_native_modal();
+            self.ui
+                .pick_files(validated.as_deref())
+                .map_err(|_| dialog_error("无法打开系统文件选择器"))?
+        };
         let Some(paths) = selected else {
             return Ok(Vec::new());
         };
@@ -82,10 +85,12 @@ impl ResourceBackend for NativeResources {
         ensure_context(context)?;
         validate_suggested_name(suggested_name)?;
         let extension = save_filter_extension(suggested_name, mime);
-        let selected = self
-            .ui
-            .save_file(suggested_name, extension.as_deref())
-            .map_err(|_| dialog_error("无法打开系统保存对话框"))?;
+        let selected = {
+            let _modal = super::enter_native_modal();
+            self.ui
+                .save_file(suggested_name, extension.as_deref())
+                .map_err(|_| dialog_error("无法打开系统保存对话框"))?
+        };
         let Some(path) = selected else {
             return Err(HostServiceError::new(
                 ErrorCode::Unavailable,
@@ -267,6 +272,7 @@ mod tests {
         fail: bool,
         pick_calls: Vec<Option<Vec<String>>>,
         save_calls: Vec<(String, Option<String>)>,
+        modal_counts: Vec<usize>,
     }
 
     #[derive(Default)]
@@ -282,6 +288,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.pick_calls.push(extensions.map(<[String]>::to_vec));
+            state
+                .modal_counts
+                .push(super::super::modal::native_modal_count());
             if state.fail {
                 return Err(());
             }
@@ -302,6 +311,9 @@ mod tests {
                 suggested_name.to_owned(),
                 extension_filter.map(str::to_owned),
             ));
+            state
+                .modal_counts
+                .push(super::super::modal::native_modal_count());
             if state.fail {
                 return Err(());
             }
@@ -321,6 +333,8 @@ mod tests {
     /// 文件选择应规范化扩展名、映射路径元数据，并在取消时返回空列表。
     #[test]
     fn pick_files_maps_selection_and_cancel_without_touching_metadata() {
+        let _modal_serial = super::super::modal::modal_test_lock();
+        assert!(!super::super::modal::native_modal_active());
         let (resources, ui) = fake_resources();
         let context = test_context();
         ui.state
@@ -348,6 +362,7 @@ mod tests {
             pick_calls,
             vec![Some(vec!["png".to_owned(), "txt".to_owned()])]
         );
+        assert!(!super::super::modal::native_modal_active());
 
         ui.state
             .lock()
@@ -358,6 +373,16 @@ mod tests {
                 .pick_files(&context, None)
                 .expect("取消选择返回空列表")
                 .is_empty()
+        );
+        assert!(!super::super::modal::native_modal_active());
+        assert!(
+            ui.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .modal_counts
+                .iter()
+                .all(|count| *count == 1),
+            "文件选择对话框显示期间必须登记模态计数"
         );
     }
 
@@ -392,6 +417,8 @@ mod tests {
     /// 保存对话框应先校验纯文件名，再透传过滤扩展名；取消返回稳定 unavailable。
     #[test]
     fn save_file_validates_name_and_maps_cancel() {
+        let _modal_serial = super::super::modal::modal_test_lock();
+        assert!(!super::super::modal::native_modal_active());
         let (resources, ui) = fake_resources();
         let context = test_context();
         let target = PathBuf::from("/tmp/runba-p17-report.json");
@@ -423,6 +450,16 @@ mod tests {
             .save_file(&context, "report.json", None)
             .expect_err("取消保存必须返回错误");
         assert_eq!(cancelled.code, ErrorCode::Unavailable);
+        assert!(!super::super::modal::native_modal_active());
+        assert!(
+            ui.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .modal_counts
+                .iter()
+                .all(|count| *count == 1),
+            "保存对话框及取消路径显示期间必须登记并在返回后归零"
+        );
 
         for rejected in [
             "",
@@ -464,6 +501,7 @@ mod tests {
     /// 底层对话框失败与无效上下文必须被拒绝且不回显路径/文件名。
     #[test]
     fn dialog_errors_and_context_are_stable() {
+        let _modal_serial = super::super::modal::modal_test_lock();
         let (resources, ui) = fake_resources();
         let context = test_context();
         ui.state
@@ -480,6 +518,10 @@ mod tests {
             .expect_err("对话框失败");
         assert_eq!(error.code, ErrorCode::Unavailable);
         assert!(!error.message.contains("secret-name"));
+        assert!(
+            !super::super::modal::native_modal_active(),
+            "对话框异常返回后必须恢复模态计数"
+        );
 
         let mut invalid = test_context();
         invalid.request_id.clear();

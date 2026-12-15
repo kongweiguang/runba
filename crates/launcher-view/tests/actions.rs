@@ -358,6 +358,58 @@ fn stale_paste_results_are_rejected_until_new_user_paste_request() {
     );
 }
 
+/// 只有令牌匹配并被接受的粘贴结果才发出 ContextChanged；宿主图片暂存提升
+/// 依赖该事件，被拒绝的旧结果或重复结果不得触发上下文清理/替换。
+#[test]
+fn rejected_paste_results_do_not_emit_context_changed_for_staging() {
+    let mut controller = home();
+    let feedback = ActionFeedback {
+        kind: FeedbackKind::Success,
+        title: "已粘贴剪贴板内容".to_owned(),
+        detail: None,
+        action: Some(FeedbackAction::UndoPaste),
+    };
+    controller.take_events();
+    assert!(!controller.accept_paste_success(
+        1,
+        LauncherContext::from_clipboard_text("stale"),
+        feedback.clone()
+    ));
+    assert!(
+        !controller
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::ContextChanged { .. }))
+    );
+
+    assert!(controller.handle_key(&KeyChord::plain("v").ctrl()));
+    let token = controller.pending_paste_token().expect("待粘贴令牌");
+    controller.take_events();
+    assert!(controller.accept_paste_success(
+        token,
+        LauncherContext::from_clipboard_text("fresh"),
+        feedback.clone()
+    ));
+    let accepted_events = controller.take_events();
+    assert!(accepted_events.iter().any(|event| matches!(
+        event,
+        LauncherEvent::ContextChanged { context: Some(context) }
+            if context.input == "fresh"
+    )));
+
+    assert!(!controller.accept_paste_success(
+        token,
+        LauncherContext::from_clipboard_text("duplicate-expired"),
+        feedback
+    ));
+    assert!(
+        !controller
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::ContextChanged { .. }))
+    );
+}
+
 /// 重新键入、IME 组合、其他快捷键与隐藏都会立即取消待粘贴请求并丢弃迟到正文/错误。
 #[test]
 fn typing_ime_shortcuts_and_hide_invalidate_pending_paste() {

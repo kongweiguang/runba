@@ -18,8 +18,16 @@
 
 mod clipboard;
 pub(crate) mod history;
-mod interaction;
+pub(crate) mod interaction;
+#[cfg(test)]
+mod interaction_tests;
+pub(crate) mod modal;
 mod resources;
+
+pub(crate) use modal::{enter_native_modal, native_modal_active};
+// 守卫类型仅用于调试验收字段与钩子；Release 不编译相关字段，避免再导出未使用告警。
+#[cfg(debug_assertions)]
+pub(crate) use modal::NativeModalGuard;
 
 use std::sync::Arc;
 
@@ -33,7 +41,12 @@ use runba_plugin_host::{
 };
 
 use clipboard::NativeClipboard;
+use history::PasteHandoff;
 use interaction::NativeInteraction;
+pub(crate) use interaction::{
+    AcceptedInteraction, InteractionDispatchQueue, InteractionRequest, InteractionRequestKind,
+    InteractionSourceBinding, InvocationScope, ScriptSourceIdentity,
+};
 use resources::NativeResources;
 
 /// 为桌面组合根构造受控系统绑定。
@@ -42,6 +55,7 @@ use resources::NativeResources;
 /// 与自动化验收环境，必须显式拒绝所有系统能力（包括网络），避免测试进程误用
 /// 真实剪贴板、占用桌面弹窗或访问外网。网络在非隔离环境沿用 P17h 默认的
 /// `UreqNetworkTransport`（HTTPS-only、禁重定向、超时与字节上限）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn bindings(environment: StorageEnvironment) -> HostServiceBindings {
     match environment {
         StorageEnvironment::Test => isolated_bindings(),
@@ -50,17 +64,41 @@ pub fn bindings(environment: StorageEnvironment) -> HostServiceBindings {
     }
 }
 
+/// 为桌面组合根构造带交互调度队列的受控绑定。
+///
+/// Test/隔离环境仍保持剪贴板、文件选择、网络、确认框、通知与浏览器全部拒绝，只
+/// 额外接入进程内窗口/跨插件命令队列；每次调用仍由 `HostServiceStack` 按清单与
+/// 用户授权逐次核验，未授权插件不会因为测试环境或队列存在而获得权限。
+/// `Development`/`Production` 同时装配真实系统适配器与同一调度队列，队列只负责
+/// 主线程路由、来源实例/代次复核与取消超时，不复制权限规则。
+pub(crate) fn bindings_with_dispatch(
+    environment: StorageEnvironment,
+    dispatch: Arc<InteractionDispatchQueue>,
+) -> HostServiceBindings {
+    match environment {
+        StorageEnvironment::Test => isolated_bindings_with_dispatch(dispatch),
+        StorageEnvironment::Development | StorageEnvironment::Production => {
+            system_bindings_with_dispatch(dispatch)
+        }
+    }
+}
+
 /// 按存储环境选择剪贴板历史端口：Test 与所有隔离根固定使用全拒绝默认配置。
 ///
 /// 与 `bindings` 共用同一环境判断，避免桌面测试、CLI 隔离根或验收进程因为漏传
 /// 配置而触碰真实剪贴板监听、系统凭据库或前台输入；`Development`/`Production`
-/// 才装配惰性生产适配器，真正启动监听仍由 P20h 用户单独授权驱动。
-pub(crate) fn history_config(environment: StorageEnvironment) -> ClipboardHistoryHostConfig {
+/// 才装配惰性生产适配器，真正启动监听仍由 P20h 用户单独授权驱动。传入的主线程
+/// 交接队列仅在非隔离环境注入；未传入时生产自动粘贴保持安全不可用并退回复制。
+pub(crate) fn history_config(
+    environment: StorageEnvironment,
+    handoff: Option<Arc<dyn PasteHandoff>>,
+) -> ClipboardHistoryHostConfig {
     match environment {
         StorageEnvironment::Test => ClipboardHistoryHostConfig::default(),
-        StorageEnvironment::Development | StorageEnvironment::Production => {
-            history::system_history_config()
-        }
+        StorageEnvironment::Development | StorageEnvironment::Production => match handoff {
+            Some(handoff) => history::system_history_config_with_handoff(handoff),
+            None => history::system_history_config(),
+        },
     }
 }
 
@@ -68,6 +106,7 @@ pub(crate) fn history_config(environment: StorageEnvironment) -> ClipboardHistor
 ///
 /// 即使 P17h 默认实现后续变化，这里也固定注入 `Unsupported*` 与拒绝型网络传输，
 /// 保证隔离验收不会因为默认值漂移而接触真实系统或网络。
+#[cfg_attr(not(test), allow(dead_code))]
 fn isolated_bindings() -> HostServiceBindings {
     HostServiceBindings {
         clipboard: Arc::new(UnsupportedClipboardBackend),
@@ -77,16 +116,39 @@ fn isolated_bindings() -> HostServiceBindings {
     }
 }
 
+/// 构造隔离 OS 能力但接入进程内交互队列的绑定。
+///
+/// 隔离适配器对 dialog/notification/open-url 固定返回 unsupported；只把已由
+/// `HostServiceStack` 核验的 window/command.invoke 交给主线程队列，使真实插件与
+/// 私有桌面验收可覆盖接线，同时不触碰任何系统对话、通知、浏览器或外网。
+fn isolated_bindings_with_dispatch(dispatch: Arc<InteractionDispatchQueue>) -> HostServiceBindings {
+    HostServiceBindings {
+        clipboard: Arc::new(UnsupportedClipboardBackend),
+        resources: Arc::new(UnsupportedResourceBackend),
+        interaction: Arc::new(NativeInteraction::isolated_with_dispatch(dispatch)),
+        network: Arc::new(DeniedNetworkTransport),
+    }
+}
+
 /// 构造真实系统适配器；构造本身无 I/O，只有实际服务调用才会访问平台 API。
 ///
 /// `NativeClipboard`/`NativeResources`/`NativeInteraction` 都是无状态惰性适配器，
 /// 不在创建时打开剪贴板、弹出对话框、注册通知或启动监听，避免仅注入绑定就产生
 /// 桌面副作用。
+#[cfg_attr(not(test), allow(dead_code))]
 fn system_bindings() -> HostServiceBindings {
     HostServiceBindings::default()
         .with_clipboard(Arc::new(NativeClipboard::new()))
         .with_resources(Arc::new(NativeResources::new()))
         .with_interaction(Arc::new(NativeInteraction::new()))
+}
+
+/// 构造真实系统适配器并注入交互调度队列；构造阶段同样不产生任何 I/O。
+fn system_bindings_with_dispatch(dispatch: Arc<InteractionDispatchQueue>) -> HostServiceBindings {
+    HostServiceBindings::default()
+        .with_clipboard(Arc::new(NativeClipboard::new()))
+        .with_resources(Arc::new(NativeResources::new()))
+        .with_interaction(Arc::new(NativeInteraction::with_dispatch(dispatch)))
 }
 
 /// 隔离模式网络后端：不联网，统一返回 v1 `unsupported`。
@@ -274,7 +336,7 @@ mod tests {
     /// 访问系统密钥库或查询前台窗口。
     #[test]
     fn isolated_history_config_denies_all_system_ports() {
-        let config = history_config(StorageEnvironment::Test);
+        let config = history_config(StorageEnvironment::Test, None);
         let error = config
             .event_source
             .start(Arc::new(NoopHistorySink))
@@ -294,6 +356,21 @@ mod tests {
             .paste(&test_context())
             .expect_err("隔离自动粘贴必须明确不可用");
         assert_eq!(error.code, ErrorCode::Unsupported);
+    }
+
+    /// 非隔离历史配置注入交接队列只装配惰性生产适配器，未捕获目标时保持不可用且无 I/O。
+    #[test]
+    fn non_isolated_history_config_accepts_handoff_lazily() {
+        let queue = Arc::new(history::PasteHandoffQueue::new());
+        let config = history_config(StorageEnvironment::Development, Some(queue));
+        let debug = format!("{config:?}");
+        assert!(debug.contains("ClipboardHistoryHostConfig"));
+        assert!(!config.auto_paste.available());
+        let error = config
+            .auto_paste
+            .paste(&test_context())
+            .expect_err("未捕获原前台目标时必须退回复制");
+        assert_eq!(error.code, ErrorCode::Unavailable);
     }
 
     /// 空壳上下文必须在进入真实后端前被拒绝，避免直接构造上下文绕过服务层。

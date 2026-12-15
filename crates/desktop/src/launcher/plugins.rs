@@ -8,22 +8,23 @@
 //! 后通过回调回到启动器消息队列。只有打开窗口/嵌入面板等需要 GPUI 的动作进入
 //! `HostAction` 队列，由 `LauncherRuntime::tick` 在主线程处理。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use runba_application::CancelToken;
+use runba_clipboard_native::InteractiveTarget;
 use runba_contracts::{
-    Action, ActionKind, CommandId, CommandMode, Context, ContextKind, ErrorCode, HttpUrl, Icon,
-    IconKind, IconName, Output, OutputKind, PluginId, PluginRef, ResponseStatus, Runtime,
+    Action, ActionKind, CommandId, CommandMode, Context, ContextKind, ErrorCode, HostCall, HttpUrl,
+    Icon, IconKind, IconName, Output, OutputKind, PluginId, PluginRef, ResponseStatus, Runtime,
 };
 use runba_infrastructure::{StorageEnvironment, StoragePaths, StorageService};
 use runba_launcher_view::{
     ActionFeedback, FeedbackAction, FeedbackKind, HostUiSession, HostUiUpdate, IconSpec,
-    InstantResult, ItemKind, ItemSource, LauncherContext, LauncherItem, begin_host_ui_session,
-    clear_host_ui_updates, end_host_ui_session, is_host_ui_session_active, push_host_ui_update,
+    InstantResult, ItemKind, ItemSource, LauncherContext, LauncherItem, UpdateCheckState,
+    begin_host_ui_session, end_host_ui_session, is_host_ui_session_active, push_host_ui_update,
 };
 use runba_nsh_runtime::{HostServiceError, HostServiceResult};
 use runba_plugin_center::{MarketConfig, PluginCenterBackend};
@@ -33,21 +34,28 @@ use runba_plugin_host::{
     UnsupportedClipboardBackend,
 };
 use runba_plugin_manager::{ManagerConfig, RegisteredCommand};
+use runba_script_runtime::{HostCallContext, HostCallError, HostCallHandler};
 use runba_search::CommandItem;
 use runba_settings_view::{
     SettingsService, SettingsState, clear_shortcut_setup_requests, request_settings_window_focus,
     request_shortcut_setup,
 };
+use serde_json::Value;
 use tokio::runtime::Handle;
 
 use super::integration::{
     HostAction, InstantCallback, PluginCallCallback, PluginCallResult, PluginCommand,
     PluginIntegration,
 };
+use super::native_services::history::{PasteHandoff, PasteHandoffController, PasteHandoffQueue};
+use super::native_services::{
+    AcceptedInteraction, InteractionDispatchQueue, InteractionRequest, InteractionRequestKind,
+    InteractionSourceBinding, InvocationScope, ScriptSourceIdentity,
+};
 use super::resources::{DesktopHostCalls, DesktopHostServices, ExplicitResources};
 use super::settings_host::DesktopSettingsHost;
 use super::system::{DesktopSystemPort, system_port_for};
-use super::update::UpdateRuntime;
+use super::update::{UpdateRuntime, UpdateStart};
 
 /// 主界面粘贴允许的最大文本字节数；超过上限不回显正文也不交给插件，避免占满界面内存。
 const MAX_LAUNCHER_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -78,16 +86,37 @@ struct PasteGate {
     latest_seq: u64,
 }
 
+/// 已校验的跨插件目标命令；主线程据此选择 NSH 面板打开或后台脚本执行路由。
+#[derive(Clone, Debug)]
+pub(crate) struct InvokedCommandTarget {
+    pub plugin_id: String,
+    pub command_id: String,
+    pub runtime: Runtime,
+    pub mode: CommandMode,
+}
+
 /// 真实插件组合根；通过 `Arc<LivePlugins>` 注入 `LauncherStartOptions::integration`。
 pub struct LivePlugins {
     environment: StorageEnvironment,
     system: Arc<dyn DesktopSystemPort>,
     resources: Arc<ExplicitResources>,
+    /// 原前台自动粘贴主线程交接队列；生产历史配置持有同一队列并在主循环唤醒/处理。
+    paste_handoff: Arc<PasteHandoffQueue>,
+    /// 主线程交接协调器；存放在堆上共享句柄中，不增加 LauncherRuntime 栈占用。
+    paste_handoff_controller: Arc<Mutex<PasteHandoffController>>,
+    /// 仅非 Test 历史环境启用原前台目标捕获，隔离验收不读取真实前台窗口。
+    paste_handoff_enabled: AtomicBool,
+    /// P25j 窗口动作与跨插件命令主线程调度队列；与 P17k 交互绑定共用同一实例。
+    interaction: Arc<InteractionDispatchQueue>,
     clipboard: Mutex<Option<Arc<dyn ClipboardBackend>>>,
     /// 隔离验收注入的主界面剪贴板替身；只影响复制/粘贴入口，不改变插件权限服务绑定。
     host_clipboard_for_testing: Mutex<Option<Arc<dyn ClipboardBackend>>>,
-    /// 当前宿主 UI 投递会话；退出/恢复结束旧会话，新会话令牌使迟到剪贴板任务全部失效。
+    /// 当前宿主 UI 投递会话；首次显式 UI 动作时惰性创建，退出/恢复结束旧会话。
+    /// 惰性创建避免仅构造/初始化插件宿主（如交互测试、仅用工具测试）就重置全局队列，
+    /// 也保证同一时刻只有一个真正使用 Host UI 的组合根持有会话。
     host_ui_session: Mutex<Option<HostUiSession>>,
+    /// 会话是否已被退出/恢复关闭；关闭后禁止再次惰性创建，恢复重建初始化时复位。
+    host_ui_closed: AtomicBool,
     /// 当前生命周期内的有界串行剪贴板执行器；未触发剪贴板动作时不创建线程。
     clipboard_worker: Mutex<Option<ClipboardWorker>>,
     copy_gate: Arc<Mutex<CopyGate>>,
@@ -125,13 +154,22 @@ impl LivePlugins {
 
     /// 按 P06 存储环境构造组合：Test 使用隔离系统端口，非 Test 装配真实系统端口。
     pub fn for_environment(environment: StorageEnvironment) -> Self {
+        let paste_handoff = Arc::new(PasteHandoffQueue::new());
+        let paste_handoff_controller = Arc::new(Mutex::new(PasteHandoffController::new(
+            Arc::clone(&paste_handoff),
+        )));
         Self {
             environment,
             system: system_port_for(environment),
             resources: Arc::new(ExplicitResources::new()),
+            paste_handoff,
+            paste_handoff_controller,
+            paste_handoff_enabled: AtomicBool::new(environment != StorageEnvironment::Test),
+            interaction: Arc::new(InteractionDispatchQueue::new()),
             clipboard: Mutex::new(None),
             host_clipboard_for_testing: Mutex::new(None),
-            host_ui_session: Mutex::new(Some(begin_host_ui_session())),
+            host_ui_session: Mutex::new(None),
+            host_ui_closed: AtomicBool::new(false),
             clipboard_worker: Mutex::new(None),
             copy_gate: Arc::new(Mutex::new(CopyGate::default())),
             paste_gate: Arc::new(Mutex::new(PasteGate::default())),
@@ -192,13 +230,197 @@ impl LivePlugins {
         lock(&self.update_profile).clone()
     }
 
-    /// 安装桌面主循环唤醒回调；设置端口、设置副作用与后台插件宿主动作共用。
+    /// 安装桌面主循环唤醒回调；设置端口、设置副作用、后台插件宿主动作与
+    /// 自动粘贴主线程交接请求共用，保证等待回执的后台命令不会卡住主循环。
     pub fn set_wake_notifier(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.host.set_wake_notifier(Arc::clone(&wake));
         if let Some(settings) = self.settings_service() {
             settings.set_wake_notifier(Arc::clone(&wake));
         }
+        self.paste_handoff.set_wake_notifier(Arc::clone(&wake));
+        self.interaction.set_wake_notifier(Arc::clone(&wake));
         *lock(&self.host_actions_wake) = Some(wake);
+    }
+
+    /// 返回自动粘贴主线程交接队列；供单元测试核对取消与入队收尾。
+    #[cfg(test)]
+    pub(crate) fn paste_handoff_queue(&self) -> Arc<PasteHandoffQueue> {
+        Arc::clone(&self.paste_handoff)
+    }
+
+    /// 当前会话是否允许进行生产原前台自动粘贴交接（Test/隔离环境恒为 false）。
+    pub(crate) fn paste_handoff_enabled(&self) -> bool {
+        self.paste_handoff_enabled.load(Ordering::SeqCst)
+    }
+
+    /// 返回主线程交接协调器共享句柄；运行时主线程在 tick 中短锁调用。
+    pub(crate) fn paste_handoff_controller(&self) -> Arc<Mutex<PasteHandoffController>> {
+        Arc::clone(&self.paste_handoff_controller)
+    }
+
+    /// 清空尚未签发的剪贴板图片暂存；隐藏窗口、清空/撤销上下文和退出时调用。
+    pub(crate) fn clear_staged_clipboard(&self) {
+        self.resources.clear_staged_clipboard();
+    }
+
+    /// 上下文变化时按已接受的内容回收或激活剪贴板图片暂存。
+    ///
+    /// 此入口只由视图在按请求令牌接受粘贴结果或用户改变当前上下文后发出的
+    /// `ContextChanged` 触发，因此不会提前处理被拒绝的旧结果。图片上下文仅提升
+    /// 令牌匹配的待接受暂存（测试探针直接暂存的活动令牌保持有效）；文本/文件/
+    /// 拖入/清空/撤销只清除旧活动暂存，保留可能已准备好的较新待接受图片，
+    /// 防止延迟到达的旧清空事件误删新请求内容。
+    pub(crate) fn on_context_changed(&self, context: Option<&LauncherContext>) {
+        let staged_image_token = context.and_then(|context| {
+            (context.kind == runba_launcher_view::ContextKind::Image
+                && context.origin_paths.is_empty()
+                && context.input.trim().is_empty())
+            .then_some(context.handle.as_deref())
+            .flatten()
+        });
+        match staged_image_token {
+            Some(token) => {
+                if !self.resources.commit_staged_clipboard_image(token) {
+                    self.resources.clear_active_staged_clipboard();
+                }
+            }
+            None => self.resources.clear_active_staged_clipboard(),
+        }
+    }
+
+    /// 隔离验收暂存探针：仅在内存暂存一张 PNG，不读取系统剪贴板或写入磁盘。
+    #[doc(hidden)]
+    pub fn stage_clipboard_image_for_testing(
+        &self,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        self.resources
+            .replace_staged_clipboard_image(name, "image/png", bytes)
+    }
+
+    /// 隔离验收探针：模拟后台历史插件请求主线程交接一个测试目标，不触碰真实输入。
+    ///
+    /// 仅供私有桌面测试在 Test 环境验证主循环“隐藏 → 下一 tick 窗口消失 → 目标复核
+    /// → 回绝/恢复”的真实顺序；生产自动粘贴不经过此入口。
+    #[doc(hidden)]
+    pub fn probe_paste_handoff_for_testing(
+        &self,
+        window: isize,
+        process_id: u32,
+        thread_id: u32,
+    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handoff = Arc::clone(&self.paste_handoff);
+        let target = InteractiveTarget {
+            window,
+            process_id,
+            thread_id,
+        };
+        std::thread::spawn(move || {
+            let result = PasteHandoff::prepare(&*handoff, target)
+                .map(|permit| {
+                    // 探针不应在目标有效时确认真实粘贴；释放许可后由主线程完成超时收尾。
+                    drop(permit);
+                })
+                .map_err(|error| error.message);
+            let _ = sender.send(result);
+        });
+        receiver
+    }
+
+    /// 返回交互调度队列；运行时主线程据此非阻塞排空窗口与跨插件命令请求。
+    pub(crate) fn interaction_queue(&self) -> Arc<InteractionDispatchQueue> {
+        Arc::clone(&self.interaction)
+    }
+
+    /// 插件停止/撤权/禁用时取消来源或目标涉及该插件的交互请求与待完成粘贴交接。
+    ///
+    /// 该方法也用于单面板关闭，因此只移除该插件自身面板的链，保留其他存活面板的
+    /// 祖先链；真正的禁用/卸载/撤权必须走 `revoke_interactions_for_plugin`。
+    pub(crate) fn cancel_interactions_for_plugin(&self, plugin_id: &str) {
+        self.interaction.cancel_for_plugin(plugin_id);
+        // 撤权/禁用/卸载/关闭面板后不能保留等待主线程隐藏的自动粘贴请求；取消代次
+        // 同时使已确认但尚未发送的许可失效，由运行时恢复被隐藏的启动器。
+        self.paste_handoff.cancel_all();
+    }
+
+    /// 插件真正禁用/卸载/撤权时全量回收交互并移除包含该插件的所有祖先调用链。
+    ///
+    /// 与单面板关闭分开，避免关闭一个面板时误删其他仍存活面板的循环调用防护；
+    /// 此入口只在插件不再有效时调用。
+    pub(crate) fn revoke_interactions_for_plugin(&self, plugin_id: &str) {
+        self.interaction.cancel_for_plugin(plugin_id);
+        self.interaction
+            .revoke_instance_chains_for_plugin(plugin_id);
+        self.paste_handoff.cancel_all();
+    }
+
+    /// 隔离验收探针：以真实插件上下文走声明式动作自调用队列，验证主线程授权复核。
+    ///
+    /// 只用于 Test 环境真实运行时/私有桌面回归；显式安装声明动作批次受 P03 清单限制
+    /// 暂不可由公开脚本直接产出，因此探针只模拟来源绑定（仍由真实插件/管理器/队列
+    /// 与目标脚本执行链路校验），不扩大任何生产权限或协议入口。
+    #[doc(hidden)]
+    pub fn probe_declared_self_invoke_for_testing(
+        &self,
+        plugin_id: &str,
+        origin_command: &str,
+        target_plugin: &str,
+        target_command: &str,
+    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        if self.environment != StorageEnvironment::Test {
+            let _ = sender.send(Err("声明式动作探针仅允许在 Test 隔离环境运行".to_owned()));
+            return receiver;
+        }
+        let engine = lock(&self.engine).clone();
+        let interaction = Arc::clone(&self.interaction);
+        let plugin_id = plugin_id.to_owned();
+        let origin_command = origin_command.to_owned();
+        let target_plugin = target_plugin.to_owned();
+        let target_command = target_command.to_owned();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let engine = engine.ok_or_else(|| "插件宿主引擎尚未就绪".to_owned())?;
+                let snapshot = engine
+                    .manager()
+                    .authorization(&plugin_id)
+                    .map_err(|_| "来源插件授权不可读".to_owned())?;
+                let descriptor = engine
+                    .resolve_descriptor(&plugin_id)
+                    .map_err(|_| "来源插件当前未激活".to_owned())?;
+                if !snapshot.effective {
+                    return Err("来源插件未激活".to_owned());
+                }
+                let data_dir = engine
+                    .manager()
+                    .plugin_data_dir(&plugin_id)
+                    .map_err(|_| "来源插件数据目录不可用".to_owned())?;
+                let context = HostAccessContext {
+                    plugin_id: plugin_id.clone(),
+                    plugin_version: descriptor.version.clone(),
+                    command_id: origin_command.clone(),
+                    request_id: runba_plugin_host::new_uuid(),
+                    instance_id: runba_plugin_host::new_uuid(),
+                    generation: snapshot.epoch,
+                    data_dir,
+                    dark: false,
+                };
+                let _scope = InvocationScope::enter(vec![plugin_id.clone()]);
+                let _guard = InteractionDispatchQueue::enter_declared_action(
+                    &plugin_id,
+                    &descriptor.version,
+                    &origin_command,
+                    snapshot.epoch,
+                );
+                interaction
+                    .invoke_command(&context, &target_plugin, &target_command)
+                    .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))
+            })();
+            let _ = sender.send(result);
+        });
+        receiver
     }
 
     /// 排队一个宿主动作并在释放队列锁后唤醒桌面主循环。
@@ -230,9 +452,12 @@ impl LivePlugins {
         self.resources.prune_active(active);
     }
 
-    /// 权限变更后立即撤销指定插件的显式句柄；授权收窄不能继续读取旧上下文资源。
+    /// 权限变更后立即撤销指定插件的显式句柄与等待中的交互/自动粘贴交接。
     pub fn revoke_explicit_resources_for(&self, plugin_id: &str) {
         self.resources.revoke_plugin(plugin_id);
+        // 权限收窄属于真实失效：同时清理包含该插件的祖先链，防止旧实例继续持有
+        // 已失效的调用来源记录；新增授权不会进入本方法。
+        self.revoke_interactions_for_plugin(plugin_id);
     }
 
     /// 从唯一 P11 管理器列出当前 Active 插件及版本并清理旧显式句柄。
@@ -243,9 +468,16 @@ impl LivePlugins {
             self.resources.clear();
             return;
         };
-        let active: HashMap<String, String> = engine
-            .manager()
-            .list_plugins()
+        let plugins = engine.manager().list_plugins();
+        for summary in &plugins {
+            if summary.state != runba_plugin_manager::PluginState::Active {
+                // 管理器已判定插件失效时同步回收包含它的调用链，覆盖禁用、卸载与
+                // 恢复/重载后的失效状态；仍 Active 的插件不受影响。
+                self.interaction
+                    .revoke_instance_chains_for_plugin(&summary.id);
+            }
+        }
+        let active: HashMap<String, String> = plugins
             .into_iter()
             .filter(|summary| summary.state == runba_plugin_manager::PluginState::Active)
             .map(|summary| (summary.id, summary.version))
@@ -290,11 +522,17 @@ impl LivePlugins {
         if self.shutdown_started.swap(true, Ordering::SeqCst) {
             return;
         }
+        // 先取消未完成的主线程交接并清目标，唤醒可能等待回执的引擎线程再停引擎。
+        self.paste_handoff_enabled.store(false, Ordering::SeqCst);
+        self.paste_handoff.cancel_all();
+        self.paste_handoff.clear_completions();
+        self.interaction.cancel_all();
+        self.interaction.clear_instance_chains();
+        super::native_services::history::clear_previous_paste_target();
         self.update.shutdown();
+        self.host_ui_closed.store(true, Ordering::SeqCst);
         if let Some(session) = lock(&self.host_ui_session).take() {
             end_host_ui_session(session);
-        } else {
-            clear_host_ui_updates();
         }
         lock(&self.clipboard_worker).take();
         clear_shortcut_setup_requests();
@@ -323,11 +561,17 @@ impl LivePlugins {
     /// P06 恢复要求没有活动 SQLite 连接；因此恢复前必须先关闭唯一引擎及其管理器、
     /// 插件中心和设置服务。恢复后由后端重新初始化同一组合根，不复用旧插件代次。
     pub fn release_for_restore(&self) {
+        // 恢复重建前收尾旧生命周期交接，避免后台等待线程或迟到完成事件跨代残留。
+        self.paste_handoff_enabled.store(false, Ordering::SeqCst);
+        self.paste_handoff.cancel_all();
+        self.paste_handoff.clear_completions();
+        self.interaction.cancel_all();
+        self.interaction.clear_instance_chains();
+        super::native_services::history::clear_previous_paste_target();
         self.update.shutdown();
+        self.host_ui_closed.store(true, Ordering::SeqCst);
         if let Some(session) = lock(&self.host_ui_session).take() {
             end_host_ui_session(session);
-        } else {
-            clear_host_ui_updates();
         }
         lock(&self.clipboard_worker).take();
         clear_shortcut_setup_requests();
@@ -366,9 +610,23 @@ impl LivePlugins {
         lock(&self.handle).clone()
     }
 
-    /// 当前宿主 UI 投递会话；退出/恢复结束后为 None，旧任务与旧入口均不得再写界面。
+    /// 当前宿主 UI 投递会话；首次真实 UI 动作惰性创建，退出/恢复结束后为 None。
+    ///
+    /// 关闭后拒绝重新打开，防止旧入口或仅构造/销毁的测试实例干扰正在使用的全局
+    /// Host UI 队列；真正恢复重建时由 `initialize_services` 复位关闭标记。
     fn current_host_session(&self) -> Option<HostUiSession> {
-        *lock(&self.host_ui_session)
+        let mut guard = lock(&self.host_ui_session);
+        if let Some(session) = *guard {
+            return Some(session);
+        }
+        if self.host_ui_closed.load(Ordering::SeqCst)
+            || self.shutdown_started.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        let session = begin_host_ui_session();
+        *guard = Some(session);
+        Some(session)
     }
 
     /// 取当前主循环唤醒回调；每次用户动作捕获一份，后台完成后只唤醒不加锁阻塞。
@@ -548,10 +806,21 @@ impl LivePlugins {
                     | runba_launcher_view::ContextKind::Files
                     | runba_launcher_view::ContextKind::Image
             ) {
-                return self.resources.issue_launcher_context(
+                let binding_epoch = lock(&self.engine)
+                    .as_ref()
+                    .and_then(|engine| {
+                        engine
+                            .manager()
+                            .authorization_with_binding(&descriptor.plugin_id)
+                            .ok()
+                    })
+                    .map(|(_, binding_epoch)| binding_epoch)
+                    .ok_or_else(|| "插件授权状态不可用，无法签发资源句柄".to_owned())?;
+                return self.resources.issue_launcher_context_with_binding(
                     &descriptor.plugin_id,
                     &descriptor.version,
                     descriptor.authorization.epoch,
+                    binding_epoch,
                     context,
                 );
             }
@@ -642,9 +911,17 @@ impl LivePlugins {
         let commands = engine.manager().active_commands();
         let resources = self.resources.clone();
         let clipboard = self.clipboard_binding();
+        let interaction = Arc::clone(&self.interaction);
         handle.spawn_blocking(move || {
-            let result =
-                compute_instant(&engine, &resources, &clipboard, &commands, &query, &cancel);
+            let result = compute_instant(
+                &engine,
+                &resources,
+                &clipboard,
+                &interaction,
+                &commands,
+                &query,
+                &cancel,
+            );
             done(generation, result);
         });
     }
@@ -676,16 +953,337 @@ impl LivePlugins {
         let _ = (item_id, query);
         let resources = self.resources.clone();
         let clipboard = self.clipboard_binding();
+        let interaction = Arc::clone(&self.interaction);
         handle.spawn_blocking(move || {
             let result = execute_script_command(
                 &engine,
                 &resources,
                 &clipboard,
+                &interaction,
                 &plugin_id,
                 &command_id,
                 context,
             );
             done(result);
+        });
+    }
+
+    /// 主线程受理交互请求前再次核对来源插件、命令权限、调用来源与授权代次。
+    ///
+    /// 权限初检已由 `HostServiceStack` 完成；这里不新增或放宽权限，只防御队列等待
+    /// 期间插件被禁用、撤权、升级、来源实例结束或脚本请求已被取消后仍执行迟到动作。
+    pub(crate) fn validate_interaction_request(
+        &self,
+        request: &InteractionRequest,
+    ) -> HostServiceResult<()> {
+        let context = request.source_context();
+        super::native_services::ensure_context(context)?;
+        let engine = lock(&self.engine)
+            .clone()
+            .ok_or_else(|| HostServiceError::new(ErrorCode::Unavailable, "插件宿主引擎尚未就绪"))?;
+        let descriptor = engine.resolve_descriptor(&context.plugin_id).map_err(|_| {
+            HostServiceError::new(
+                ErrorCode::PermissionDenied,
+                "来源插件当前未激活或授权不可用",
+            )
+        })?;
+        let (snapshot, binding_epoch) = engine
+            .manager()
+            .authorization_with_binding(&context.plugin_id)
+            .map_err(|_| {
+                HostServiceError::new(ErrorCode::PermissionDenied, "来源插件授权不可读")
+            })?;
+        if !snapshot.effective
+            || snapshot.plugin_version != context.plugin_version
+            || descriptor.version != context.plugin_version
+            || descriptor.authorization.epoch != snapshot.epoch
+        {
+            return Err(HostServiceError::new(
+                ErrorCode::PermissionDenied,
+                "来源插件授权状态、版本或代次已变化",
+            ));
+        }
+        // 声明式动作调用自身另一命令由主服务栈按“来源原始动作 + 仅限自身”单独授权；
+        // 契约又禁止清单声明 command.invoke:<自身>，因此这里只对这一条路径跳过权限
+        // 字符串要求，仍保留来源绑定、Active/epoch/版本、目标存在与循环/深度防护。
+        // 跨插件调用与普通宿主 command.invoke 继续逐项要求对应目标权限，绝不放宽。
+        let declared_self_invoke = match (request.source_binding(), request.kind()) {
+            (
+                InteractionSourceBinding::DeclaredAction {
+                    plugin_id,
+                    command_id: origin_command,
+                    ..
+                },
+                InteractionRequestKind::InvokeCommand {
+                    target_plugin,
+                    command_id,
+                },
+            ) if plugin_id == &context.plugin_id && target_plugin == plugin_id => {
+                if origin_command == command_id {
+                    return Err(HostServiceError::new(
+                        ErrorCode::PermissionDenied,
+                        "声明式动作不能递归调用同一命令",
+                    ));
+                }
+                true
+            }
+            _ => false,
+        };
+        let required = match request.kind() {
+            InteractionRequestKind::WindowAction(_) => Some("window".to_owned()),
+            InteractionRequestKind::InvokeCommand { target_plugin, .. } => {
+                if declared_self_invoke {
+                    None
+                } else {
+                    Some(format!("command.invoke:{target_plugin}"))
+                }
+            }
+        };
+        let command = descriptor
+            .manifest
+            .commands
+            .iter()
+            .find(|command| command.id.as_str() == context.command_id)
+            .ok_or_else(|| {
+                HostServiceError::new(ErrorCode::InvalidRequest, "来源命令不在插件清单中")
+            })?;
+        if let Some(required) = required.as_deref() {
+            if let Some(permissions) = &command.permissions
+                && !permissions
+                    .iter()
+                    .any(|permission| permission.as_str() == required)
+            {
+                return Err(HostServiceError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("当前命令未声明 {required} 权限"),
+                ));
+            }
+            if !snapshot
+                .effective_granted
+                .iter()
+                .any(|grant| grant == required)
+                || !engine
+                    .manager()
+                    .has_permission(&context.plugin_id, required)
+            {
+                return Err(HostServiceError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("缺少当前生效的 {required} 权限"),
+                ));
+            }
+        }
+        if engine
+            .manager()
+            .plugin_data_dir(&context.plugin_id)
+            .is_ok_and(|expected| expected != context.data_dir)
+        {
+            return Err(HostServiceError::new(
+                ErrorCode::PermissionDenied,
+                "来源插件数据目录与授权记录不一致",
+            ));
+        }
+        match request.source_binding() {
+            InteractionSourceBinding::Script { token } => {
+                if context.generation != snapshot.epoch {
+                    return Err(HostServiceError::new(
+                        ErrorCode::PermissionDenied,
+                        "脚本请求代次与当前授权 epoch 不一致",
+                    ));
+                }
+                if !self.interaction.script_source_matches(*token, context) {
+                    return Err(HostServiceError::new(
+                        ErrorCode::PermissionDenied,
+                        "来源脚本请求已结束或上下文不匹配",
+                    ));
+                }
+            }
+            InteractionSourceBinding::DeclaredAction {
+                plugin_id,
+                plugin_version,
+                command_id,
+                generation,
+            } => {
+                if plugin_id != &context.plugin_id
+                    || plugin_version != &context.plugin_version
+                    || command_id != &context.command_id
+                    || *generation != snapshot.epoch
+                    || context.generation != snapshot.epoch
+                {
+                    return Err(HostServiceError::new(
+                        ErrorCode::PermissionDenied,
+                        "声明式动作来源与当前插件授权不一致",
+                    ));
+                }
+            }
+            InteractionSourceBinding::Nsh => {
+                if descriptor.runtime != Runtime::Nsh {
+                    return Err(HostServiceError::new(
+                        ErrorCode::PermissionDenied,
+                        "来源插件没有可核对的 NSH 实例令牌",
+                    ));
+                }
+                let token = engine
+                    .nsh_runtime()
+                    .instance_token(&context.instance_id)
+                    .ok_or_else(|| {
+                        HostServiceError::new(ErrorCode::PermissionDenied, "来源 NSH 实例不存在")
+                    })?;
+                // NSH 令牌核对绑定代次而非每次权限变更都会推进的 epoch：
+                // 纯新增授权后存活面板可以继续调用；撤销重授、禁用重启、版本
+                // 切换或重装都会改变绑定代次，旧令牌仍被拒绝。
+                if token.plugin_id != context.plugin_id
+                    || token.instance_id != context.instance_id
+                    || token.request_id != context.request_id
+                    || token.generation != context.generation
+                    || token.binding_epoch != binding_epoch
+                    || token.epoch > snapshot.epoch
+                {
+                    return Err(HostServiceError::new(
+                        ErrorCode::PermissionDenied,
+                        "来源 NSH 实例令牌与请求上下文不一致",
+                    ));
+                }
+                let live = engine
+                    .nsh_runtime()
+                    .instance_status(&context.instance_id)
+                    .is_some_and(|(status, _)| status.is_live());
+                if !live {
+                    return Err(HostServiceError::new(
+                        ErrorCode::PermissionDenied,
+                        "来源 NSH 实例已停止或回收",
+                    ));
+                }
+                let instance_request = engine
+                    .nsh_runtime()
+                    .instance_request(&context.instance_id)
+                    .ok_or_else(|| {
+                        HostServiceError::new(ErrorCode::PermissionDenied, "来源 NSH 请求不存在")
+                    })?;
+                if instance_request.plugin_id.as_str() != context.plugin_id
+                    || instance_request.command_id.as_str() != context.command_id
+                    || instance_request.generation != context.generation
+                {
+                    return Err(HostServiceError::new(
+                        ErrorCode::PermissionDenied,
+                        "来源 NSH 实例请求与调用上下文不一致",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 校验跨插件目标插件与命令当前真实存在且仍处于活动状态。
+    ///
+    /// 目标命令统一按空上下文受理；不接受空上下文的命令在进入执行前明确拒绝，
+    /// 避免把无上下文的调用误发给只处理文本/文件的命令。
+    pub(crate) fn validate_invoked_command(
+        &self,
+        target_plugin: &str,
+        command_id: &str,
+    ) -> HostServiceResult<InvokedCommandTarget> {
+        let engine = lock(&self.engine)
+            .clone()
+            .ok_or_else(|| HostServiceError::new(ErrorCode::Unavailable, "插件宿主引擎尚未就绪"))?;
+        let descriptor = engine
+            .resolve_descriptor(target_plugin)
+            .map_err(|_| HostServiceError::new(ErrorCode::NotFound, "目标插件不存在或未激活"))?;
+        let snapshot = engine
+            .manager()
+            .authorization(target_plugin)
+            .map_err(|_| HostServiceError::new(ErrorCode::NotFound, "目标插件授权不可用"))?;
+        if !snapshot.effective
+            || snapshot.plugin_version != descriptor.version
+            || snapshot.epoch != descriptor.authorization.epoch
+        {
+            return Err(HostServiceError::new(
+                ErrorCode::NotFound,
+                "目标插件当前未激活",
+            ));
+        }
+        let command = descriptor
+            .manifest
+            .commands
+            .iter()
+            .find(|command| command.id.as_str() == command_id)
+            .ok_or_else(|| HostServiceError::new(ErrorCode::NotFound, "目标命令不存在"))?;
+        if !command.accepts.contains(&ContextKind::Empty) {
+            return Err(HostServiceError::new(
+                ErrorCode::InvalidRequest,
+                "目标命令不接受空上下文",
+            ));
+        }
+        Ok(InvokedCommandTarget {
+            plugin_id: descriptor.plugin_id.clone(),
+            command_id: command_id.to_owned(),
+            runtime: descriptor.runtime,
+            mode: command.mode,
+        })
+    }
+
+    /// 把已受理的非 NSH view 目标命令投递到共享阻塞池执行，完成后再回传队列。
+    ///
+    /// 目标执行使用自己的取消令牌和调用链；主线程不等待脚本完成，后台线程完成后
+    /// 只发送回执，因此不会阻塞 GPUI 或递归占用主线程。
+    pub(crate) fn dispatch_invoked_command(
+        &self,
+        target: InvokedCommandTarget,
+        invocation_chain: Vec<String>,
+        accepted: AcceptedInteraction,
+    ) {
+        if target.runtime == Runtime::Nsh && target.mode == CommandMode::View {
+            accepted.complete(Err(HostServiceError::new(
+                ErrorCode::Internal,
+                "NSH 面板目标必须由主线程打开",
+            )));
+            return;
+        }
+        let Some(handle) = self.handle() else {
+            accepted.complete(Err(HostServiceError::new(
+                ErrorCode::Unavailable,
+                "共享运行时尚未就绪",
+            )));
+            return;
+        };
+        let Some(engine) = lock(&self.engine).clone() else {
+            accepted.complete(Err(HostServiceError::new(
+                ErrorCode::Unavailable,
+                "插件宿主引擎尚未就绪",
+            )));
+            return;
+        };
+        if accepted.is_cancelled() {
+            accepted.complete(Err(HostServiceError::new(
+                ErrorCode::Unavailable,
+                "目标命令在启动前已取消",
+            )));
+            return;
+        }
+        let resources = self.resources.clone();
+        let clipboard = self.clipboard_binding();
+        let interaction = Arc::clone(&self.interaction);
+        handle.spawn_blocking(move || {
+            let cancel = accepted.cancel_token();
+            if accepted.is_cancelled() {
+                accepted.complete(Err(HostServiceError::new(
+                    ErrorCode::Unavailable,
+                    "目标命令在启动前已取消",
+                )));
+                return;
+            }
+            let result = execute_script_command_cancellable(
+                &engine,
+                &resources,
+                &clipboard,
+                &interaction,
+                &target.plugin_id,
+                &target.command_id,
+                empty_context(),
+                &cancel,
+                Some(invocation_chain),
+                15_000,
+            );
+            accepted.complete(result.map(|_| ()));
         });
     }
 }
@@ -1050,15 +1648,61 @@ impl PluginIntegration for LivePlugins {
 
     /// P24 手动检查更新：Production 在共享阻塞池执行并显示原生消息框；
     /// Test/Development、未初始化或退出流程中不弹桌面、不访问网络。
+    ///
+    /// 菜单先进入 Checking 清空旧提示点；可信检查结束后以 HostUi 会话投递终态，
+    /// 会话已结束或隐藏清空队列时过期结果不会落到新界面。
     fn check_updates(&self) {
         if self.shutdown_started.load(Ordering::SeqCst) {
             return;
         }
-        let Some(handle) = self.handle() else {
+        let Some(session) = self.current_host_session() else {
             return;
         };
+        let wake = self.current_wake();
+        let Some(handle) = self.handle() else {
+            push_ui_updates_for_session(
+                session,
+                &wake,
+                vec![HostUiUpdate::UpdateCheck {
+                    state: UpdateCheckState::Unavailable,
+                    feedback: Some(update_unavailable_feedback(
+                        "更新服务尚未就绪",
+                        "请稍后重试或重新启动 Runba。",
+                    )),
+                }],
+            );
+            return;
+        };
+        push_ui_updates_for_session(
+            session,
+            &wake,
+            vec![HostUiUpdate::UpdateCheck {
+                state: UpdateCheckState::Checking,
+                feedback: None,
+            }],
+        );
         let locale = self.system.system_locale();
-        let _ = self.update.check(&handle, &locale);
+        let callback_wake = wake.clone();
+        let started = self.update.check(&handle, &locale, move |state, feedback| {
+            push_ui_updates_for_session(
+                session,
+                &callback_wake,
+                vec![HostUiUpdate::UpdateCheck { state, feedback }],
+            );
+        });
+        if started == UpdateStart::Unavailable {
+            push_ui_updates_for_session(
+                session,
+                &wake,
+                vec![HostUiUpdate::UpdateCheck {
+                    state: UpdateCheckState::Unavailable,
+                    feedback: Some(update_unavailable_feedback(
+                        "更新检查不可用",
+                        "当前环境未启用在线更新服务（开发或测试环境不联网）。",
+                    )),
+                }],
+            );
+        }
     }
 
     /// 排空待主线程处理的窗口/面板动作。
@@ -1085,13 +1729,26 @@ impl PluginIntegration for LivePlugins {
         if lock(&self.engine).is_some() {
             return Ok(());
         }
-        if lock(&self.host_ui_session).is_none() {
-            *lock(&self.host_ui_session) = Some(begin_host_ui_session());
-        }
+        // 恢复后重新初始化允许后续真实 UI 动作再次惰性创建会话；初始化本身不
+        // 触碰全局 Host UI 队列，避免隔离交互测试并行时重置另一个测试的会话。
+        self.host_ui_closed.store(false, Ordering::SeqCst);
         self.shutdown_started.store(false, Ordering::SeqCst);
         let update_state_dir = paths.data_dir().join("update");
         let update_cache_dir = paths.cache_dir().join("update");
-        let bindings = super::native_services::bindings(paths.environment());
+        self.interaction.reopen();
+        let interaction_environment = if self.environment == StorageEnvironment::Test
+            || paths.environment() == StorageEnvironment::Test
+        {
+            StorageEnvironment::Test
+        } else {
+            paths.environment()
+        };
+        // 队列只负责主线程路由、来源与循环防护；无论 Test 还是生产，权限仍由
+        // HostServiceStack 逐次核验，隔离环境仅开放进程内窗口/命令动作。
+        let bindings = super::native_services::bindings_with_dispatch(
+            interaction_environment,
+            Arc::clone(&self.interaction),
+        );
         let clipboard = bindings.clipboard.clone();
         let nsh_services = Arc::new(DesktopHostServices::new(
             self.resources.clone(),
@@ -1118,7 +1775,13 @@ impl PluginIntegration for LivePlugins {
         } else {
             paths.environment()
         };
-        config.clipboard_history = super::native_services::history_config(history_environment);
+        self.paste_handoff_enabled.store(
+            history_environment != StorageEnvironment::Test,
+            Ordering::SeqCst,
+        );
+        let paste_handoff: Arc<dyn PasteHandoff> = self.paste_handoff.clone();
+        config.clipboard_history =
+            super::native_services::history_config(history_environment, Some(paste_handoff));
         let engine =
             PluginHostEngine::open_with_storage_paths_and_bindings(paths, config, bindings)
                 .map_err(|error| {
@@ -1195,6 +1858,16 @@ fn launcher_host_context(command_id: &str) -> HostAccessContext {
         generation: 1,
         data_dir: PathBuf::new(),
         dark: false,
+    }
+}
+
+/// 更新检查在环境/服务不可用时的统一提示，不包含真实路径或网络响应。
+fn update_unavailable_feedback(title: &str, detail: &str) -> ActionFeedback {
+    ActionFeedback {
+        kind: FeedbackKind::Warning,
+        title: title.to_owned(),
+        detail: Some(detail.to_owned()),
+        action: None,
     }
 }
 
@@ -1279,7 +1952,8 @@ struct PasteTask {
 
 impl PasteTask {
     /// 显式读取一次剪贴板快照并只在仍为最新请求时投递上下文或反馈；旧任务在转换前
-    /// 即被丢弃，不会为过期文本/文件/图片创建暂存或授权资源。
+    /// 即被丢弃，不会为过期文本/文件/图片授权资源。已入队的旧结果即使已准备图片
+    /// 待接受暂存，也只处于不可签发状态，视图令牌核验拒绝后不会影响当前活动图片。
     fn run(self) {
         {
             let gate = lock(&self.gate);
@@ -1423,12 +2097,8 @@ fn paste_result_update(
     result: HostServiceResult<Option<ClipboardHistoryContent>>,
 ) -> HostUiUpdate {
     match result {
-        Ok(Some(ClipboardHistoryContent::Text(text))) => {
-            paste_text_update(request_token, resources, text)
-        }
-        Ok(Some(ClipboardHistoryContent::Files(files))) => {
-            paste_files_update(request_token, resources, files)
-        }
+        Ok(Some(ClipboardHistoryContent::Text(text))) => paste_text_update(request_token, text),
+        Ok(Some(ClipboardHistoryContent::Files(files))) => paste_files_update(request_token, files),
         Ok(Some(ClipboardHistoryContent::Image(image))) => {
             paste_image_update(request_token, resources, image)
         }
@@ -1443,12 +2113,9 @@ fn paste_result_update(
     }
 }
 
-/// 文本粘贴映射；保留 P25v3 的隐私标签/长度限制，并在成功后清除旧图片暂存。
-fn paste_text_update(
-    request_token: u64,
-    resources: &ExplicitResources,
-    text: String,
-) -> HostUiUpdate {
+/// 文本粘贴映射；保留 P25v3 的隐私标签/长度限制，不在入队前清除旧图片暂存。
+/// 旧结果可能因请求令牌过期被视图拒绝，必须等 `on_context_changed` 确认接受后才回收。
+fn paste_text_update(request_token: u64, text: String) -> HostUiUpdate {
     if text.trim().is_empty() {
         return HostUiUpdate::PasteFailed {
             token: request_token,
@@ -1466,7 +2133,6 @@ fn paste_text_update(
     let chars = text.chars().count();
     let context = LauncherContext::from_clipboard_text(text);
     let kind_label = context.kind.label();
-    resources.clear_staged_clipboard();
     paste_success_update(
         request_token,
         context,
@@ -1477,12 +2143,9 @@ fn paste_text_update(
 }
 
 /// 文件/多文件粘贴映射；只接受宿主返回的绝对路径，标签与反馈只显示文件名/数量，
-/// 真实路径留在上下文的宿主字段中供选中动作签发句柄，不进入插件 Context 或反馈。
-fn paste_files_update(
-    request_token: u64,
-    resources: &ExplicitResources,
-    files: Vec<ClipboardFile>,
-) -> HostUiUpdate {
+/// 真实路径留在上下文的宿主字段中供选中动作签发句柄，不进入插件 Context 或反馈；
+/// 与文本结果一样只在视图接受后由上下文事件回收旧图片暂存。
+fn paste_files_update(request_token: u64, files: Vec<ClipboardFile>) -> HostUiUpdate {
     if files.is_empty() {
         return HostUiUpdate::PasteFailed {
             token: request_token,
@@ -1525,7 +2188,7 @@ fn paste_files_update(
         }
         paths.push(path.clone());
     }
-    let Some(context) = LauncherContext::from_paths(&paths) else {
+    let Some(context) = LauncherContext::from_clipboard_paths(&paths) else {
         return HostUiUpdate::PasteFailed {
             token: request_token,
             feedback: paste_empty_feedback(),
@@ -1533,7 +2196,6 @@ fn paste_files_update(
     };
     let count = paths.len();
     let kind_label = context.kind.label();
-    resources.clear_staged_clipboard();
     paste_success_update(
         request_token,
         context,
@@ -1543,8 +2205,9 @@ fn paste_files_update(
     )
 }
 
-/// 剪贴板图片粘贴映射；只把已由平台端口验证的字节暂存在宿主内存，上下文携带
-/// 不透明暂存令牌与中性标签，不回显图片字节、文件名路径或历史内容。
+/// 剪贴板图片粘贴映射；只把已由平台端口验证的字节登记为待接受暂存，不替换
+/// 当前仍显示的活动图片；上下文携带不透明暂存令牌与中性标签，不回显图片字节、
+/// 文件名路径或历史内容。视图按请求令牌接受并发出上下文事件后才提升为活动暂存。
 fn paste_image_update(
     request_token: u64,
     resources: &ExplicitResources,
@@ -1558,7 +2221,7 @@ fn paste_image_update(
         };
     }
     let stage_token =
-        match resources.replace_staged_clipboard_image(&image.name, &image.mime, image.bytes) {
+        match resources.prepare_staged_clipboard_image(&image.name, &image.mime, image.bytes) {
             Ok(token) => token,
             Err(detail) => {
                 return paste_failure_update(request_token, "无法粘贴剪贴板图片", detail, false);
@@ -1669,76 +2332,202 @@ fn plugin_icon_name(plugin_id: &str) -> String {
     }
 }
 
+/// 包装桌面宿主调用处理器：在每次脚本宿主调用期间登记活动来源令牌。
+///
+/// 令牌只存在到本次同步 host.call 返回；NativeInteraction 提交请求时携带令牌，
+/// 主线程据此确认脚本请求仍活动且未因停止/取消而退出，避免旧上下文继续触发动作。
+struct TrackedHostCalls {
+    inner: DesktopHostCalls,
+    interaction: Arc<InteractionDispatchQueue>,
+    cancel: CancelToken,
+}
+
+impl TrackedHostCalls {
+    /// 绑定共享桌面资源/剪贴板处理器、交互队列与当前请求取消令牌；构造不访问系统能力。
+    fn new(
+        engine: &PluginHostEngine,
+        resources: &Arc<ExplicitResources>,
+        clipboard: &Arc<dyn ClipboardBackend>,
+        interaction: &Arc<InteractionDispatchQueue>,
+        cancel: &CancelToken,
+    ) -> Self {
+        Self {
+            inner: DesktopHostCalls::new(
+                engine.host_service_stack(),
+                engine.manager().clone(),
+                resources.clone(),
+                clipboard.clone(),
+            ),
+            interaction: Arc::clone(interaction),
+            cancel: cancel.clone(),
+        }
+    }
+}
+
+impl HostCallHandler for TrackedHostCalls {
+    /// 为当前脚本请求登记来源令牌后委托原有桌面处理器；其余权限校验保持不变。
+    fn call(
+        &self,
+        context: HostCallContext<'_>,
+        call: &HostCall,
+    ) -> Result<BTreeMap<String, Value>, HostCallError> {
+        let identity = ScriptSourceIdentity {
+            plugin_id: context.descriptor.plugin_id.clone(),
+            plugin_version: context.descriptor.version.clone(),
+            command_id: context.request.command_id.as_str().to_owned(),
+            request_id: context.request.request_id.as_str().to_owned(),
+            instance_id: context.request.instance_id.as_str().to_owned(),
+            generation: context.request.generation,
+        };
+        let _guard = self
+            .interaction
+            .enter_script_source(identity, Some(self.cancel.clone()));
+        self.inner.call(context, call)
+    }
+}
+
+/// 把 P17h 插件宿主错误转换为稳定 HostServiceError，保留错误码与可重试语义。
+fn host_error_from_plugin(
+    error: runba_plugin_host::PluginHostError,
+    prefix: Option<&str>,
+) -> HostServiceError {
+    let code = match error.code() {
+        "invalid-request" => ErrorCode::InvalidRequest,
+        "invalid-context" => ErrorCode::InvalidContext,
+        "unsupported-context" => ErrorCode::UnsupportedContext,
+        "permission-denied" => ErrorCode::PermissionDenied,
+        "not-found" => ErrorCode::NotFound,
+        "conflict" => ErrorCode::Conflict,
+        "timeout" => ErrorCode::Timeout,
+        "resource-limit" => ErrorCode::ResourceLimit,
+        "unsupported" => ErrorCode::Unsupported,
+        "unavailable" => ErrorCode::Unavailable,
+        _ => ErrorCode::Internal,
+    };
+    let message = match prefix {
+        Some(prefix) => format!("{prefix}（{}）：{}", error.code(), error.message()),
+        None => format!("{}（{}）", error.message(), error.code()),
+    };
+    HostServiceError::new(code, message)
+}
+
+/// 统一脚本命令执行核心：包装来源跟踪、调用链、声明动作 source 守卫与取消令牌。
+///
+/// 顶层 UI 执行与 command.invoke 目标执行共用此处；`invocation_chain` 为 None 时
+/// 视为来源插件自身顶层命令，由包装器设置调用链，避免循环调用绕过防护。
+#[allow(clippy::too_many_arguments)]
+fn execute_script_command_cancellable(
+    engine: &Arc<PluginHostEngine>,
+    resources: &Arc<ExplicitResources>,
+    clipboard: &Arc<dyn ClipboardBackend>,
+    interaction: &Arc<InteractionDispatchQueue>,
+    plugin_id: &str,
+    command_id: &str,
+    context: Context,
+    cancel: &CancelToken,
+    invocation_chain: Option<Vec<String>>,
+    timeout_ms: u32,
+) -> HostServiceResult<()> {
+    let mut request = CommandRequest::new(plugin_id, command_id, context);
+    request.timeout_ms = Some(timeout_ms);
+    let host_calls = TrackedHostCalls::new(engine, resources, clipboard, interaction, cancel);
+    let chain = invocation_chain.unwrap_or_else(|| vec![plugin_id.to_owned()]);
+    let _scope = InvocationScope::enter(chain);
+    match engine.route_command(&request, &host_calls, cancel) {
+        Ok(RoutedCommand::Script {
+            descriptor,
+            outcome,
+        }) => match outcome.response.status {
+            ResponseStatus::Ok => {
+                if !outcome.declared_actions.is_empty() {
+                    // 声明式动作仍由宿主持有执行器处理，携带来源 epoch/命令标记后复用
+                    // P17k 绑定；插件动作自身的权限回执不变，只在这里约束来源实例。
+                    let _guard = InteractionDispatchQueue::enter_declared_action(
+                        plugin_id,
+                        &descriptor.version,
+                        command_id,
+                        descriptor.authorization.epoch,
+                    );
+                    engine
+                        .execute_declared_actions(plugin_id, &outcome.declared_actions)
+                        .map_err(|error| {
+                            host_error_from_plugin(error, Some("插件动作无法在宿主执行"))
+                        })?;
+                }
+                Ok(())
+            }
+            ResponseStatus::Error => Err(match outcome.response.error.as_ref() {
+                Some(error) => {
+                    let mut mapped = HostServiceError::new(
+                        error.code,
+                        format!("{}（{}）", error.message, error.code.as_str()),
+                    );
+                    if error.retryable.unwrap_or(false) {
+                        mapped = mapped.retryable();
+                    }
+                    mapped
+                }
+                None => HostServiceError::new(ErrorCode::Unavailable, "插件执行失败"),
+            }),
+            ResponseStatus::Cancelled => {
+                let timeout = matches!(
+                    outcome.response.cancel_reason,
+                    Some(runba_contracts::CancelReason::Timeout)
+                );
+                Err(HostServiceError::new(
+                    if timeout {
+                        ErrorCode::Timeout
+                    } else {
+                        ErrorCode::Unavailable
+                    },
+                    format!(
+                        "插件执行已取消（{}）",
+                        outcome
+                            .response
+                            .cancel_reason
+                            .map(|reason| reason.as_str())
+                            .unwrap_or("cancelled")
+                    ),
+                ))
+            }
+        },
+        Ok(RoutedCommand::NshView { .. }) => Err(HostServiceError::new(
+            ErrorCode::InvalidRequest,
+            "NSH 面板必须在主线程打开",
+        )),
+        Err(error) => Err(host_error_from_plugin(error, None)),
+    }
+}
+
 /// 在后台执行一次非 view 插件命令；显式资源经桌面包装读取，其余校验仍由引擎/运行时完成。
 fn execute_script_command(
     engine: &Arc<PluginHostEngine>,
     resources: &Arc<ExplicitResources>,
     clipboard: &Arc<dyn ClipboardBackend>,
+    interaction: &Arc<InteractionDispatchQueue>,
     plugin_id: &str,
     command_id: &str,
     context: Context,
 ) -> PluginCallResult {
     let cancel = CancelToken::new();
-    let mut request = CommandRequest::new(plugin_id, command_id, context);
-    request.timeout_ms = Some(15_000);
-    let host_calls = DesktopHostCalls::new(
-        engine.host_service_stack(),
-        engine.manager().clone(),
-        resources.clone(),
-        clipboard.clone(),
-    );
-    match engine.route_command(&request, &host_calls, &cancel) {
-        Ok(RoutedCommand::Script { outcome, .. }) => match outcome.response.status {
-            ResponseStatus::Ok => {
-                if !outcome.declared_actions.is_empty() {
-                    // 声明式动作仍由宿主持有执行器处理，并复用 P17k 按当前环境注入的绑定。
-                    match engine.execute_declared_actions(plugin_id, &outcome.declared_actions) {
-                        Ok(_) => PluginCallResult::Completed {
-                            hide_for_launch: true,
-                        },
-                        Err(error) => PluginCallResult::Failed {
-                            title: None,
-                            reason: format!(
-                                "插件动作无法在宿主执行（{}）：{}",
-                                error.code(),
-                                error.message()
-                            ),
-                        },
-                    }
-                } else {
-                    PluginCallResult::Completed {
-                        hide_for_launch: true,
-                    }
-                }
-            }
-            ResponseStatus::Error => PluginCallResult::Failed {
-                title: None,
-                reason: outcome
-                    .response
-                    .error
-                    .as_ref()
-                    .map(|error| format!("{}（{}）", error.message, error.code.as_str()))
-                    .unwrap_or_else(|| "插件执行失败".to_owned()),
-            },
-            ResponseStatus::Cancelled => PluginCallResult::Failed {
-                title: None,
-                reason: format!(
-                    "插件执行已取消（{}）",
-                    outcome
-                        .response
-                        .cancel_reason
-                        .map(|reason| reason.as_str())
-                        .unwrap_or("cancelled")
-                ),
-            },
-        },
-        Ok(RoutedCommand::NshView { .. }) => PluginCallResult::Failed {
-            title: None,
-            reason: "NSH 面板必须在主线程打开".to_owned(),
+    match execute_script_command_cancellable(
+        engine,
+        resources,
+        clipboard,
+        interaction,
+        plugin_id,
+        command_id,
+        context,
+        &cancel,
+        None,
+        15_000,
+    ) {
+        Ok(()) => PluginCallResult::Completed {
+            hide_for_launch: true,
         },
         Err(error) => PluginCallResult::Failed {
             title: None,
-            reason: format!("{}（{}）", error.message(), error.code()),
+            reason: error.message,
         },
     }
 }
@@ -1748,6 +2537,7 @@ fn compute_instant(
     engine: &PluginHostEngine,
     resources: &Arc<ExplicitResources>,
     clipboard: &Arc<dyn ClipboardBackend>,
+    interaction: &Arc<InteractionDispatchQueue>,
     commands: &[RegisteredCommand],
     query: &str,
     cancel: &CancelToken,
@@ -1778,12 +2568,8 @@ fn compute_instant(
         };
         let mut request = CommandRequest::new(&command.plugin_id, &command.command_id, context);
         request.timeout_ms = Some(3_000);
-        let host_calls = DesktopHostCalls::new(
-            engine.host_service_stack(),
-            engine.manager().clone(),
-            resources.clone(),
-            clipboard.clone(),
-        );
+        let host_calls = TrackedHostCalls::new(engine, resources, clipboard, interaction, cancel);
+        let _scope = InvocationScope::enter(vec![command.plugin_id.clone()]);
         let Ok(RoutedCommand::Script { outcome, .. }) =
             engine.route_command(&request, &host_calls, cancel)
         else {
@@ -1849,8 +2635,343 @@ fn output_display_text(output: &Output) -> Option<String> {
 mod action_tests {
     use super::*;
     use crate::launcher::integration::PluginIntegration;
-    use runba_launcher_view::take_host_ui_updates;
+    use runba_launcher_view::controller::{KeyChord, LauncherController, LauncherOptions};
+    use runba_launcher_view::model::{
+        FeedbackAction, FeedbackKind, LauncherContextOrigin, LauncherEvent,
+    };
+    use runba_launcher_view::{clear_host_ui_updates, take_host_ui_updates};
     use runba_settings_view::has_pending_shortcut_setup_requests;
+
+    /// 构造隔离首页控制器；回归只验证请求令牌与上下文事件，不创建窗口。
+    fn paste_test_controller() -> LauncherController {
+        LauncherController::new(
+            runba_launcher_view::sample::sample_data(),
+            LauncherOptions::default(),
+        )
+    }
+
+    /// 发出一次真实 Ctrl+V 状态迁移并返回视图登记的待粘贴请求令牌。
+    fn start_paste_request(controller: &mut LauncherController) -> u64 {
+        controller.take_events();
+        assert!(controller.handle_key(&KeyChord::plain("v").ctrl()));
+        let events = controller.take_events();
+        let token = events
+            .into_iter()
+            .find_map(|event| match event {
+                LauncherEvent::PasteRequested { token } => Some(token),
+                _ => None,
+            })
+            .expect("Ctrl+V 应发出 PasteRequested");
+        assert_eq!(controller.pending_paste_token(), Some(token));
+        token
+    }
+
+    /// 清空/替换/撤销上下文必须立即回收未签发剪贴板图片暂存，当前剪贴板图片上下文保留；
+    /// 待接受图片只有匹配上下文事件才提升，延迟清空只回收旧活动暂存。
+    #[test]
+    fn context_changes_reclaim_unreferenced_staged_clipboard_images() {
+        use runba_launcher_view::LauncherContext;
+        let live = LivePlugins::new();
+        assert!(!live.paste_handoff_enabled());
+        let token = live
+            .resources
+            .replace_staged_clipboard_image("clip.png", "image/png", vec![1, 2, 3])
+            .expect("暂存图片");
+        let image_context = LauncherContext::image_handle(token, None);
+        live.on_context_changed(Some(&image_context));
+        assert_eq!(live.staged_clipboard_count(), 1, "当前图片上下文保留暂存");
+
+        let pending_token = live
+            .resources
+            .prepare_staged_clipboard_image("newer.png", "image/png", vec![7, 8])
+            .expect("准备待接受图片");
+        assert_eq!(live.staged_clipboard_count(), 1);
+        assert_eq!(live.resources.pending_staged_clipboard_count(), 1);
+        live.on_context_changed(None);
+        assert_eq!(
+            live.staged_clipboard_count(),
+            0,
+            "清空/撤销上下文回收活动暂存"
+        );
+        assert_eq!(
+            live.resources.pending_staged_clipboard_count(),
+            1,
+            "延迟清空不得丢弃较新的待接受图片"
+        );
+        let pending_context = LauncherContext::image_handle(pending_token, None);
+        live.on_context_changed(Some(&pending_context));
+        assert_eq!(live.staged_clipboard_count(), 1);
+        assert_eq!(live.resources.pending_staged_clipboard_count(), 0);
+
+        live.on_context_changed(Some(&LauncherContext::from_clipboard_text("secret")));
+        assert_eq!(
+            live.staged_clipboard_count(),
+            0,
+            "切换到文本上下文回收旧图片暂存"
+        );
+
+        let dragged =
+            LauncherContext::from_paths(&[
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
+            ])
+            .expect("拖入文件上下文");
+        live.on_context_changed(Some(&dragged));
+        assert_eq!(live.staged_clipboard_count(), 0);
+    }
+
+    /// 连续 Ctrl+V 时旧文本结果被视图令牌拒绝，不得清掉当前图片 A 的暂存；
+    /// 新请求为空/失败后 A 仍能签发图片句柄；被拒绝的旧图片也不得替换 A。
+    #[test]
+    fn rejected_stale_paste_results_preserve_active_image_stage_and_acceptance() {
+        let live = LivePlugins::new();
+        let mut controller = paste_test_controller();
+        let active_request = start_paste_request(&mut controller);
+        let active_update = paste_result_update(
+            active_request,
+            &live.resources,
+            Ok(Some(ClipboardHistoryContent::Image(
+                ClipboardHistoryImage {
+                    name: "a.png".to_owned(),
+                    mime: "image/png".to_owned(),
+                    bytes: vec![137, 80, 78, 71, 1],
+                    width: None,
+                    height: None,
+                },
+            ))),
+        );
+        let (active_context, active_feedback) = match active_update {
+            HostUiUpdate::PasteSucceeded {
+                token,
+                context,
+                feedback,
+            } if token == active_request => (context, feedback),
+            other => panic!("图片 A 应生成成功更新：{other:?}"),
+        };
+        assert!(controller.accept_paste_success(
+            active_request,
+            active_context.clone(),
+            active_feedback
+        ));
+        controller.take_events();
+        live.on_context_changed(controller.context());
+        assert_eq!(live.staged_clipboard_count(), 1);
+        let active_stage = active_context.handle.clone().expect("A 暂存令牌");
+
+        // 旧文本结果已生成（可能已进入 Host UI 队列），随后用户再次 Ctrl+V。
+        let old_text_token = start_paste_request(&mut controller);
+        let old_text_update = paste_result_update(
+            old_text_token,
+            &live.resources,
+            Ok(Some(ClipboardHistoryContent::Text(
+                "p25c8-old-secret".to_owned(),
+            ))),
+        );
+        let (old_text_context, old_text_feedback) = match old_text_update {
+            HostUiUpdate::PasteSucceeded {
+                token,
+                context,
+                feedback,
+            } if token == old_text_token => (context, feedback),
+            other => panic!("旧文本结果应携带令牌：{other:?}"),
+        };
+        assert_eq!(
+            live.staged_clipboard_count(),
+            1,
+            "旧文本结果入队前不得清除当前图片 A"
+        );
+
+        let new_failed_token = start_paste_request(&mut controller);
+        assert_ne!(new_failed_token, old_text_token);
+        assert!(!controller.accept_paste_success(
+            old_text_token,
+            old_text_context,
+            old_text_feedback
+        ));
+        assert!(
+            !controller
+                .take_events()
+                .iter()
+                .any(|event| matches!(event, LauncherEvent::ContextChanged { .. })),
+            "被拒绝的旧结果不得发出上下文事件"
+        );
+        assert_eq!(
+            controller
+                .context()
+                .map(|context| context.handle.as_deref()),
+            Some(Some(active_stage.as_str()))
+        );
+        let empty_update = paste_result_update(new_failed_token, &live.resources, Ok(None));
+        let empty_feedback = match empty_update {
+            HostUiUpdate::PasteFailed { token, feedback } if token == new_failed_token => feedback,
+            other => panic!("空剪贴板应为带令牌的失败更新：{other:?}"),
+        };
+        assert!(controller.accept_paste_failure(new_failed_token, empty_feedback));
+        assert_eq!(live.staged_clipboard_count(), 1);
+        let issued_active = live
+            .resources
+            .issue_launcher_context("dev.runba.p25c8", "1.0.0", 1, &active_context)
+            .expect("连续 Ctrl+V 失败后图片 A 仍应成功签发句柄");
+        let issued_handle = issued_active.handle.expect("图片句柄");
+        assert!(live.resources.contains(issued_handle.id.as_str()));
+
+        // 旧图片 B 结果只进入待接受状态，被拒绝后不替换活动 A，也不能被签发。
+        let old_image_token = start_paste_request(&mut controller);
+        let old_image_update = paste_result_update(
+            old_image_token,
+            &live.resources,
+            Ok(Some(ClipboardHistoryContent::Image(
+                ClipboardHistoryImage {
+                    name: "b.png".to_owned(),
+                    mime: "image/png".to_owned(),
+                    bytes: vec![9, 8, 7],
+                    width: None,
+                    height: None,
+                },
+            ))),
+        );
+        let (old_image_context, old_image_feedback) = match old_image_update {
+            HostUiUpdate::PasteSucceeded {
+                token,
+                context,
+                feedback,
+            } if token == old_image_token => (context, feedback),
+            other => panic!("旧图片结果应携带令牌：{other:?}"),
+        };
+        assert_eq!(
+            live.staged_clipboard_count(),
+            1,
+            "旧图片结果不得替换当前活动图片 A"
+        );
+        assert_eq!(live.resources.pending_staged_clipboard_count(), 1);
+        assert!(
+            live.resources
+                .issue_launcher_context("dev.runba.p25c8", "1.0.0", 1, &old_image_context)
+                .is_err(),
+            "视图接受前不得签发待接受旧图片 B"
+        );
+        let newer_token = start_paste_request(&mut controller);
+        assert!(!controller.accept_paste_success(
+            old_image_token,
+            old_image_context.clone(),
+            old_image_feedback
+        ));
+        assert_ne!(newer_token, old_image_token);
+        assert_eq!(live.staged_clipboard_count(), 1);
+        assert!(
+            live.resources
+                .issue_launcher_context("dev.runba.p25c8", "1.0.0", 1, &active_context)
+                .is_ok(),
+            "拒绝旧图片后当前图片 A 仍可签发"
+        );
+        assert!(
+            live.resources
+                .issue_launcher_context("dev.runba.p25c8", "1.0.0", 1, &old_image_context)
+                .is_err(),
+            "被拒绝的旧图片 B 始终不可签发"
+        );
+    }
+
+    /// 延迟到达的旧 ContextChanged(None) 只清旧活动图片，保留新请求已准备的待接受图片；
+    /// 新图片上下文被接受后正常提升并可签发句柄。
+    #[test]
+    fn delayed_context_clear_keeps_newer_pending_image_for_acceptance() {
+        let live = LivePlugins::new();
+        let mut controller = paste_test_controller();
+        let old_stage = live
+            .resources
+            .replace_staged_clipboard_image("old.png", "image/png", vec![1, 2, 3])
+            .expect("活动旧图片");
+        let old_context = LauncherContext::image_handle(old_stage, None);
+        controller.set_context(old_context.clone());
+        controller.take_events();
+        live.on_context_changed(controller.context());
+        assert_eq!(live.staged_clipboard_count(), 1);
+
+        let request_token = start_paste_request(&mut controller);
+        let new_update = paste_result_update(
+            request_token,
+            &live.resources,
+            Ok(Some(ClipboardHistoryContent::Image(
+                ClipboardHistoryImage {
+                    name: "new.png".to_owned(),
+                    mime: "image/png".to_owned(),
+                    bytes: vec![137, 80, 78, 71, 5, 6],
+                    width: None,
+                    height: None,
+                },
+            ))),
+        );
+        let (new_context, feedback) = match new_update {
+            HostUiUpdate::PasteSucceeded {
+                token,
+                context,
+                feedback,
+            } if token == request_token => (context, feedback),
+            other => panic!("新图片应生成成功更新：{other:?}"),
+        };
+        assert_eq!(live.staged_clipboard_count(), 1);
+        assert_eq!(live.resources.pending_staged_clipboard_count(), 1);
+
+        // 旧清空事件晚于新图片暂存到达：不能把新待接受图片一起清掉。
+        live.on_context_changed(None);
+        assert_eq!(live.staged_clipboard_count(), 0);
+        assert_eq!(live.resources.pending_staged_clipboard_count(), 1);
+        assert!(
+            live.resources
+                .issue_launcher_context("dev.runba.p25c8", "1.0.0", 2, &old_context)
+                .is_err()
+        );
+
+        assert!(controller.accept_paste_success(request_token, new_context.clone(), feedback));
+        controller.take_events();
+        live.on_context_changed(controller.context());
+        assert_eq!(live.staged_clipboard_count(), 1);
+        assert_eq!(live.resources.pending_staged_clipboard_count(), 0);
+        let issued = live
+            .resources
+            .issue_launcher_context("dev.runba.p25c8", "1.0.0", 2, &new_context)
+            .expect("接受新图片后应成功签发句柄");
+        let handle = issued.handle.expect("图片句柄");
+        assert!(live.resources.contains(handle.id.as_str()));
+    }
+
+    /// 撤权或关闭插件面板时取消队列会唤醒后台探针并返回取消回退原因。
+    #[test]
+    fn revoke_and_panel_cancel_wake_pending_paste_handoff() {
+        let live = LivePlugins::new();
+        let receiver = live.probe_paste_handoff_for_testing(0, 0, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while live.paste_handoff_queue().pending_count() == 0 {
+            assert!(std::time::Instant::now() < deadline, "探针请求未入队");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        live.revoke_explicit_resources_for("dev.runba.p25.test");
+        let message = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("取消应唤醒后台探针")
+            .expect_err("取消必须返回错误");
+        assert_eq!(
+            message,
+            crate::launcher::native_services::history::REJECT_CANCELLED
+        );
+        assert_eq!(live.paste_handoff_queue().pending_count(), 0);
+
+        let receiver = live.probe_paste_handoff_for_testing(0, 0, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while live.paste_handoff_queue().pending_count() == 0 {
+            assert!(std::time::Instant::now() < deadline, "第二次探针请求未入队");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        live.cancel_interactions_for_plugin("dev.runba.p25.test");
+        let message = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("面板关闭取消应唤醒后台探针")
+            .expect_err("取消必须返回错误");
+        assert_eq!(
+            message,
+            crate::launcher::native_services::history::REJECT_CANCELLED
+        );
+    }
 
     /// 空复制与缺失设置服务必须给出可读可重试反馈；粘贴成功序列不得泄露正文且先上下文后反馈。
     #[test]
@@ -1870,6 +2991,35 @@ mod action_tests {
                 ..
             })] if title == "无法复制路径"
         ));
+
+        // 仅构造/关闭/恢复释放的其它 LivePlugins 不得重置当前全局 UI 会话或清空队列，
+        // 保证默认并行运行其它插件/交互测试时当前断言仍能读到唯一待消费反馈。
+        let active_session = live
+            .current_host_session()
+            .expect("真实 UI 动作后应惰性创建 Host UI 会话");
+        let preserved_feedback = ActionFeedback {
+            kind: FeedbackKind::Info,
+            title: "并行隔离保留反馈".to_owned(),
+            detail: None,
+            action: None,
+        };
+        assert!(push_host_ui_update(
+            active_session,
+            HostUiUpdate::Feedback(preserved_feedback.clone())
+        ));
+        let idle = LivePlugins::new();
+        idle.shutdown();
+        let idle_restored = LivePlugins::new();
+        idle_restored.release_for_restore();
+        assert!(
+            is_host_ui_session_active(active_session),
+            "空闲实例关闭不得结束其它测试/组合根的 Host UI 会话"
+        );
+        assert_eq!(
+            take_host_ui_updates(),
+            vec![HostUiUpdate::Feedback(preserved_feedback)],
+            "空闲实例销毁不得清空活动会话待消费队列"
+        );
 
         live.request_shortcut("app:demo");
         let shortcut_updates = take_host_ui_updates();
@@ -1972,7 +3122,25 @@ mod action_tests {
                 .unwrap_or("")
                 .contains("令牌")
         );
+        // 结果入队时只准备待接受暂存，不能被动作签发，也不改变当前活动暂存。
+        assert_eq!(resources.staged_clipboard_count(), 0);
+        assert_eq!(resources.pending_staged_clipboard_count(), 1);
+        assert!(
+            resources
+                .issue_launcher_context("dev.runba.p21.script", "1.0.0", 1, image_context)
+                .is_err(),
+            "令牌接受前不得签发待接受图片"
+        );
+        assert!(
+            resources.commit_staged_clipboard_image(
+                image_context
+                    .handle
+                    .as_deref()
+                    .expect("图片上下文应携带暂存令牌")
+            )
+        );
         assert_eq!(resources.staged_clipboard_count(), 1);
+        assert_eq!(resources.pending_staged_clipboard_count(), 0);
         let issued = resources
             .issue_launcher_context("dev.runba.p21.script", "1.0.0", 1, image_context)
             .expect("选中动作时应签发图片句柄");
@@ -1984,7 +3152,8 @@ mod action_tests {
         );
         assert!(resources.contains(image_handle.id.as_str()));
 
-        // 新的文本粘贴成功会回收旧图片暂存，但已经签发给插件的句柄仍可读取。
+        // 新的文本粘贴结果入队时不得提前回收当前图片；只有视图接受后的上下文事件
+        // 才清除旧活动暂存，已经签发给插件的句柄仍可读取。
         assert!(matches!(
             paste_result_update(
                 11,
@@ -1995,6 +3164,12 @@ mod action_tests {
             ),
             HostUiUpdate::PasteSucceeded { token: 11, .. }
         ));
+        assert_eq!(
+            resources.staged_clipboard_count(),
+            1,
+            "未接受的文本结果不得清除当前图片活动暂存"
+        );
+        resources.clear_active_staged_clipboard();
         assert_eq!(resources.staged_clipboard_count(), 0);
         assert!(resources.contains(image_handle.id.as_str()));
 
@@ -2019,6 +3194,11 @@ mod action_tests {
             other => panic!("单文件粘贴应成功：{other:?}"),
         };
         assert_eq!(file_context.kind, runba_launcher_view::ContextKind::File);
+        assert_eq!(
+            file_context.path_origin(),
+            LauncherContextOrigin::Clipboard,
+            "生产 Ctrl+V 单文件上下文必须标记剪贴板来源"
+        );
         assert_eq!(file_context.label, "Cargo.toml");
         assert_eq!(
             file_context.origin_paths,
@@ -2035,6 +3215,11 @@ mod action_tests {
             .issue_launcher_context("dev.runba.p21.script", "1.0.0", 1, file_context)
             .expect("选中动作时应签发文件句柄");
         assert_eq!(issued_file.kind, ContextKind::File);
+        assert_eq!(
+            issued_file.handle.expect("单文件句柄").origin,
+            runba_contracts::ResourceOrigin::Clipboard,
+            "剪贴板单文件必须签发 clipboard 来源句柄"
+        );
         let multi_update = paste_result_update(
             13,
             &resources,
@@ -2060,6 +3245,11 @@ mod action_tests {
             other => panic!("多文件粘贴应成功：{other:?}"),
         };
         assert_eq!(multi_context.kind, runba_launcher_view::ContextKind::Files);
+        assert_eq!(
+            multi_context.path_origin(),
+            LauncherContextOrigin::Clipboard,
+            "生产 Ctrl+V 多文件上下文必须标记剪贴板来源"
+        );
         assert_eq!(multi_context.label, "Cargo.toml 等 2 个文件");
         assert_eq!(multi_context.origin_paths.len(), 2);
         assert!(
@@ -2073,7 +3263,15 @@ mod action_tests {
             .issue_launcher_context("dev.runba.p21.script", "1.0.0", 1, multi_context)
             .expect("多文件上下文应签发多个句柄");
         assert_eq!(issued_many.kind, ContextKind::Files);
-        assert_eq!(issued_many.handles.as_ref().map(Vec::len), Some(2));
+        let issued_many_handles = issued_many.handles.expect("多文件句柄列表");
+        assert_eq!(issued_many_handles.len(), 2);
+        assert!(
+            issued_many_handles.iter().all(|handle| {
+                handle.origin == runba_contracts::ResourceOrigin::Clipboard
+                    && handle.kind == runba_contracts::ResourceKind::File
+            }),
+            "剪贴板多文件所有句柄必须为 clipboard 来源"
+        );
 
         // 无效文件路径和非法图片在进入上下文前拒绝，不创建暂存也不泄露路径。
         let invalid_file = paste_result_update(

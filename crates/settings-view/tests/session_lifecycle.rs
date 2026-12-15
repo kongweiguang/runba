@@ -19,9 +19,10 @@ use runba_plugin_manager::{
     PluginManager, StopReason,
 };
 use runba_settings_view::{
-    AliasBinding, FontSize, HostReadback, HostSessionId, LAUNCHER_STATE_KEY, MemoryHostPort,
-    PortError, SETTINGS_KEY, SETTINGS_NAMESPACE, SettingsHostEffect, SettingsHostPort,
-    SettingsSection, SettingsService, SettingsState, ThemeSetting, block_on_handle,
+    AliasBinding, AliasSync, FontSize, HostReadback, HostSessionId, LAUNCHER_STATE_KEY,
+    MemoryHostPort, PortError, SETTINGS_KEY, SETTINGS_NAMESPACE, SettingsHostEffect,
+    SettingsHostPort, SettingsSection, SettingsService, SettingsState, ThemeSetting,
+    block_on_handle,
 };
 
 /// 读取互斥锁；测试端口只保存内存状态，锁中毒仍继续以便暴露真正断言。
@@ -724,4 +725,419 @@ fn revoke_stop_failure_still_emits_permission_effect_after_session_close() {
         ),
         "停止失败后必须保留撤权副作用：{effects:?}"
     );
+}
+
+/// 复现 P25rx2 第 2 项阻塞交错：设置页新别名事务持有操作锁时，主窗口旧快照
+/// 排队等待；放行后旧条目被跳过、无关条目仍合并入最新设置快照，重启后保持新值。
+#[test]
+fn stale_launcher_alias_snapshot_preserves_blocked_settings_alias_and_merges_unrelated() {
+    let env = LifecycleEnv::new("p25v6-alias-blocked");
+    let observed_revision = env.service.alias_revision();
+    let gate = env.host.arm_gate();
+    let settings_write = spawn_operation({
+        let service = env.service.clone();
+        move || match service.upsert_alias("app:x", "settings-new") {
+            Ok(_) => "ok".to_owned(),
+            Err(error) => format!("err:{}:{}", error.code(), error.operation()),
+        }
+    });
+    assert!(gate.wait_entered(), "设置页别名事务应持锁等待宿主回读");
+    let stale_write = spawn_operation({
+        let service = env.service.clone();
+        move || {
+            let launcher = serde_json::json!({
+                "version": 1,
+                "aliases": {"app:x": "launcher-old", "app:y": "keep"},
+                "pinnedIds": [],
+                "recentIds": ["app:y"],
+                "history": [{"id": "app:y", "query": "keep"}]
+            });
+            match service.persist_launcher_state_with_alias_sync(
+                launcher,
+                Some(AliasSync {
+                    base: Vec::new(),
+                    desired: vec![
+                        AliasBinding {
+                            item_id: "app:x".to_owned(),
+                            alias: "launcher-old".to_owned(),
+                        },
+                        AliasBinding {
+                            item_id: "app:y".to_owned(),
+                            alias: "keep".to_owned(),
+                        },
+                    ],
+                    observed_revision,
+                }),
+                0,
+            ) {
+                Ok(()) => "ok".to_owned(),
+                Err(error) => format!("err:{}:{}", error.code(), error.operation()),
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        matches!(stale_write.try_recv(), Err(TryRecvError::Empty)),
+        "旧别名快照必须等待设置事务释放操作锁"
+    );
+    gate.release();
+    assert_eq!(wait_result(settings_write, "设置页别名事务"), "ok");
+    assert_eq!(wait_result(stale_write, "旧别名快照"), "ok");
+
+    let state = env.service.load().expect("读取最终设置");
+    assert!(
+        state
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:x" && binding.alias == "settings-new")
+    );
+    assert!(
+        state
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:y" && binding.alias == "keep")
+    );
+    let launcher = block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_get("app", LAUNCHER_STATE_KEY),
+    )
+    .expect("读取启动器状态")
+    .expect("启动器状态存在");
+    assert_eq!(
+        launcher["aliases"],
+        serde_json::json!({"app:x": "settings-new", "app:y": "keep"})
+    );
+    assert_eq!(launcher["history"][0]["id"], "app:y");
+
+    let reopened = SettingsService::new(
+        env.service.storage().clone(),
+        env.runtime.handle().clone(),
+        env.manager.clone(),
+        env.host.clone(),
+    );
+    let restarted = reopened.load().expect("重启后读取设置");
+    assert!(
+        restarted
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:x" && binding.alias == "settings-new")
+    );
+    assert!(
+        restarted
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:y" && binding.alias == "keep")
+    );
+    drop(reopened);
+}
+
+/// 兼容整组入口也不得覆盖设置页新别名；主窗口删除正常生效，设置页并发删除后
+/// 旧观察版本的“新增”快照不得把已删除条目复活。
+#[test]
+fn legacy_alias_snapshot_and_deletions_keep_settings_authority() {
+    let env = LifecycleEnv::new("p25v6-alias-delete");
+    block_on_handle(
+        env.runtime.handle(),
+        env.service.storage().settings_set(
+            "app",
+            LAUNCHER_STATE_KEY,
+            serde_json::json!({
+                "version": 1,
+                "aliases": {"app:x": "launcher-old"},
+                "pinnedIds": [],
+                "recentIds": [],
+                "history": []
+            }),
+        ),
+    )
+    .expect("写入旧启动器状态");
+    env.service
+        .upsert_alias("app:x", "settings-new")
+        .expect("设置页保存新别名");
+    env.service
+        .persist_launcher_state(
+            serde_json::json!({
+                "version": 1,
+                "aliases": {"app:x": "launcher-old"},
+                "pinnedIds": [],
+                "recentIds": [],
+                "history": []
+            }),
+            Some(vec![AliasBinding {
+                item_id: "app:x".to_owned(),
+                alias: "launcher-old".to_owned(),
+            }]),
+            0,
+        )
+        .expect("旧整组快照应安全跳过冲突");
+    let state = env.service.load().expect("读取设置");
+    assert!(
+        state
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:x" && binding.alias == "settings-new")
+    );
+    let launcher = block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_get("app", LAUNCHER_STATE_KEY),
+    )
+    .expect("读取启动器状态")
+    .expect("启动器状态存在");
+    assert_eq!(
+        launcher["aliases"],
+        serde_json::json!({"app:x": "settings-new"})
+    );
+
+    // 设置页并发删除：旧观察版本的添加快照必须被修订号拦截，不得复活条目。
+    env.service
+        .upsert_alias("app:y", "keep")
+        .expect("添加另一别名");
+    let observed = env.service.alias_revision();
+    let gate = env.host.arm_gate();
+    let removal = spawn_operation({
+        let service = env.service.clone();
+        move || match service.remove_alias("app:x") {
+            Ok(_) => "ok".to_owned(),
+            Err(error) => format!("err:{}:{}", error.code(), error.operation()),
+        }
+    });
+    assert!(gate.wait_entered(), "设置页删除应持锁等待宿主回读");
+    let stale_add = spawn_operation({
+        let service = env.service.clone();
+        move || {
+            let launcher = serde_json::json!({
+                "version": 1,
+                "aliases": {"app:x": "settings-new", "app:y": "keep"},
+                "pinnedIds": [],
+                "recentIds": [],
+                "history": []
+            });
+            match service.persist_launcher_state_with_alias_sync(
+                launcher,
+                Some(AliasSync {
+                    base: vec![AliasBinding {
+                        item_id: "app:y".to_owned(),
+                        alias: "keep".to_owned(),
+                    }],
+                    desired: vec![
+                        AliasBinding {
+                            item_id: "app:x".to_owned(),
+                            alias: "settings-new".to_owned(),
+                        },
+                        AliasBinding {
+                            item_id: "app:y".to_owned(),
+                            alias: "keep".to_owned(),
+                        },
+                    ],
+                    observed_revision: observed,
+                }),
+                0,
+            ) {
+                Ok(()) => "ok".to_owned(),
+                Err(error) => format!("err:{}:{}", error.code(), error.operation()),
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(matches!(stale_add.try_recv(), Err(TryRecvError::Empty)));
+    gate.release();
+    assert_eq!(wait_result(removal, "设置页删除"), "ok");
+    assert_eq!(wait_result(stale_add, "旧添加快照"), "ok");
+    let state = env.service.load().expect("读取删除后的设置");
+    assert!(
+        !state
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:x")
+    );
+    assert!(
+        state
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:y" && binding.alias == "keep")
+    );
+
+    // 主窗口正常删除另一个条目：基准仍匹配时允许删除并同步落盘。
+    let observed_after = env.service.alias_revision();
+    env.service
+        .persist_launcher_state_with_alias_sync(
+            serde_json::json!({
+                "version": 1,
+                "aliases": {},
+                "pinnedIds": [],
+                "recentIds": [],
+                "history": []
+            }),
+            Some(AliasSync {
+                base: vec![AliasBinding {
+                    item_id: "app:y".to_owned(),
+                    alias: "keep".to_owned(),
+                }],
+                desired: Vec::new(),
+                observed_revision: observed_after,
+            }),
+            0,
+        )
+        .expect("主窗口删除别名");
+    let state = env.service.load().expect("读取删除后的设置");
+    assert!(state.custom.aliases.is_empty());
+    let launcher = block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_get("app", LAUNCHER_STATE_KEY),
+    )
+    .expect("读取启动器状态")
+    .expect("启动器状态存在");
+    assert_eq!(launcher["aliases"], serde_json::json!({}));
+}
+
+/// 设置事务宿主失败会回滚别名；启动器持久化在设置损坏或合并冲突时整笔失败，
+/// settings.v1 与 launcher.state.v1 都保持写入前状态，不留下半写入。
+#[test]
+fn alias_transaction_failures_roll_back_without_partial_state() {
+    let env = LifecycleEnv::new("p25v6-alias-rollback");
+    env.service
+        .upsert_alias("app:old", "taken")
+        .expect("写入初始别名");
+    env.host.inner.fail_next(SettingsSection::Custom);
+    let error = env
+        .service
+        .upsert_alias("app:new", "changed")
+        .expect_err("宿主应用失败应返回错误");
+    assert_eq!(error.kind(), runba_settings_view::SettingsErrorKind::Port);
+    let state = env.service.load().expect("读取回滚后的设置");
+    assert_eq!(state.custom.aliases.len(), 1);
+    assert!(
+        state
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:old" && binding.alias == "taken")
+    );
+    assert!(
+        env.host
+            .applied()
+            .custom
+            .aliases
+            .iter()
+            .any(|binding| binding.item_id == "app:old" && binding.alias == "taken")
+    );
+
+    let seed_launcher = serde_json::json!({
+        "version": 1,
+        "aliases": {"app:old": "taken"},
+        "pinnedIds": ["app:old"],
+        "recentIds": [],
+        "history": []
+    });
+    block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_set("app", LAUNCHER_STATE_KEY, seed_launcher.clone()),
+    )
+    .expect("写入启动器基准状态");
+    let observed_revision = env.service.alias_revision();
+    let conflict = env.service.persist_launcher_state_with_alias_sync(
+        serde_json::json!({
+            "version": 1,
+            "aliases": {"app:old": "taken", "app:new": "TAKEN"},
+            "pinnedIds": ["app:old", "app:new"],
+            "recentIds": [],
+            "history": []
+        }),
+        Some(AliasSync {
+            base: vec![AliasBinding {
+                item_id: "app:old".to_owned(),
+                alias: "taken".to_owned(),
+            }],
+            desired: vec![
+                AliasBinding {
+                    item_id: "app:old".to_owned(),
+                    alias: "taken".to_owned(),
+                },
+                AliasBinding {
+                    item_id: "app:new".to_owned(),
+                    alias: "TAKEN".to_owned(),
+                },
+            ],
+            observed_revision,
+        }),
+        0,
+    );
+    assert!(conflict.is_err(), "重复别名应拒绝整笔写入");
+    let state = env.service.load().expect("读取设置");
+    assert_eq!(state.custom.aliases.len(), 1);
+    let launcher = block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_get("app", LAUNCHER_STATE_KEY),
+    )
+    .expect("读取启动器状态")
+    .expect("启动器状态存在");
+    assert_eq!(launcher, seed_launcher);
+
+    // 损坏 settings.v1 时拒绝写入并保留原设置原文，启动器状态也不被改动。
+    block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_set("app", SETTINGS_KEY, serde_json::json!("corrupt")),
+    )
+    .expect("写入损坏设置");
+    let error = env
+        .service
+        .persist_launcher_state_with_alias_sync(
+            serde_json::json!({
+                "version": 1,
+                "aliases": {"app:old": "new"},
+                "pinnedIds": ["app:old"],
+                "recentIds": [],
+                "history": []
+            }),
+            Some(AliasSync {
+                base: vec![AliasBinding {
+                    item_id: "app:old".to_owned(),
+                    alias: "taken".to_owned(),
+                }],
+                desired: vec![AliasBinding {
+                    item_id: "app:old".to_owned(),
+                    alias: "new".to_owned(),
+                }],
+                observed_revision,
+            }),
+            0,
+        )
+        .expect_err("损坏设置应拒绝别名写入");
+    assert_eq!(
+        error.kind(),
+        runba_settings_view::SettingsErrorKind::StateCorrupt
+    );
+    let stored_settings = block_on_handle(
+        env.runtime.handle(),
+        env.service.storage().settings_get("app", SETTINGS_KEY),
+    )
+    .expect("读取损坏设置");
+    assert_eq!(stored_settings, Some(serde_json::json!("corrupt")));
+    let launcher = block_on_handle(
+        env.runtime.handle(),
+        env.service
+            .storage()
+            .settings_get("app", LAUNCHER_STATE_KEY),
+    )
+    .expect("读取启动器状态");
+    assert_eq!(launcher, Some(seed_launcher));
 }
