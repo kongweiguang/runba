@@ -235,12 +235,14 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(unix)]
 mod unix {
+    #[cfg(target_os = "linux")]
     use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
 
     use super::STARTUP_ENTRY_NAME;

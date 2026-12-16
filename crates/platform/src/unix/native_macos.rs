@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
-use objc2::{DefinedClass, MainThreadMarker, class, define_class, msg_send, sel};
+use objc2::{ClassType, MainThreadMarker, class, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSString};
 use tray_icon::menu::accelerator::Accelerator;

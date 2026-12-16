@@ -5,7 +5,9 @@
 
 #[cfg(not(target_os = "linux"))]
 use std::ffi::c_uint;
-use std::ffi::{c_int, c_short, c_ulong};
+#[cfg(target_os = "linux")]
+use std::ffi::c_ulong;
+use std::ffi::{c_int, c_short};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
