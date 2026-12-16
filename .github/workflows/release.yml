@@ -50,7 +50,7 @@ jobs:
         include:
           - { platform: windows, arch: x64, runner: windows-2025, installer: '-setup.exe', manifest: '-manifest.json' }
           - { platform: linux, arch: x64, runner: ubuntu-22.04, installer: '.deb', manifest: '-manifest.json' }
-          - { platform: macos, arch: arm64, runner: macos-15, installer: '.dmg', manifest: '.manifest.json' }
+          - { platform: macos, arch: arm64, runner: macos-14, installer: '.dmg', manifest: '.manifest.json' }
           - { platform: macos, arch: x64, runner: macos-15-intel, installer: '.dmg', manifest: '.manifest.json' }
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -63,6 +63,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@v2
       - name: Install Linux build and DEB tools
         if: matrix.platform == 'linux'
         run: |

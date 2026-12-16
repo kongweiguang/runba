@@ -405,7 +405,7 @@ check_architecture() {
 		fi
 		got=$(normalize_words "$raw")
 		if [ "$got" != "$MACHO_ARCH" ]; then
-			die "架构不匹配：$name 需要 $MACHO_ARCH（接口架构 $ARCH），实际为 ${got:-未知}；拒绝通用二进制或错误架构"
+			die "架构不匹配：${name} 需要 ${MACHO_ARCH}（接口架构 ${ARCH}），实际为 ${got:-未知}；拒绝通用二进制或错误架构"
 		fi
 	done
 }
@@ -592,7 +592,7 @@ check_bundle_dependencies() {
 					fi
 					;;
 				*)
-					die "拒绝非系统动态依赖：$name -> $dep（不得依赖 Homebrew、/usr/local 或 @rpath）"
+					die "拒绝非系统动态依赖：${name} -> ${dep}（不得依赖 Homebrew、/usr/local 或 @rpath）"
 					;;
 			esac
 		done <<< "$deps"
@@ -674,18 +674,18 @@ notarize_submission() {
 	if [ -n "$NOTARY_PROFILE" ]; then
 		if ! xcrun notarytool submit "$artifact" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json >"$out_json" 2>"$err_log"; then
 			cat "$err_log" >&2 || true
-			die "公证提交失败（$label）；未继续后续步骤，未生成正式产物"
+			die "公证提交失败（${label}）；未继续后续步骤，未生成正式产物"
 		fi
 	else
 		if ! xcrun notarytool submit "$artifact" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait --output-format json >"$out_json" 2>"$err_log"; then
 			cat "$err_log" >&2 || true
-			die "公证提交失败（$label）；未继续后续步骤，未生成正式产物"
+			die "公证提交失败（${label}）；未继续后续步骤，未生成正式产物"
 		fi
 	fi
 	status_value=$(sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$out_json" | head -n 1)
 	if [ "$status_value" != "Accepted" ]; then
 		cat "$err_log" >&2 || true
-		die "公证未通过（$label，status=${status_value:-unknown}）；不得作为正式发行，未输出最终产物"
+		die "公证未通过（${label}，status=${status_value:-unknown}）；不得作为正式发行，未输出最终产物"
 	fi
 }
 
@@ -1010,7 +1010,7 @@ main() {
 	validate_icon_dimensions
 	log "开始检查输入二进制架构：$BIN_DIR -> $MACHO_ARCH"
 	check_architecture
-	log "组装 $APP_NAME（$MODE）"
+	log "组装 ${APP_NAME}（${MODE}）"
 	assemble_app
 	log "检查动态依赖与首装零插件布局"
 	check_bundle_dependencies
