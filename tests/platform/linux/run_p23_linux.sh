@@ -1,27 +1,26 @@
 #!/usr/bin/env bash
 # @author kongweiguang
-# P25l5 Linux 隔离验收（release）：在 P23l3/P23l4 回归基础上覆盖显式 --test-market
-# 六款原版官方包离线市场、P24k6 缓存代数/来源枚举与离线重启保留，并新增 Linux
-# 真实 .runba 文件打开请求（X11 已有实例转发/冷启动/确认/排队/取消重试与 Wayland）。
-# 所有运行数据均在隔离临时目录；不读写真实桌面/剪贴板/密钥/配置，不触碰 target/soak。
+# P25linuxUX Linux 隔离验收（release）：覆盖序号 2 的六款 1.0.1 官方包离线市场、
+# X11 与 Weston 交互、.runba 打开请求及无 seat 回归；证据通过隔离截图和进程状态获取，
+# 不启用协议调试或系统追踪，不读写真实桌面/剪贴板/密钥/配置，不触碰 target/soak。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=cache_guard.sh
 . "$SCRIPT_DIR/cache_guard.sh"
-REPO="${P23_REPO:-/mnt/c/kong/personal-projects/runba/code/runba}"
+REPO="${P23_REPO:-$(cd "$SCRIPT_DIR/../../.." && pwd)}"
 TARGET_DIR="${P23_TARGET_DIR:-/var/tmp/runba-p23l2/target}"
 CARGO_HOME_TMP="${P23_CARGO_HOME:-/var/tmp/runba-p23l2/cargo-home}"
 ASSET_DIR="${P23_ASSET_DIR:-/var/tmp/runba-p23l2/userland}"
-BIN_DIR="$TARGET_DIR/release"
-EVIDENCE_DIR="${P23_EVIDENCE_DIR:-$SCRIPT_DIR/evidence}"
+BIN_DIR="${P23_INSTALLED_DIR:-$TARGET_DIR/release}"
+EVIDENCE_DIR="${P23_EVIDENCE_DIR:-$REPO/target/p25linuxUX/gui}"
 KEEP_WORK="${P23_KEEP_WORK:-0}"
-PLUGIN_REPO="${P23_PLUGIN_REPO:-/mnt/c/kong/personal-projects/runba/code/runba-plugins}"
+export RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN=1.100.0 CARGO_NET_OFFLINE=true P23_OFFLINE_ONLY=1
+PLUGIN_REPO="${P23_PLUGIN_REPO:-$REPO/../runba-plugins}"
 CALCULATOR_PLUGIN_JSON="$PLUGIN_REPO/plugins/calculator/plugin.json"
 CALCULATOR_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$CALCULATOR_PLUGIN_JSON")"
 CALCULATOR_PACKAGE="$PLUGIN_REPO/dist/artifacts/runba.calculator-$CALCULATOR_VERSION.runba"
 OFFICIAL_MARKET_ZIP="${P25_MARKET_ZIP:-$REPO/dist/developer/runba-offline-test-market-1.0.0.zip}"
-SIGNATURE_MODULE="/mnt/c/kong/personal-projects/runba/code/runba-market/scripts/signature.mjs"
 CLI_JS="$REPO/sdk/packages/cli/dist/cli.js"
 NODE_BIN="node"
 if [ -x /root/.nvm/versions/node/v24.18.0/bin/node ]; then
@@ -37,7 +36,18 @@ case "$TARGET_DIR|$CARGO_HOME_TMP|$ASSET_DIR" in
   *"$P23_SHARED_ROOT_DEFAULT"*) p23_acquire_shared_lock "$P23_SHARED_ROOT_DEFAULT" || exit 1 ;;
 esac
 
-WORK="$(mktemp -d /tmp/runba-p23l3-XXXXXX)"
+# 已安装验收必须在本次 dpkg 私有根取三件，禁止缺件时悄悄回退到构建输出。
+if [ -n "${P23_INSTALLED_DIR:-}" ]; then
+  case "$(realpath -e "$BIN_DIR")" in
+    "$P23_SHARED_ROOT_DEFAULT"/p25ux-*/dpkg-root/usr/lib/runba) ;;
+    *) echo '已安装三件必须来自本次隔离 dpkg 根' >&2; exit 1 ;;
+  esac
+  [ "${P23_REBUILD:-0}" != 1 ] || { echo '已安装模式不允许重建' >&2; exit 1; }
+  for bin in runba runba-plugin-host runba-script-worker; do
+    test -x "$BIN_DIR/$bin" && cmp -s "$BIN_DIR/$bin" "$TARGET_DIR/release/$bin" || exit 1
+  done
+fi
+WORK="$(mktemp -d "$P23_SHARED_ROOT_DEFAULT/p25gui-XXXXXX")"
 SUCCESS=0
 XVFB_PID=""
 OPENBOX_PID=""
@@ -52,7 +62,7 @@ ISO=""
 
 # 统一输出带任务前缀的进度日志，便于验收报告引用。
 log() {
-  printf '[P25l5] %s\n' "$*"
+  printf '[P25linuxUX] %s\n' "$*"
 }
 
 # 仅按 /proc 状态判断指定 PID 是否仍在运行；僵尸进程视为已退出，避免 kill -0
@@ -107,11 +117,11 @@ cleanup() {
   terminate_owned_pid "$XVFB_PID"; XVFB_PID=""
   if [ "$SUCCESS" -eq 1 ] && [ "$KEEP_WORK" != "1" ]; then
     case "$WORK" in
-      /tmp/runba-p23l3-*) rm -rf -- "$WORK" ;;
-      *) printf '[P25l5] 拒绝清理非预期工作目录：%s\n' "$WORK" >&2 ;;
+      "$P23_SHARED_ROOT_DEFAULT"/p25gui-*) rm -rf -- "$WORK" ;;
+      *) printf '[P25linuxUX] 拒绝清理非预期工作目录：%s\n' "$WORK" >&2 ;;
     esac
   else
-    printf '[P25l5] 工作目录保留：%s\n' "$WORK"
+    printf '[P25linuxUX] 工作目录保留：%s\n' "$WORK"
   fi
 }
 trap cleanup EXIT
@@ -130,7 +140,7 @@ fi
 RUNBA_BIN="$BIN_DIR/runba"
 HOST_BIN="$BIN_DIR/runba-plugin-host"
 WORKER_BIN="$BIN_DIR/runba-script-worker"
-SEED_BIN="$BIN_DIR/runba-p23-seed-market"
+SEED_BIN="$TARGET_DIR/release/runba-p23-seed-market"
 for bin in "$RUNBA_BIN" "$HOST_BIN" "$WORKER_BIN"; do
   [ -x "$bin" ] || { echo "缺少 release 可执行文件：$bin" >&2; exit 1; }
 done
@@ -154,7 +164,8 @@ export XDG_STATE_HOME="$WORK/state"
 export LANG="C.UTF-8"
 export LC_ALL="C.UTF-8"
 export RUSTUP_AUTO_INSTALL="0"
-unset DBUS_SESSION_BUS_ADDRESS XAUTHORITY WAYLAND_DISPLAY || true
+export TMPDIR="$WORK" PYTHONDONTWRITEBYTECODE=1
+unset DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY WAYLAND_DISPLAY WAYLAND_DEBUG || true
 
 # 用户态临时准备可验证来源的字体与 Weston；失败只记录缺口，不安装系统软件。
 USERLAND_OK=1
@@ -213,7 +224,7 @@ printf '%s' "$smoke_detail" >"$SMOKE_FILE"
 # ---------- 隔离 Xvfb + Openbox 通用环境 ----------
 DISPLAY_NUM=""
 for candidate in $(seq 90 189); do
-  if [ ! -e "/tmp/.X${candidate}-lock" ]; then DISPLAY_NUM="$candidate"; break; fi
+  if [ ! -e "/tmp/.X${candidate}-lock" ] && [ ! -e "/tmp/.X11-unix/X$candidate" ]; then DISPLAY_NUM="$candidate"; break; fi
 done
 if [ -z "$DISPLAY_NUM" ]; then echo "找不到空闲隔离 X 显示号" >&2; exit 1; fi
 export DISPLAY=":$DISPLAY_NUM"
@@ -222,11 +233,13 @@ Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -ac >"$WORK/logs/xvfb.log" 2
 XVFB_PID=$!
 ready=0
 for _ in $(seq 1 50); do
-  if xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then ready=1; break; fi
+  pid_alive "$XVFB_PID" || break
+  if [ -f "/tmp/.X${DISPLAY_NUM}-lock" ] && [ "$(tr -d '[:space:]' <"/tmp/.X${DISPLAY_NUM}-lock")" = "$XVFB_PID" ] && xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then ready=1; break; fi
   sleep 0.1
 done
 [ "$ready" -eq 1 ] || { echo "Xvfb 启动失败" >&2; cat "$WORK/logs/xvfb.log" >&2; exit 1; }
-openbox >"$WORK/logs/openbox.log" 2>&1 &
+# 仅窗口管理器读取预装主题，避免把系统应用目录暴露给隔离的 Runba。
+XDG_DATA_DIRS=/usr/share openbox >"$WORK/logs/openbox.log" 2>&1 &
 OPENBOX_PID=$!
 wm_ready=0
 for _ in $(seq 1 40); do
@@ -261,25 +274,25 @@ record() {
 # 记录通过项并输出摘要。
 pass() { record "$1" PASS "${*:2}"; log "PASS $1 ${*:2}"; }
 
-# 将首项隔离 smoke 结果写入统一检查表（退出码为 0 且 14/14 通过才记 PASS）。
-if [[ "$smoke_detail" == exit=0* ]] && [[ "$smoke_detail" == *checks=14/14* ]]; then
-  pass isolated_smoke "$smoke_detail"
-else
-  soft_fail isolated_smoke "$smoke_detail"
-fi
-
 # 记录致命失败并立即停止后续场景，避免产生不可信成功结论。
 fail() {
   record "$1" FAIL "${*:2}"
-  printf '[P25l5] FAIL %s %s\n' "$1" "${*:2}" >&2
+  printf '[P25linuxUX] FAIL %s %s\n' "$1" "${*:2}" >&2
   exit 1
 }
 
 # 记录不中断脚本的产品缺陷/缺口：继续收集其余证据，最终报告保留 FAIL 项。
 soft_fail() {
   record "$1" FAIL "${*:2}"
-  printf '[P25l5] FAIL %s %s\n' "$1" "${*:2}" >&2
+  printf '[P25linuxUX] FAIL %s %s\n' "$1" "${*:2}" >&2
 }
+
+# 先定义失败记录函数，确保 smoke 异常仍能保留具体证据。
+if [[ "$smoke_detail" == 'exit=0 status=ok checks=14/14 workspaceRemoved=True' ]]; then
+  pass isolated_smoke "$smoke_detail"
+else
+  soft_fail isolated_smoke "$smoke_detail"
+fi
 
 # 在给定秒数内轮询命令，供窗口显隐与异步执行等待使用。
 wait_for() {
@@ -315,30 +328,34 @@ has_no_window() {
 # 取首个 Runba 客户端窗口 ID。
 first_window_id() { runba_windows_cmd | head -n1 | awk '{print $1}'; }
 
-# 读取首个 Runba 窗口客户区高度，用于区分普通启动器与 600 高嵌入 NSH 面板。
-runba_window_height() {
-  local id h
-  id="$(first_window_id)"
-  [ -n "$id" ] || return 1
-  h="$(python3 "$SCRIPT_DIR/x11_driver.py" details "$id" | awk '{split($2,a,"x"); print a[2]}')"
-  [ -n "$h" ] && printf '%s' "$h"
+# 在固定 1x 的 Xvfb 上读工作区及查询窗口，按产品居中后的可用高度计算上限。
+# 记录打开前的几何信息，避免把同样高度的搜索结果或 Esc 后仍打开的面板算作通过。
+measure_panel_bounds() {
+  local work_y work_height size pos state
+  read -r work_y work_height < <(xprop -root _NET_WORKAREA | awk -F '[, ]+' '{print $4, $6}')
+  [[ $work_y =~ ^[0-9]+$ && $work_height =~ ^[0-9]+$ ]] || return 1
+  read -r panel_window size pos state < <(python3 "$SCRIPT_DIR/x11_driver.py" details "$offline_win")
+  [[ $state = state=IsViewable && $size = 800x* && $pos =~ ^[0-9]+,[0-9]+$ ]] || return 1
+  panel_search_size="$size"
+  panel_pos="$pos"
+  panel_expected=$((work_y + work_height - ${pos#*,} - 12))
+  if [ "$panel_expected" -gt 600 ]; then panel_expected=600; fi
+  [ "$panel_expected" -gt "${size#*x}" ]
 }
 
-# 判断启动器窗口是否处于约 600 逻辑像素高的内嵌 NSH 面板状态。
+# 面板必须仍在原窗口、宽度和上沿不变，并恰好占满允许的面板高度。
 has_open_panel_window() {
-  local h
-  h="$(runba_window_height 2>/dev/null || true)"
-  [ -n "$h" ] && [ "$h" -ge 560 ] && [ "$h" -le 640 ]
+  [ "$(python3 "$SCRIPT_DIR/x11_driver.py" details "$panel_window")" = \
+    "$panel_window 800x$panel_expected $panel_pos state=IsViewable" ]
 }
 
-# 等待插件面板在启动器窗口内打开。
+# 等待 GPUI 异步完成面板布局，避免把初次查询高度当成最终高度。
 wait_panel_window_open() { wait_for 12 has_open_panel_window; }
 
-# 判断插件面板是否已关闭并恢复较低启动器窗口。
+# Esc 后必须回到同一窗口的原查询尺寸，不能沿用旧版小于 580 就算关闭的判断。
 has_closed_panel_window() {
-  local h
-  h="$(runba_window_height 2>/dev/null || true)"
-  [ -n "$h" ] && [ "$h" -lt 580 ]
+  [ "$(python3 "$SCRIPT_DIR/x11_driver.py" details "$panel_window")" = \
+    "$panel_window $panel_search_size $panel_pos state=IsViewable" ]
 }
 
 # 等待 Esc 关闭插件面板后启动器高度恢复。
@@ -556,7 +573,18 @@ start_weston_x11() {
   return 1
 }
 
-# 启动隔离 Weston headless 以尝试原生 Wayland；仅用于验证无 wl_seat 缺口。
+# 从本任务独立 Weston 合成器截屏，独立目录避免误用上一帧或访问其他桌面。
+capture_weston_screen() {
+  local runtime="$1" socket="$2" name="$3" capture_dir="$WORK/wl-captures/$3" png
+  mkdir -p "$capture_dir"
+  (cd "$capture_dir" && env -u DISPLAY XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY="$socket" \
+    LD_LIBRARY_PATH="$WESTON_ROOT/usr/lib/x86_64-linux-gnu:$WESTON_ROOT/usr/lib/x86_64-linux-gnu/weston" \
+    timeout 6 "$WESTON_SHOOTER" >"$WORK/logs/$name-shot.out" 2>"$WORK/logs/$name-shot.err") || return 1
+  png="$(find "$capture_dir" -maxdepth 1 -type f -name 'wayland-screenshot-*.png' -print -quit)"
+  [ -n "$png" ] && cp "$png" "$WORK/shots/$name.png" && [ -s "$WORK/shots/$name.png" ]
+}
+
+# 启动隔离 Weston headless 以验证无 wl_seat 时不崩溃。
 start_weston_headless() {
   local runtime="$1" socket="$2" logfile="$3"
   mkdir -p "$runtime"
@@ -910,6 +938,21 @@ if find "$XDG_RUNTIME_DIR" -name session.sock -print -quit | grep -q .; then
 fi
 pass x11_quit_restart_cycles "连续 ${restart_cycles} 次 quit 返回后立即 start 均成功完成隐藏启动、快捷键注册与有序退出，无抢锁/套接字失败"
 
+# 场景 A 保留宿主默认字体基线，其后加载用户态 CJK 资源，字体缓存限定在本次临时根。
+if [ "$USERLAND_OK" -eq 1 ] && [ -f "$FONT_DIR/NotoSansCJK-Regular.ttc" ]; then
+  mkdir -p "$WORK/fontcache"
+  cat >"$WORK/fonts.conf" <<EOF
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>$FONT_DIR</dir>
+  <dir>/usr/share/fonts</dir>
+  <cachedir>$WORK/fontcache</cachedir>
+</fontconfig>
+EOF
+  export FONTCONFIG_FILE="$WORK/fonts.conf" FONTCONFIG_PATH="$WORK"
+fi
+
 # ---------- 场景 B：同一官方插件包安装与宿主执行（release） ----------
 log "场景 B：同一官方插件包（计算稿纸）隔离安装、即时结果与 NSH 面板 Esc/键入"
 ISO_PLUGIN="$WORK/iso-plugin"
@@ -929,11 +972,13 @@ if ! grep -q 'official-id-takeover' "$local_json" "$local_log"; then
 fi
 pass plugin_local_takeover_rejected "本地来源安装原版官方包被 official-id-takeover 拒绝（退出码 $local_code）"
 
-market_dir="$WORK/market"
-market_summary="$WORK/logs/market-summary.json"
-"$NODE_BIN" "$SCRIPT_DIR/make_test_market.mjs" "$WORK/calculator.runba" \
-  "$CALCULATOR_PLUGIN_JSON" "$market_dir" "$SIGNATURE_MODULE" >"$market_summary" \
-  2>"$WORK/logs/market.err.log" || fail plugin_market_sign "生成临时签名市场失败：$(tail -n 3 "$WORK/logs/market.err.log")"
+# seed 的 URL 传输按 packages/ 查找同包。只在独立副本映射已签名快照，
+# 保留官方 ID 接管保护与验签过程，不生成签名、不使用任何私人密钥。
+python3 "$SCRIPT_DIR/market_snapshot.py" extract "$OFFICIAL_MARKET_ZIP" "$WORK/seed" \
+  "$WORK/logs/seed-info.json" >"$WORK/logs/seed-extract.json" || fail plugin_market_snapshot "序号 2 快照预检失败"
+market_dir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["root"])' "$WORK/logs/seed-info.json")"
+mkdir "$market_dir/packages"
+cp "$market_dir/artifacts/runba.calculator-$CALCULATOR_VERSION.runba" "$market_dir/packages/"
 install_json="$WORK/install.json"
 install_log="$WORK/logs/seed-market.err.log"
 "$SEED_BIN" --market-dir "$market_dir" --isolated-root "$ISO_PLUGIN" \
@@ -957,10 +1002,10 @@ assert rec['healthChecked'] is True
 assert rec['official'] is True
 assert rec['sourceKind']=='market', rec['sourceKind']
 assert rec['installDir'].startswith(iso) and rec['dataDir'].startswith(iso)
-assert report['market']['sequence']==1
+assert report['market']['sequence']==2
 print('install_ok', pre['id'], pre['version'], pre['packageSha256'])
 PY
-pass plugin_install "临时签名市场经 P16 预检/P11 事务安装原版 runba.calculator $CALCULATOR_VERSION（sha256=$plugin_sha，official=true，health_checked=true）"
+pass plugin_install "序号 2 测试快照经隔离 seed 传输及 P16 预检/P11 事务安装原版 runba.calculator $CALCULATOR_VERSION（sha256=$plugin_sha，official=true，health_checked=true）"
 
 start_isolated_app "p23l-plugin" "$ISO_PLUGIN" "Ctrl+Alt+Space" "$WORK/logs/plugin-app.log"
 wait_hotkey_logged "$WORK/logs/plugin-app.log" || fail plugin_hotkey "插件场景快捷键未注册"
@@ -1083,8 +1128,8 @@ market_zip_sha="$(sha256sum "$OFFICIAL_MARKET_ZIP" | awk '{print $1}')"
 printf '%s' "$market_zip_sha" >"$WORK/logs/market-zip-sha.txt"
 python3 "$SCRIPT_DIR/market_snapshot.py" verify-artifacts "$OFFICIAL_MARKET_ZIP" "$PLUGIN_REPO/dist/artifacts" \
   >"$WORK/logs/market-artifacts.json" 2>"$WORK/logs/market-artifacts.err" || \
-  fail official_market_p25f3_packages "离线测试市场 ZIP 与插件仓最新 dist/artifacts 六包不一致：$(tail -n 3 "$WORK/logs/market-artifacts.err" 2>/dev/null)"
-pass official_market_p25f3_packages "离线测试市场 ZIP 内嵌六包与插件仓最新 P25f3 dist/artifacts 六包逐字节一致：$(tr '\n' ' ' <"$WORK/logs/market-artifacts.json")"
+  fail official_market_current_packages "离线测试市场 ZIP 与插件仓最新 dist/artifacts 六包不一致：$(tail -n 3 "$WORK/logs/market-artifacts.err" 2>/dev/null)"
+pass official_market_current_packages "序号 2 离线测试市场内嵌六个 1.0.1 包与插件仓 dist/artifacts 逐字节一致：$(tr '\n' ' ' <"$WORK/logs/market-artifacts.json")"
 MARKET_UNPACK="$WORK/market-unpacked"
 ISO_MARKET="$WORK/iso-official-market"
 mkdir -p "$MARKET_UNPACK" "$ISO_MARKET"
@@ -1278,13 +1323,14 @@ for panel_spec in "${panel_plugins[@]}"; do
   type_raw "$panel_query"
   sleep 1.2
   take_shot "official-market-panel-${panel_short}-search" || fail "$panel_check_id" "$panel_short 面板前搜索截图失败"
+  measure_panel_bounds || fail "$panel_check_id" "工作区或查询窗口几何信息不符"
   combo_raw Return
   if wait_panel_window_open; then
     sleep 1.2
     take_shot "official-market-panel-${panel_short}" || fail "$panel_check_id" "$panel_short 面板截图失败"
     panel_details="$(python3 "$SCRIPT_DIR/x11_driver.py" details "$(first_window_id)")"
     panel_diff="$(png_diff_json "official-market-panel-${panel_short}-search" "official-market-panel-${panel_short}")"
-    if diff_has_change "official-market-panel-${panel_short}-search" "official-market-panel-${panel_short}"; then
+    if diff_large_change "official-market-panel-${panel_short}-search" "official-market-panel-${panel_short}"; then
       combo_raw Escape
       if wait_panel_window_closed; then
         combo_raw "ctrl+a"
@@ -1309,7 +1355,7 @@ for panel_spec in "${panel_plugins[@]}"; do
       sleep 0.3
     fi
   else
-    soft_fail "$panel_check_id" "离线重启后 $panel_short 查询 '$panel_query' 未打开约 600 高 NSH 面板：$(python3 "$SCRIPT_DIR/x11_driver.py" details "$(first_window_id)" 2>/dev/null)"
+    soft_fail "$panel_check_id" "离线重启后 $panel_short 查询 '$panel_query' 未打开预期高度为 $panel_expected 的 NSH 面板：$(python3 "$SCRIPT_DIR/x11_driver.py" details "$(first_window_id)" 2>/dev/null)"
     combo_raw Escape
     sleep 0.4
     if ! has_visible_window; then toggle_app "$MARKET_PROFILE" >/dev/null 2>&1 || true; wait_app_window || true; fi
@@ -1514,6 +1560,7 @@ import hashlib, json, os, sys
 out, alpha_path, beta_path = sys.argv[1:4]
 codes = [int(value) for value in sys.argv[4:]]
 
+# 只保留文件名、大小和摘要，便于对照确认弹层而不泄露运行目录。
 def package_info(path):
     data = open(path, 'rb').read()
     return {'fileName': os.path.basename(path), 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
@@ -1539,20 +1586,6 @@ PY
 # ---------- 场景 C：用户态临时解包的 CJK 字体渲染 ----------
 log "场景 C：用户态临时 Noto Sans CJK 字体渲染"
 if [ "$USERLAND_OK" -eq 1 ] && [ -f "$FONT_DIR/NotoSansCJK-Regular.ttc" ]; then
-  font_conf="$WORK/fonts.conf"
-  mkdir -p "$WORK/fontcache"
-  cat >"$font_conf" <<EOF
-<?xml version="1.0"?>
-<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
-<fontconfig>
-  <dir>$FONT_DIR</dir>
-  <cachedir>$WORK/fontcache</cachedir>
-  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
-</fontconfig>
-EOF
-  export FONTCONFIG_FILE="$font_conf"
-  export FONTCONFIG_PATH="/etc/fonts"
-  fc-cache -f >/dev/null 2>&1 || true
   fc-list :lang=zh >"$WORK/logs/zh-fonts.txt" 2>&1 || true
   zh_font_count="$(wc -l <"$WORK/logs/zh-fonts.txt" | tr -d ' ')"
   if [ "$zh_font_count" -gt 0 ]; then
@@ -1590,6 +1623,7 @@ if [ "$USERLAND_OK" -eq 1 ] && [ -x "$WESTON_BIN" ] && [ -x "$WESTON_SHOOTER" ];
   cp "$WORK/iso-x11/apps/runba-p23-fixture.desktop" "$WL_ISO/apps/runba-p23-fixture.desktop"
   if start_weston_x11 "$WL_RUNTIME" "$WL_SOCKET" "$WORK/logs/weston-x11.log"; then
     pass wayland_weston_started "用户态解包 Weston 9.0.0 x11 后端在隔离 Xvfb 启动并监听 $WL_SOCKET"
+    sleep 1
     env XDG_RUNTIME_DIR="$WL_RUNTIME" WAYLAND_DISPLAY="$WL_SOCKET" \
       LD_LIBRARY_PATH="$WESTON_ROOT/usr/lib/x86_64-linux-gnu:$WESTON_ROOT/usr/lib/x86_64-linux-gnu/weston" \
       timeout 5 "$WESTON_INFO" >"$WORK/logs/wayland-info.txt" 2>"$WORK/logs/wayland-info.err" || true
@@ -1599,13 +1633,15 @@ if [ "$USERLAND_OK" -eq 1 ] && [ -x "$WESTON_BIN" ] && [ -x "$WESTON_SHOOTER" ];
     else
       fail wayland_globals "Weston 缺少 wl_seat 或 xdg_wm_base：$(head -n 5 "$WORK/logs/wayland-info.txt" | tr '\n' ' ')"
     fi
+    capture_weston_screen "$WL_RUNTIME" "$WL_SOCKET" wayland-before || \
+      soft_fail wayland_baseline_screenshot "无法截取仅有 Weston 桌面的隔离基线"
     wl_font_env=()
     if [ -f "$WORK/fonts.conf" ]; then
       wl_font_env=(FONTCONFIG_FILE="$WORK/fonts.conf" FONTCONFIG_PATH="/etc/fonts")
     fi
     env -u DISPLAY HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" XDG_DATA_HOME="$WORK/data" \
       XDG_CACHE_HOME="$WORK/cache" XDG_STATE_HOME="$WORK/state" XDG_RUNTIME_DIR="$WL_RUNTIME" \
-      XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$WL_SOCKET" WAYLAND_DEBUG=1 "${wl_font_env[@]}" \
+      XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$WL_SOCKET" "${wl_font_env[@]}" \
       "$RUNBA_BIN" start --hidden --isolated-root "$WL_ISO" --profile p23l-wayland --shortcut Alt+Space \
       >"$WORK/logs/wayland-app.log" 2>&1 &
     WAYLAND_APP_PID=$!
@@ -1629,41 +1665,15 @@ if [ "$USERLAND_OK" -eq 1 ] && [ -x "$WESTON_BIN" ] && [ -x "$WESTON_SHOOTER" ];
     env -u DISPLAY HOME="$WORK/home" XDG_RUNTIME_DIR="$WL_RUNTIME" XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$WL_SOCKET" \
       "$RUNBA_BIN" toggle --profile p23l-wayland >/dev/null 2>&1 || true
     sleep 1.2
-    if grep -q 'xdg_toplevel' "$WORK/logs/wayland-app.log" && \
-       grep -q 'create_buffer' "$WORK/logs/wayland-app.log" && \
-       grep -Eq '800, (1[2-9][0-9]|2[0-9][0-9]|3[0-9][0-9])' "$WORK/logs/wayland-app.log" && \
-       ! grep -q 'panicked' "$WORK/logs/wayland-app.log"; then
-      pass wayland_native_surface "原生 Wayland 创建 xdg_toplevel 与 800 宽 SHM buffer 并 attach/commit"
+    if capture_weston_screen "$WL_RUNTIME" "$WL_SOCKET" wayland-weston && \
+       [ -f "$WORK/shots/wayland-before.png" ] && diff_min_change wayland-before wayland-weston 10000; then
+      pass wayland_render_screenshot "DISPLAY 未设置，Weston 独立截图与空桌面相比出现 Runba 窗口：$(png_diff_json wayland-before wayland-weston)"
     else
-      soft_fail wayland_native_surface "未确认原生命名 surface/buffer：$(grep -E 'xdg_toplevel|create_buffer|panicked' "$WORK/logs/wayland-app.log" | tail -n 5 | tr '\n' ' ')"
+      soft_fail wayland_render_screenshot "Weston 窗口截图缺失或与空桌面变化不足：$(tail -n 3 "$WORK/logs/wayland-weston-shot.err" 2>/dev/null)"
     fi
-    mkdir -p "$WORK/wl-shots"
-    (cd "$WORK/wl-shots" && env XDG_RUNTIME_DIR="$WL_RUNTIME" WAYLAND_DISPLAY="$WL_SOCKET" \
-      LD_LIBRARY_PATH="$WESTON_ROOT/usr/lib/x86_64-linux-gnu:$WESTON_ROOT/usr/lib/x86_64-linux-gnu/weston" \
-      timeout 6 "$WESTON_SHOOTER" >/dev/null 2>"$WORK/logs/weston-shot.err") || true
-    wl_png="$(ls -1 "$WORK"/wl-shots/wayland-screenshot-*.png 2>/dev/null | head -1 || true)"
-    if [ -n "$wl_png" ]; then
-      cp "$wl_png" "$WORK/shots/wayland-weston.png"
-      colors="$(python3 - "$WORK/shots/wayland-weston.png" <<'PY'
-from PIL import Image
-import sys
-img=Image.open(sys.argv[1]).convert('RGB')
-colors=len(set(img.resize((128,96)).getdata()))
-print(colors)
-PY
-)"
-      if [ "$colors" -gt 10 ]; then
-        pass wayland_render_screenshot "Weston screenshooter 捕获原生 Wayland 运行画面（非纯色，采样色数 $colors）"
-      else
-        soft_fail wayland_render_screenshot "Wayland 截图近乎纯色（色数 $colors）"
-      fi
-    else
-      soft_fail wayland_render_screenshot "Weston screenshooter 未产生截图：$(tail -n 3 "$WORK/logs/weston-shot.err" 2>/dev/null)"
-    fi
-    # P25l5：在原生 Wayland 会话中经 Unix IPC 转发真实 .runba 打开请求，只验证
-    # 插件中心确认弹层与零写入，不点击确认安装；用新 surface 数与截图确认窗口出现。
+    # 在原生 Wayland 会话中经 Unix IPC 转发真实 .runba 打开请求；截图与零写入
+    # 共同证明可见结果，进程环境禁止 DISPLAY 回退，也不启用协议追踪。
     wl_open_log="$WORK/logs/wayland-open-forward.log"
-    wl_toplevel_before="$(grep -c 'xdg_toplevel' "$WORK/logs/wayland-app.log" 2>/dev/null || true)"
     set +e
     env -u DISPLAY HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" XDG_DATA_HOME="$WORK/data" \
       XDG_CACHE_HOME="$WORK/cache" XDG_STATE_HOME="$WORK/state" XDG_RUNTIME_DIR="$WL_RUNTIME" \
@@ -1678,34 +1688,28 @@ PY
       soft_fail wayland_open_file_forward "原生 Wayland 打开请求转发失败：code=$wl_open_code log=$(tail -n 3 "$wl_open_log" 2>/dev/null | tr '\n' ' ')"
     fi
     sleep 2.4
-    wl_toplevel_after="$(grep -c 'xdg_toplevel' "$WORK/logs/wayland-app.log" 2>/dev/null || true)"
-    rm -f "$WORK"/wl-shots/wayland-screenshot-*.png
-    (cd "$WORK/wl-shots" && env XDG_RUNTIME_DIR="$WL_RUNTIME" WAYLAND_DISPLAY="$WL_SOCKET" \
-      LD_LIBRARY_PATH="$WESTON_ROOT/usr/lib/x86_64-linux-gnu:$WESTON_ROOT/usr/lib/x86_64-linux-gnu/weston" \
-      timeout 6 "$WESTON_SHOOTER" >/dev/null 2>"$WORK/logs/weston-open-shot.err") || true
-    wl_open_png="$(ls -1 "$WORK"/wl-shots/wayland-screenshot-*.png 2>/dev/null | head -1 || true)"
     wl_open_diff='{}'
-    if [ -n "$wl_open_png" ] && [ -f "$WORK/shots/wayland-weston.png" ]; then
-      cp "$wl_open_png" "$WORK/shots/wayland-open-file.png"
+    if capture_weston_screen "$WL_RUNTIME" "$WL_SOCKET" wayland-open-file && \
+       [ -f "$WORK/shots/wayland-weston.png" ]; then
       wl_open_diff="$(png_diff_json wayland-weston wayland-open-file || echo '{}')"
     fi
     if [ "$wl_open_code" -eq 0 ] && pid_alive "$WAYLAND_APP_PID" && \
        ! grep -q 'panicked' "$WORK/logs/wayland-app.log" && \
-       [ "${wl_toplevel_after:-0}" -gt "${wl_toplevel_before:-0}" ] && \
        [ -f "$WORK/shots/wayland-open-file.png" ] && \
-       diff_has_change wayland-weston wayland-open-file; then
+       [ -f "$WORK/shots/wayland-weston.png" ] && \
+       diff_min_change wayland-weston wayland-open-file 10000; then
       if python3 "$SCRIPT_DIR/market_snapshot.py" check-empty "$WL_ISO" \
         >"$WORK/logs/wayland-open-empty.json" 2>"$WORK/logs/wayland-open-empty.err"; then
-        pass wayland_open_file_center "原生 Wayland 收到打开请求后新增 xdg_toplevel surface（${wl_toplevel_before}->${wl_toplevel_after}）、截图出现插件中心确认弹层且隔离根零插件写入：diff=$wl_open_diff empty=$(tr '\n' ' ' <"$WORK/logs/wayland-open-empty.json")"
+        pass wayland_open_file_center "原生 Wayland 转发打开后界面发生大面积变化，确认前隔离根零插件写入：diff=$wl_open_diff empty=$(tr '\n' ' ' <"$WORK/logs/wayland-open-empty.json")"
       else
         soft_fail wayland_open_file_center "原生 Wayland 打开请求后隔离根校验失败：$(cat "$WORK/logs/wayland-open-empty.err" 2>/dev/null)"
       fi
     else
-      soft_fail wayland_open_file_center "原生 Wayland 打开请求后未确认新 surface/确认弹层/无 panic：code=$wl_open_code surfaces=${wl_toplevel_before:-0}->${wl_toplevel_after:-0} diff=$wl_open_diff log=$(grep -E 'panicked|错误|error' "$WORK/logs/wayland-app.log" | tail -n 3 | tr '\n' ' ')"
+      soft_fail wayland_open_file_center "原生 Wayland 打开请求后截图变化不足或进程异常：code=$wl_open_code diff=$wl_open_diff"
     fi
-    python3 - "$WORK/logs/wayland-open-file.json" "$wl_open_code" "${wl_toplevel_before:-0}" "${wl_toplevel_after:-0}" "$wl_open_diff" <<'PY'
+    python3 - "$WORK/logs/wayland-open-file.json" "$wl_open_code" "$wl_open_diff" <<'PY'
 import json, sys
-out, code, before, after, diff = sys.argv[1:6]
+out, code, diff = sys.argv[1:4]
 try:
     parsed_diff = json.loads(diff)
 except Exception:
@@ -1713,10 +1717,9 @@ except Exception:
 with open(out, 'w', encoding='utf-8') as handle:
     json.dump({
         'forwardExitCode': int(code),
-        'toplevelReferencesBefore': int(before),
-        'toplevelReferencesAfter': int(after),
         'screenshotDiff': parsed_diff,
         'nativeWaylandOpenRequest': True,
+        'protocolTracing': False,
     }, handle, ensure_ascii=False, indent=2)
 PY
     env -u DISPLAY HOME="$WORK/home" XDG_RUNTIME_DIR="$WL_RUNTIME" XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$WL_SOCKET" \
@@ -1737,6 +1740,9 @@ PY
       terminate_owned_pid "$WAYLAND_APP_PID"
       WAYLAND_APP_PID=""
     fi
+    # 在同一私有合成器上复用已装六包的隔离根，打开文件的零安装检查保持独立。
+    . "$SCRIPT_DIR/wayland_market.sh"
+    run_wayland_market
   else
     soft_fail wayland_weston_started "用户态 Weston x11 后端启动失败：$(tail -n 5 "$WORK/logs/weston-x11.log" 2>/dev/null)"
   fi
@@ -1755,21 +1761,26 @@ if [ "$USERLAND_OK" -eq 1 ] && [ -x "$WESTON_BIN" ]; then
   mkdir -p "$HL_ISO/apps"
   if start_weston_headless "$HL_RUNTIME" "$HL_SOCKET" "$WORK/logs/weston-headless.log"; then
     pass wayland_headless_started "用户态 Weston 9.0.0 headless 后端启动并监听 $HL_SOCKET"
-    env XDG_RUNTIME_DIR="$HL_RUNTIME" WAYLAND_DISPLAY="$HL_SOCKET" \
+    sleep 1
+    if ! env -u DISPLAY XDG_RUNTIME_DIR="$HL_RUNTIME" WAYLAND_DISPLAY="$HL_SOCKET" \
       LD_LIBRARY_PATH="$WESTON_ROOT/usr/lib/x86_64-linux-gnu:$WESTON_ROOT/usr/lib/x86_64-linux-gnu/weston" \
-      timeout 5 "$WESTON_INFO" >"$WORK/logs/wayland-headless-info.txt" 2>"$WORK/logs/wayland-headless-info.err" || true
-    if grep -q "interface: 'wl_seat'" "$WORK/logs/wayland-headless-info.txt"; then
+      timeout 5 "$WESTON_INFO" >"$WORK/logs/wayland-headless-info.txt" 2>"$WORK/logs/wayland-headless-info.err" || \
+      ! grep -q "interface: 'xdg_wm_base'" "$WORK/logs/wayland-headless-info.txt"; then
+      fail wayland_headless_no_seat "无有效合成器接口清单，无法验证无 seat 路径"
+    elif grep -q "interface: 'wl_seat'" "$WORK/logs/wayland-headless-info.txt"; then
       soft_fail wayland_headless_no_seat "Weston headless 意外公布 wl_seat，无法验证无 seat 路径"
     else
       pass wayland_headless_no_seat "Weston headless 未公布 wl_seat，确认进入无 seat 原生 Wayland 路径"
     fi
+    capture_weston_screen "$HL_RUNTIME" "$HL_SOCKET" wayland-headless-before || \
+      soft_fail wayland_headless_baseline "无法截取 headless Weston 基线"
     wl_font_env=()
     if [ -f "$WORK/fonts.conf" ]; then
       wl_font_env=(FONTCONFIG_FILE="$WORK/fonts.conf" FONTCONFIG_PATH="/etc/fonts")
     fi
     env -u DISPLAY HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" XDG_DATA_HOME="$WORK/data" \
       XDG_CACHE_HOME="$WORK/cache" XDG_STATE_HOME="$WORK/state" XDG_RUNTIME_DIR="$HL_RUNTIME" \
-      XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$HL_SOCKET" WAYLAND_DEBUG=1 "${wl_font_env[@]}" \
+      XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$HL_SOCKET" "${wl_font_env[@]}" \
       "$RUNBA_BIN" start --hidden --isolated-root "$HL_ISO" --profile p23l-wayland-headless --shortcut Alt+Space \
       >"$WORK/logs/wayland-headless-app.log" 2>&1 &
     WAYLAND_APP_PID=$!
@@ -1793,12 +1804,13 @@ if [ "$USERLAND_OK" -eq 1 ] && [ -x "$WESTON_BIN" ]; then
     else
       soft_fail wayland_headless_ipc_show "无 wl_seat 下 IPC toggle 失败：$(tail -n 6 "$WORK/logs/wayland-headless-app.log" 2>/dev/null | tr '\n' ' ')"
     fi
-    if grep -q 'xdg_toplevel' "$WORK/logs/wayland-headless-app.log" && \
-       grep -q 'create_buffer' "$WORK/logs/wayland-headless-app.log" && \
+    if capture_weston_screen "$HL_RUNTIME" "$HL_SOCKET" wayland-headless-visible && \
+       [ -f "$WORK/shots/wayland-headless-before.png" ] && \
+       diff_min_change wayland-headless-before wayland-headless-visible 10000 && \
        ! grep -q 'panicked' "$WORK/logs/wayland-headless-app.log"; then
-      pass wayland_headless_native_surface "无 wl_seat 下创建 xdg_toplevel 与 SHM buffer 并 attach/commit"
+      pass wayland_headless_native_surface "无 wl_seat 且 DISPLAY 未设置时，截图确认窗口渲染：$(png_diff_json wayland-headless-before wayland-headless-visible)"
     else
-      soft_fail wayland_headless_native_surface "无 wl_seat 下未确认原生 surface/buffer：$(grep -E 'xdg_toplevel|create_buffer|panicked' "$WORK/logs/wayland-headless-app.log" | tail -n 5 | tr '\n' ' ')"
+      soft_fail wayland_headless_native_surface "无 wl_seat 时无法通过隔离屏幕截图确认窗口渲染"
     fi
     if pid_alive "$WAYLAND_APP_PID"; then
       env -u DISPLAY HOME="$WORK/home" XDG_RUNTIME_DIR="$HL_RUNTIME" XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$HL_SOCKET" \
@@ -1831,7 +1843,7 @@ fi
 
 # ---------- 证据归档（保留 release 三件、可增量 target 与用户态资产） ----------
 mkdir -p "$EVIDENCE_DIR/screenshots"
-find "$EVIDENCE_DIR/screenshots" -maxdepth 1 -type f -name '*.png' -delete
+[ -z "$(find "$EVIDENCE_DIR/screenshots" -mindepth 1 -maxdepth 1 -print -quit)" ] || fail evidence_exists "证据目录已使用，请指定新的 P23_EVIDENCE_DIR"
 for shot in x11-home x11-raw-focus x11-search x11-reopen x11-esc-clear x11-esc-retype \
   plugin-home plugin-instant plugin-panel plugin-panel-escape plugin-worksheet \
   plugin-panel-command plugin-panel-command-back plugin-panel-command-type \
@@ -1839,8 +1851,10 @@ for shot in x11-home x11-raw-focus x11-search x11-reopen x11-esc-clear x11-esc-r
   official-market-offline-home official-market-offline-instant official-market-offline-center \
   official-market-panel-clipboard official-market-panel-code-helper \
   official-market-panel-json-editor official-market-panel-password official-market-panel-qrcode \
+  official-market-panel-{clipboard,code-helper,json-editor,password,qrcode}-search \
   open-file-confirm open-file-queued open-file-second-confirm open-file-retry-confirm open-file-cold-confirm \
-  cjk-home wayland-weston wayland-open-file; do
+  cjk-home wayland-before wayland-weston wayland-open-file wayland-headless-before wayland-headless-visible \
+  wayland-market-home wayland-market-{calculator,clipboard,code-helper,json-editor,password,qrcode}-{search,panel,back}; do
   if [ -f "$WORK/shots/$shot.png" ]; then
     cp "$WORK/shots/$shot.png" "$EVIDENCE_DIR/screenshots/$shot.png"
   fi
@@ -1941,11 +1955,13 @@ official_market = scrub({
     'offlineInstall': read_json(os.path.join(work,'logs','market-offline-install.json')),
 })
 report={
-  'task':'P25l5 Linux release recheck (latest P25f3 six packages + real .runba open-file requests on X11 and Wayland)',
+  # 同一脚本可在不同派工中复用，避免将新工作树的实测报告误标为旧候选。
+  'task':os.environ.get('P25_LINUX_TASK', 'P25linuxUX') + ' Linux x64 (sequence 2, six 1.0.1 packages, X11 and Wayland)',
   'gitHead':head,
   'gitDirtyEntries':int(dirty),
   'build':{
     'profile':'release','rustc':rustc_version,
+    'origin':'isolated-dpkg' if os.environ.get('P23_INSTALLED_DIR') else 'cargo-release',
     'retainedForPackaging':['runba','runba-plugin-host','runba-script-worker'],
   },
   'binaries':{
@@ -1954,7 +1970,7 @@ report={
     'runba-script-worker':{'path':'release/runba-script-worker','sha256':worker_sha},
     'runba-p23-seed-market':{'path':'release/runba-p23-seed-market','sha256':seed_sha},
   },
-  'pluginPackage':{'id':'runba.calculator','version':read_json(os.path.join(work,'logs','market-summary.json'))['version'],'sha256':plugin_sha},
+  'pluginPackage':{'id':'runba.calculator','version':read_json(os.path.join(work,'logs','seed-info.json'))['packages']['runba.calculator']['version'],'sha256':plugin_sha},
   'officialMarket':official_market,
   'openFile':open_file,
   'environment':{

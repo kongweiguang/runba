@@ -7,12 +7,14 @@ P25search 试用入口真实搜索/启动/重启/旧空索引升级验收（Wind
 验证：首次可用推荐、中文/拼音/首字母/英文搜索、键盘回车启动真实无害系统快捷方式、
 重启后再搜索启动、旧版空索引快照升级自动重建且保留 pinned/windowPinned/历史设置。
 全部运行数据、子进程、截图与报告只落在临时目录与本脚本指定证据目录，不操作真实桌面、
-系统剪贴板、注册表、系统设置或正式用户数据。
+系统剪贴板、注册表、系统设置或正式用户数据。截图判读依赖 Python OpenCV 和 NumPy；
+为了隔离在用实例，只在新建的临时试用副本中替换入口 profile 和快捷键。
 #>
 
 param(
     [string]$EvidenceDir = '',
     [string]$Report = '',
+    [string]$Shortcut = 'Ctrl+Alt+Shift+F7',
     [switch]$KeepTemp
 )
 
@@ -24,18 +26,116 @@ $script:RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..
 . (Join-Path $script:RepoRoot 'tests\release\windows\lib\common.ps1')
 Initialize-RunbaNative
 
+# 商店版 pwsh 可保留私有桌面却脱离 cmd 的 Job。仅在核对宿主身份后为它和之后启动的
+# 子进程建立新 Job，沿用原有 QueryJobPids/TerminateJob 语义，关闭句柄时回收整棵测试进程树。
+if (-not ('RunbaPreview.SearchJob' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace RunbaPreview
+{
+    public sealed class SearchJob : IDisposable
+    {
+        // 此脚本验收 Windows x64 便携包。按 Win32 结构布局声明，避免固定指针宽度。
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ExtendedLimits
+        {
+            public long ProcessTime, JobTime;
+            public uint Flags;
+            public UIntPtr MinWorkingSet, MaxWorkingSet;
+            public uint ActiveProcesses;
+            public UIntPtr Affinity;
+            public uint Priority, Scheduling;
+            public ulong Reads, Writes, Other, ReadBytes, WrittenBytes, OtherBytes;
+            public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(SafeFileHandle job, int kind, ref ExtendedLimits limits, int size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(SafeFileHandle job, SafeProcessHandle process);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, [Out] byte[] data, int size, IntPtr returned);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(SafeFileHandle job, uint code);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CommandLineToArgvW(string line, out int count);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        private readonly SafeFileHandle job;
+
+        // 持有已验证进程的句柄，避免在检查身份和加入 Job 之间按 PID 重新打开进程。
+        public SearchJob(SafeProcessHandle process)
+        {
+            job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+            if (job.IsInvalid) throw new Win32Exception();
+            var limits = new ExtendedLimits { Flags = 0x2000 }; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if (!SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<ExtendedLimits>()) ||
+                !AssignProcessToJobObject(job, process))
+            {
+                var error = new Win32Exception();
+                job.Dispose();
+                throw error;
+            }
+        }
+
+        // Windows 路径可含空格，按真实 argv 逐项比较，禁止靠命令行子串判断归属。
+        public static string[] Arguments(string line)
+        {
+            IntPtr argv = CommandLineToArgvW(line, out int count);
+            if (argv == IntPtr.Zero) throw new Win32Exception();
+            try
+            {
+                var result = new string[count];
+                for (int i = 0; i < count; i++)
+                    result[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
+                return result;
+            }
+            finally { LocalFree(argv); }
+        }
+
+        // 试用只启动命令提示符，超过容量或查询失败都报错，避免把截断的列表当作已清空。
+        public uint[] QueryJobPids()
+        {
+            var data = new byte[8 + 256 * IntPtr.Size];
+            if (!QueryInformationJobObject(job, 3, data, data.Length, IntPtr.Zero)) throw new Win32Exception();
+            var ids = new uint[BitConverter.ToUInt32(data, 4)];
+            for (int i = 0; i < ids.Length; i++)
+                ids[i] = BitConverter.ToUInt32(data, 8 + i * IntPtr.Size);
+            return ids;
+        }
+
+        // 宿主优先有序退出，随后只收尾本 Job 中仍在等待输入的命令提示符。
+        public bool TerminateJob() => TerminateJobObject(job, 137);
+
+        // 异常路径也要关闭专属 Job 句柄，以兑现 KILL_ON_JOB_CLOSE 的回收约定。
+        public void Dispose() => job.Dispose();
+    }
+}
+'@
+}
+
 $script:PrepareScript = Join-Path $PSScriptRoot 'prepare-preview.ps1'
 $script:PwshExe = (Get-Command pwsh.exe).Source
 $script:PythonExe = (Get-Command python.exe).Source
 $script:CmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
 $script:ReadStateHelper = Join-Path $script:RepoRoot 'tests\release\windows\lib\read_state.py'
-$script:Profile = 'runba-preview'
+# 试用入口固定 runba-preview；每轮只在临时副本改为独立 profile，避免 status/quit 命中用户实例。
+$script:Profile = 'p25search-' + $PID + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
 $script:TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('Runba P25search 测试 ' + $PID + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-$script:Evidence = if ($EvidenceDir -eq '') { Join-Path $script:TempRoot 'evidence' } else { [System.IO.Path]::GetFullPath($EvidenceDir) }
+# 独立证据与临时副本分开，避免清理后为了写报告又创建空的临时工作目录。
+$script:Evidence = if ($EvidenceDir -eq '') { Join-Path $script:RepoRoot ('target\p25\' + $script:Profile) } else { [System.IO.Path]::GetFullPath($EvidenceDir) }
 $script:LogDir = Join-Path $script:TempRoot 'logs'
 $script:LogCounter = 0
 $script:Checks = [System.Collections.Generic.List[object]]::new()
 $script:Processes = [System.Collections.Generic.List[object]]::new()
+$script:ActiveSession = $null
 $script:Desktop = $null
 $script:DesktopName = ''
 $script:DesktopBefore = ''
@@ -276,7 +376,7 @@ function Set-PreviewSearchQuery([object]$Desktop, [uint32]$HostPid, [string]$Tex
     return Get-DesktopWindowByTitle -Desktop $Desktop -ProcessId $HostPid -Title 'Runba' -TimeoutSeconds 4
 }
 
-# 对真实窗口抓取非空截图并保存证据文件，返回尺寸/内容比/摘要，便于报告回查。
+# 记录窗口截图及真实客户区/DPI，供同轮判读裁去系统边框，避免阴影与缩放影响图标和文字判断。
 function Save-PreviewScreenshot([object]$Window, [string]$Name) {
     $path = Join-Path $script:Evidence $Name
     $capture = [RunbaP25.Native]::CaptureWindowToPng([IntPtr]$Window.Hwnd, $path)
@@ -290,6 +390,9 @@ function Save-PreviewScreenshot([object]$Window, [string]$Name) {
         uniqueColors = $capture.UniqueColors
         contentRatio = [double]$capture.ContentRatio
         method = $capture.Method
+        clientWidth = [int]$Window.ClientWidth
+        clientHeight = [int]$Window.ClientHeight
+        scale = [double]$Window.Scale
         logicalHeight = [double]$Window.ClientHeight / [double]$Window.Scale
     }
 }
@@ -324,6 +427,87 @@ function Invoke-PreviewPython([string[]]$Arguments, [int]$TimeoutMs = 12000) {
     $exit = if ($proc.HasExited) { $proc.ExitCode } else { -1 }
     $proc.Dispose()
     return [pscustomobject]@{ ExitCode = $exit; Stdout = $stdout; Stderr = $stderr }
+}
+
+# 将窗口 PNG 按实际客户区和 DPI 还原为 800 逻辑像素，再核对每格图标、文字及选中底色；
+# 搜索用精确名称查询的图标作同轮对照，输入区比较用于证明重新唤起后键入替换旧文本。
+function Measure-PreviewFrame([object]$Shot, [string]$Mode, [string]$Reference = '') {
+    $code = @'
+import json, sys
+import cv2
+import numpy as np
+
+path, width, height, scale, mode, reference = sys.argv[1:]
+width, height, scale = int(width), int(height), float(scale)
+def load(path, client_height):
+    """按客户区裁去系统边框并还原逻辑像素，避免 DPI 缩放和透明边缘影响判读。"""
+    raw = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if raw is None or raw.shape[1] < width or raw.shape[0] < client_height:
+        raise ValueError('missing or clipped window capture')
+    x = (raw.shape[1] - width) // 2
+    img = raw[:client_height, x:x + width]
+    return cv2.resize(img, (800, round(client_height / scale)), interpolation=cv2.INTER_AREA)
+if abs(width / scale - 800) > 1:
+    raise ValueError('expected 800 logical-pixel window')
+img = load(path, height)
+gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+if mode in ('home', 'search'):
+    count = 8 if mode == 'home' else 1
+    if mode == 'home' and not (198 <= gray.shape[0] <= 202):
+        raise ValueError('first home is not one compact row: %s' % gray.shape[0])
+    if gray.shape[0] < 172:
+        raise ValueError('grid row is clipped')
+    icons, labels, selected = [], [], []
+    for i in range(count):
+        x, y = 16 + i * 96, 84
+        cell = gray[y:y + 88, x:x + 96]
+        fill = float(np.median(cell[14:42, 9:17]))
+        background = float(np.median(gray[y + 14:y + 42, 5:11]))
+        # 仅取图标中心 32×32，排除空壳边框。逐通道与本格底色比较，保留微小彩色原生图标。
+        color = img[y:y + 88, x:x + 96]
+        base = np.median(color[14:42, 9:17], axis=(0, 1))
+        delta = np.max(np.abs(color[13:45, 32:64] - base), axis=2)
+        icons.append(int(np.count_nonzero(delta > 20)))
+        labels.append(int(np.count_nonzero(np.abs(cell[51:83, 6:90].astype(float) - fill) > 35)))
+        if abs(fill - background) > 18:
+            selected.append(i + 1)
+    # 保持原先 60 / (38×48) 的最低覆盖率，中心采样区向上取整到 34 个像素。
+    if min(icons) < 34 or min(labels) < 20 or selected != [1]:
+        raise ValueError('grid icon/text/selection mismatch: icons=%s labels=%s selected=%s' % (icons, labels, selected))
+    result = {'icons': icons, 'labels': labels, 'selected': selected, 'height': gray.shape[0]}
+    if reference:
+        ref = cv2.imdecode(np.fromfile(reference, dtype=np.uint8), cv2.IMREAD_COLOR)
+        ref = load(reference, min(ref.shape[0], height))
+        diff = cv2.absdiff(img[94:132, 40:88], ref[94:132, 40:88])
+        result['iconChangedRatio'] = round(float(np.mean(np.max(diff, axis=2) > 30)), 5)
+        if result['iconChangedRatio'] > 0.08:
+            raise ValueError('search first icon differs from exact-name reference: %s' % result['iconChangedRatio'])
+        ref_gray = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)
+        current_cell, reference_cell = gray[84:172, 16:112], ref_gray[84:172, 16:112]
+        current_fill = float(np.median(current_cell[14:42, 9:17]))
+        reference_fill = float(np.median(reference_cell[14:42, 9:17]))
+        current_text = np.abs(current_cell[51:83, 6:90].astype(float) - current_fill) > 35
+        reference_text = np.abs(reference_cell[51:83, 6:90].astype(float) - reference_fill) > 35
+        union = int(np.count_nonzero(current_text | reference_text))
+        result['labelIntersectionOverUnion'] = round(float(np.count_nonzero(current_text & reference_text)) / union, 5) if union else 0
+        if result['labelIntersectionOverUnion'] < 0.7:
+            raise ValueError('search first label differs from exact-name reference: %s' % result['labelIntersectionOverUnion'])
+elif mode == 'input':
+    ref = cv2.imdecode(np.fromfile(reference, dtype=np.uint8), cv2.IMREAD_COLOR)
+    ref = load(reference, min(ref.shape[0], height))
+    diff = cv2.absdiff(img[8:52, 16:400], ref[8:52, 16:400])
+    changed = float(np.mean(np.max(diff, axis=2) > 30))
+    if changed > 0.025:
+        raise ValueError('reopened query does not match replacement reference: %.5f' % changed)
+    result = {'inputChangedRatio': round(changed, 5)}
+else:
+    raise ValueError('unknown frame mode')
+print(json.dumps(result))
+'@
+    $res = Invoke-PreviewPython @('-B', '-c', $code, [string]$Shot.file, [string]$Shot.clientWidth,
+        [string]$Shot.clientHeight, $Shot.scale.ToString([Globalization.CultureInfo]::InvariantCulture), $Mode, $Reference) 12000
+    if ($res.ExitCode -ne 0) { throw "截图 $($Shot.file) 判读失败：$($res.Stderr.Trim())" }
+    return ($res.Stdout | ConvertFrom-Json -Depth 10)
 }
 
 # 读取 SQLite 中 app/launcher.state.v1 的 JSON，用于核对历史、最近、固定与窗口固定设置。
@@ -423,60 +607,116 @@ con.close()
     return $path
 }
 
-# 启动/重启一次试用窗口并等待状态可见、主窗口存在、索引快照可用；返回本轮句柄与初始信息。
+# 仅向 CIM 查询随机副本的精确映像路径，不按进程名枚举。即便 Job 不继承，也不能仅凭 status 认领。
+function Get-PreviewImageProcesses([string]$TrialRoot) {
+    if ($TrialRoot -cne (Join-Path $script:TempRoot 'preview')) { throw '拒绝查询本轮临时副本以外的实例' }
+    $exe = (Join-Path $TrialRoot 'app\runba.exe').Replace('\', '\\')
+    Get-CimInstance -ClassName Win32_Process -Filter ('ExecutablePath = "' + $exe + '"') -Property ProcessId, ExecutablePath, CommandLine -ErrorAction Stop
+}
+
+# 精确比对可执行文件、独立 profile 和隔离根，并固定真实进程句柄，防止 PID 复用或参数前缀误认。
+function Confirm-PreviewHost([object]$Session) {
+    $exe = Join-Path $Session.Root 'app\runba.exe'
+    $info = @(Get-PreviewImageProcesses $Session.Root | Where-Object { $_.ProcessId -eq $Session.Pid })
+    if ($info.Count -ne 1 -or $info[0].ExecutablePath -ne $exe -or -not $info[0].CommandLine) {
+        throw "$($Session.Label) 宿主映像与本轮副本不一致，拒绝操作"
+    }
+    $argv = [RunbaPreview.SearchJob]::Arguments($info[0].CommandLine)
+    $expected = @($exe, 'start', '--profile', $script:Profile, '--shortcut', $Shortcut,
+        '--isolated-root', (Join-Path $Session.Root 'workspace'), '--test-market', (Join-Path $Session.Root 'market'), '--include-system-apps')
+    if ($argv.Length -ne $expected.Count) { throw "$($Session.Label) 宿主启动参数数量不符，拒绝操作" }
+    for ($i = 0; $i -lt $expected.Count; $i++) {
+        if ($argv[$i] -cne $expected[$i]) { throw "$($Session.Label) 宿主启动参数第 $i 项不符，拒绝操作" }
+    }
+    if ($Session.HostProcess.HasExited -or $Session.HostProcess.Id -ne $Session.Pid -or $Session.HostProcess.Path -ne $exe) {
+        throw "$($Session.Label) 宿主句柄已失效，拒绝操作"
+    }
+}
+
+# 先固定真实宿主句柄，再逐项核验命令行和映像。仅在入口 Job 未覆盖宿主时补建专属 Job。
+function Connect-PreviewHost([object]$Session, [uint32]$HostPid) {
+    $Session.Pid = $HostPid
+    $Session.HostProcess = [System.Diagnostics.Process]::GetProcessById($Session.Pid)
+    [void]$Session.HostProcess.SafeHandle
+    Confirm-PreviewHost $Session
+    $Session.InEntryJob = @($Session.Process.QueryJobPids()) -contains $Session.Pid
+    if (-not $Session.InEntryJob) {
+        $Session.HostJob = [RunbaPreview.SearchJob]::new($Session.HostProcess.SafeHandle)
+    }
+    if (@($Session.HostJob.QueryJobPids()) -notcontains $Session.Pid) { throw '本轮宿主未受专属 Job 管理' }
+    Write-Host "$($Session.Label) pid=$($Session.Pid) profile=$($script:Profile) imageAndArgsVerified=true inEntryJob=$($Session.InEntryJob) managed=true"
+}
+
+# 启动前登记入口，窗口可见性和首帧判定放在身份核验之后，失败时可由 finally 回收宿主。
 function Start-PreviewSession([string]$TrialRoot, [string]$Label, [int]$TimeoutSeconds = 70) {
+    # 在创建进程前确认可查询映像且没有上轮残留，否则不能安全认领脱离 Job 的进程。
+    if (@(Get-PreviewImageProcesses $TrialRoot).Count) { throw "$Label 启动前副本仍有进程，拒绝启动" }
     $logs = New-SearchLogPair $Label
     $proc = Start-SearchChild $script:CmdExe @('/d', '/c', 'Runba-Preview.cmd') $TrialRoot $logs.Stdout $logs.Stderr
-    $status = Wait-PreviewStatus $TrialRoot { param($s) $s.running -eq $true -and $s.profile -eq 'runba-preview' -and $s.visible -eq $true } $TimeoutSeconds "$Label 显示"
-    $deadline = (Get-MonotonicSeconds) + $TimeoutSeconds
-    $window = $null
-    while ((Get-MonotonicSeconds) -lt $deadline) {
-        $window = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId ([uint32]$status.pid) -Title 'Runba' -TimeoutSeconds 2
-        if ($null -ne $window) { break }
-        Start-Sleep -Milliseconds 200
+    $session = [pscustomobject]@{
+        Root = $TrialRoot; Label = $Label; Process = $proc; HostJob = $proc; InEntryJob = $true
+        HostProcess = $null; Pid = 0; Window = $null; Snapshot = $null
     }
-    if ($null -eq $window) { throw "$Label 未找到 Runba 窗口" }
-    $snapshot = Wait-PreviewIndexSnapshot (Join-Path $TrialRoot 'workspace') $TimeoutSeconds
+    $script:ActiveSession = $session
+    $status = Wait-PreviewStatus $TrialRoot { param($s) $s.running -and $s.profile -ceq $script:Profile } $TimeoutSeconds "$Label 就绪"
+    Connect-PreviewHost $session $status.pid
+    $status = Wait-PreviewStatus $TrialRoot { param($s) $s.profile -ceq $script:Profile -and $s.pid -eq $session.Pid -and $s.visible } $TimeoutSeconds "$Label 显示"
+    if ($status.shortcut.state -ne 'active' -or $status.shortcut.active -ne $Shortcut) { throw "$Label 独立热键不可用：$($status.shortcut | ConvertTo-Json -Compress)" }
+    $session.Snapshot = Wait-PreviewIndexSnapshot (Join-Path $TrialRoot 'workspace') $TimeoutSeconds
     Start-Sleep -Milliseconds 700
-    $window = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId ([uint32]$status.pid) -Title 'Runba' -TimeoutSeconds 4
-    return [pscustomobject]@{
-        Process = $proc
-        Logs = $logs
-        Status = $status
-        Pid = [uint32]$status.pid
-        Window = $window
-        Snapshot = $snapshot
-    }
+    $session.Window = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $session.Pid -Title 'Runba' -TimeoutSeconds 30
+    if ($null -eq $session.Window) { throw "$Label 未找到本轮私有桌面的 Runba 窗口" }
+    return $session
 }
 
-# 通过入口有序退出一次试用会话，核对后台入口进程退出、Job 清理与状态失效。
-function Stop-PreviewSession([object]$Session, [string]$TrialRoot, [string]$Label) {
-    $quitRes = Invoke-PreviewEntry $TrialRoot @('quit') 20000
-    $wait = $Session.Process.WaitForExit(20000)
-    $close = $Session.Process.CloseResources()
-    [void]$script:Processes.Remove($Session.Process)
-    $after = Get-PreviewStatus $TrialRoot
-    return [pscustomobject]@{
-        QuitExit = $quitRes.ExitCode
-        HostExited = [bool]$wait.Exited
-        HostExit = if ($wait.Exited) { [int]$wait.ExitCode } else { -1 }
-        HandlesClosed = [bool]$close.AllClosed
-        StatusAfterExit = $after.Result.ExitCode
-        Label = $Label
+# 先按独立 profile 正常 quit，分别等待 runba.exe 和入口 cmd，再回收本轮 Job 中等待输入的命令提示符。
+# 首次状态查询超时时也只认领临时目录内唯一且参数完全匹配的宿主，发送 quit 前仍需状态核验。
+function Stop-PreviewSession([object]$Session) {
+    $root = $Session.Root
+    try {
+        if ($null -eq $Session.HostProcess) {
+            $candidates = @(Get-PreviewImageProcesses $root)
+            if ($candidates.Count -ne 1) { throw '副本没有唯一可核验的宿主，拒绝退出其他进程' }
+            Connect-PreviewHost $Session $candidates[0].ProcessId
+        }
+        $status = (Get-PreviewStatus $root).Status
+        if ($null -eq $status -or $status.profile -cne $script:Profile -or $status.pid -ne $Session.Pid) { throw '退出前宿主 PID 或 profile 不符，拒绝发送 quit' }
+        Confirm-PreviewHost $Session
+        $quitRes = Invoke-PreviewEntry $root @('quit') 20000
+        if (-not $Session.HostProcess.WaitForExit(20000)) { throw 'quit 后试用宿主未退出' }
+        $wait = $Session.Process.WaitForExit(20000)
+        if (-not $wait.Exited -or $wait.ExitCode -ne 0) { throw '试用入口未正常退出' }
+        if (@($Session.HostJob.QueryJobPids()).Count -and -not $Session.HostJob.TerminateJob()) { throw '无法回收本轮命令提示符' }
+        $deadline = (Get-MonotonicSeconds) + 5
+        while (@($Session.HostJob.QueryJobPids()).Count -gt 0 -and (Get-MonotonicSeconds) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+        $remaining = @($Session.HostJob.QueryJobPids())
+        $after = Get-PreviewStatus $root
+        if ($remaining.Count -or @(Get-PreviewImageProcesses $root).Count) { throw '退出后本轮 Job 或副本进程未清空' }
+        $result = [pscustomobject]@{
+            Label = $Session.Label; Pid = $Session.Pid; InEntryJob = $Session.InEntryJob
+            ImageAndArgsVerified = $true; QuitExit = $quitRes.ExitCode; EntryExit = [int]$wait.ExitCode
+            HostExited = $Session.HostProcess.HasExited; HostExit = $Session.HostProcess.ExitCode
+            JobPidsAfterQuit = $remaining; StatusAfterExit = $after.Result.ExitCode; HandlesClosed = $false
+        }
+    } finally {
+        if ($Session.HostJob -is [RunbaPreview.SearchJob]) { $Session.HostJob.Dispose() }
+        if ($null -ne $Session.HostProcess) { $Session.HostProcess.Dispose() }
+        $close = $Session.Process.CloseResources()
+        [void]$script:Processes.Remove($Session.Process)
+        $script:ActiveSession = $null
     }
+    $result.HandlesClosed = $close.AllClosed
+    return $result
 }
 
-# 主验收流程：新鲜副本首次运行、真实搜索与回车启动、重启、旧空索引升级保留设置。
+
+# 串行复用本轮临时工作区覆盖首次、重启与旧版迁移，使状态保留有前后对照且不依赖用户目录。
 function Invoke-PreviewSearchAcceptance {
     [void](New-Item -ItemType Directory -Path $script:TempRoot, $script:LogDir, $script:Evidence -Force)
     $script:ChildEnv = New-SearchChildEnvironment
     $script:DesktopBefore = [RunbaP25.Native]::GetCurrentDesktopName()
     $script:DesktopName = 'RunbaP25search-' + $PID + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
     $script:Desktop = [RunbaP25.Native]::CreatePrivateDesktop($script:DesktopName)
-
-    # 记录用户在用 dist/preview 关键只读元数据，验收结束核对未被本脚本改动。
-    $userPreviewManifest = Join-Path $script:RepoRoot 'dist\preview\preview-manifest.json'
-    $userPreviewHashBefore = if (Test-Path -LiteralPath $userPreviewManifest -PathType Leaf) { Get-Sha256Hex $userPreviewManifest } else { '' }
 
     $trialRoot = Join-Path $script:TempRoot 'preview'
     $prepLogs = New-SearchLogPair 'prepare-preview'
@@ -485,23 +725,48 @@ function Invoke-PreviewSearchAcceptance {
         $prep.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $trialRoot 'preview-manifest.json'))
     ) "exit=$($prep.ExitCode) temp=$trialRoot"
     if ($prep.ExitCode -ne 0) { throw "准备临时预览失败：$($prep.Stderr.Trim()) $($prep.Stdout.Trim())" }
+    # 入口的 profile/热键是固定值：仅改本轮新建副本与清单的 profile，保留成品载荷校验。
+    # 根入口文件本身不参与运行时载荷校验，用户的 dist/preview 与 workspace 不会被访问。
+    $entryPath = Join-Path $trialRoot 'Runba-Preview.ps1'
+    $entry = [System.IO.File]::ReadAllText($entryPath, [System.Text.Encoding]::UTF8)
+    $profileLine = '$PreviewProfile = ''runba-preview'''
+    $shortcutLine = '$PreviewShortcut = ''Ctrl+Alt+Shift+F10'''
+    if (@([regex]::Matches($entry, [regex]::Escape($profileLine))).Count -ne 1 -or
+        @([regex]::Matches($entry, [regex]::Escape($shortcutLine))).Count -ne 1 -or
+        $Shortcut -notmatch '^Ctrl\+Alt\+Shift\+F(?:[1-6]|7|1[1-2])$') {
+        throw '试用副本入口配置不符合预期，或独立热键与其他任务冲突'
+    }
+    $entry = $entry.Replace($profileLine, ('$PreviewProfile = ''' + $script:Profile + ''''))
+    $entry = $entry.Replace($shortcutLine, ('$PreviewShortcut = ''' + $Shortcut + ''''))
+    Write-Utf8NoBom $entryPath $entry
+    $manifestPath = Join-Path $trialRoot 'preview-manifest.json'
+    $manifest = Read-SearchJson $manifestPath
+    $manifest.profile = $script:Profile
+    Write-Utf8NoBom $manifestPath (($manifest | ConvertTo-Json -Depth 40) + [Environment]::NewLine)
     $workspace = Join-Path $trialRoot 'workspace'
 
     # 1. 首次启动：真实系统来源索引可用、首次推荐页面可见。
     $first = Start-PreviewSession $trialRoot 'first-launch'
     $targets = Select-SearchTargets $first.Snapshot.Entries
     $homeShot = Save-PreviewScreenshot $first.Window '01-preview-first-home.png'
+    $homeFrame = Measure-PreviewFrame $homeShot 'home'
     Add-SearchCheck 'first_launch_discovers_real_local_apps_and_usable_home' (
         $first.Snapshot.Count -gt 100 -and
         $first.Window.ClientHeight -gt 100 -and
-        $homeShot.logicalHeight -gt 200 -and $homeShot.logicalHeight -lt 400 -and
-        $homeShot.contentRatio -gt 0.5 -and
+        $homeShot.logicalHeight -ge 198 -and $homeShot.logicalHeight -le 202 -and
+        $homeShot.contentRatio -gt 0.5 -and @($homeFrame.icons).Count -eq 8 -and @($homeFrame.labels).Count -eq 8 -and
         $first.Snapshot.Raw -match '"include_system_sources":true'
-    ) "entries=$($first.Snapshot.Count) scope=true homeLogicalH=$([Math]::Round($homeShot.logicalHeight,1)) screenshot=$($homeShot.sha256.Substring(0,12))"
+    ) "entries=$($first.Snapshot.Count) scope=true homeLogicalH=$([Math]::Round($homeShot.logicalHeight,1)) icons=$($homeFrame.icons -join ',') text=$($homeFrame.labels -join ',') selected=$($homeFrame.selected -join ',') screenshot=$($homeShot.sha256.Substring(0,12))"
 
     # 2. 真实中文/拼音/首字母/英文搜索：每条查询都产生结果窗口（高度低于无结果 370 逻辑像素）
     #    并保存非空截图；不点击启动联网应用，避免采集隐私或外发。
     $queryEvidence = [System.Collections.Generic.List[object]]::new()
+    # 中文精确名称及英文完整名称分别作为同轮图标基准，避免只有窗口变高就误判搜索成功。
+    $englishRefWin = Set-PreviewSearchQuery $script:Desktop $first.Pid $targets.EnglishTitle
+    $englishRef = Save-PreviewScreenshot $englishRefWin '02-preview-search-english-exact.png'
+    [void](Measure-PreviewFrame $englishRef 'search')
+    $chineseRef = $null
+    $englishShot = $null
     $queries = @(
         @{ label = 'chinese'; query = $targets.ChineseTitle; expectedTitle = $targets.ChineseTitle },
         @{ label = 'pinyin'; query = $targets.PinyinQuery; expectedTitle = $targets.ChineseTitle },
@@ -512,6 +777,10 @@ function Invoke-PreviewSearchAcceptance {
         $win = Set-PreviewSearchQuery $script:Desktop $first.Pid $case.query
         if ($null -eq $win) { throw "查询 $($case.label) 后窗口丢失" }
         $shot = Save-PreviewScreenshot $win ('02-preview-search-' + $case.label + '.png')
+        $reference = if ($case.label -eq 'english') { $englishRef.file } elseif ($null -ne $chineseRef) { $chineseRef.file } else { '' }
+        $frame = Measure-PreviewFrame $shot 'search' $reference
+        if ($case.label -eq 'chinese') { $chineseRef = $shot }
+        if ($case.label -eq 'english') { $englishShot = $shot }
         $queryEvidence.Add([ordered]@{
             label = $case.label
             query = $case.query
@@ -520,13 +789,32 @@ function Invoke-PreviewSearchAcceptance {
             width = $shot.width
             height = $shot.height
             contentRatio = [Math]::Round($shot.contentRatio, 4)
+            frame = $frame
             screenshotSha256 = $shot.sha256
         })
         if ($shot.logicalHeight -lt 150 -or $shot.logicalHeight -ge 365 -or $shot.contentRatio -le 0.5) {
             throw "查询 $($case.label) 未显示有效搜索结果：logicalH=$($shot.logicalHeight) content=$($shot.contentRatio)"
         }
     }
-    Add-SearchCheck 'real_search_chinese_pinyin_initials_english_visible' ($queryEvidence.Count -eq 4) "chinese=$($targets.ChineseTitle) pinyin=$($targets.PinyinQuery) initials=$($targets.InitialsQuery) english=$($targets.EnglishQuery)"
+    Add-SearchCheck 'real_search_chinese_pinyin_initials_english_visible' ($queryEvidence.Count -eq 4) "chinese=$($targets.ChineseTitle) pinyin=$($targets.PinyinQuery) initials=$($targets.InitialsQuery) english=$($targets.EnglishQuery) firstIconAndLabelCompared=true"
+
+    # 唤起前保留不同的旧查询，隐藏/显示后不点击也不清空，直接键入新查询；输入区与同轮基准必须一致。
+    [void](Set-PreviewSearchQuery $script:Desktop $first.Pid $targets.InitialsQuery)
+    $runba = Join-Path $trialRoot 'app\runba.exe'
+    $toggle1 = Invoke-SearchChild $runba @('toggle', '--profile', $script:Profile) (Join-Path $trialRoot 'app') 12000
+    [void](Wait-PreviewStatus $trialRoot { param($s) $s.visible -eq $false -and $s.pid -eq $first.Pid } 12 '隐藏后重唤起')
+    $toggle2 = Invoke-SearchChild $runba @('toggle', '--profile', $script:Profile) (Join-Path $trialRoot 'app') 12000
+    [void](Wait-PreviewStatus $trialRoot { param($s) $s.visible -eq $true -and $s.pid -eq $first.Pid } 12 '重唤起后显示')
+    $reopened = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $first.Pid -Title 'Runba' -TimeoutSeconds 6
+    if ($null -eq $reopened) { throw '重唤起后未找到本轮主窗口' }
+    Send-WindowText -Window $reopened -Text $targets.EnglishQuery -WaitMs 900
+    $reopened = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $first.Pid -Title 'Runba' -TimeoutSeconds 6
+    $reopenedShot = Save-PreviewScreenshot $reopened '02-preview-reopen-replaced-query.png'
+    $reopenedInput = Measure-PreviewFrame $reopenedShot 'input' $englishShot.file
+    [void](Measure-PreviewFrame $reopenedShot 'search' $englishRef.file)
+    Add-SearchCheck 'reopen_selects_old_query_and_typing_replaces_it' (
+        $toggle1.ExitCode -eq 0 -and $toggle2.ExitCode -eq 0
+    ) "old=$($targets.InitialsQuery) replacement=$($targets.EnglishQuery) inputChangedRatio=$($reopenedInput.inputChangedRatio)"
 
     # 3. 键盘回车启动真实无害系统快捷方式（Developer Command Prompt -> cmd.exe）：
     #    核对选中项搜索、窗口隐藏、新 cmd 子进程、历史与最近使用落盘。
@@ -535,10 +823,10 @@ function Invoke-PreviewSearchAcceptance {
     if ($launchShot.logicalHeight -lt 150 -or $launchShot.logicalHeight -ge 365) {
         throw "启动目标搜索未显示结果：logicalHeight=$($launchShot.logicalHeight)"
     }
-    $beforePids = @($first.Process.QueryJobPids() | ForEach-Object { [uint32]$_ })
+    $beforePids = @($first.HostJob.QueryJobPids() | ForEach-Object { [uint32]$_ })
     Send-WindowKey -Window $launchWin -VirtualKey 0x0D -WaitMs 500
     $hiddenAfterLaunch = Wait-PreviewStatus $trialRoot { param($s) $s.visible -eq $false -and $s.pid -eq $first.Pid } 15 '回车启动后隐藏'
-    $launched = Wait-PreviewLaunchedCommand $first.Process $beforePids 12
+    $launched = Wait-PreviewLaunchedCommand $first.HostJob $beforePids 12
     if ($null -eq $launched) { throw '回车后自有 Job 中未出现 cmd.exe 子进程' }
     $launchHistory = Wait-PreviewLaunchHistory $workspace ("app:" + $targets.LaunchId) $targets.LaunchTitle 1 12
     $launchDebug = if ($null -eq $launchHistory) { 'history=null' } else { 'recent=' + (@($launchHistory.recentIds) -contains ("app:" + $targets.LaunchId)) + ' historyCount=' + @($launchHistory.history | Where-Object { [string]$_.id -eq ("app:" + $targets.LaunchId) }).Count + ' queries=' + (@($launchHistory.history | ForEach-Object { [string]$_.query } | Select-Object -Unique) -join '|') }
@@ -547,7 +835,7 @@ function Invoke-PreviewSearchAcceptance {
         $launched.ProcessName -ieq 'cmd' -and @($launchHistory.recentIds) -contains ("app:" + $targets.LaunchId)
     ) "title=$($targets.LaunchTitle) cmdPid=$($launched.Pid) visibleAfterLaunch=$($hiddenAfterLaunch.visible) item=app:$($targets.LaunchId) $launchDebug"
 
-    $stopFirst = Stop-PreviewSession $first $trialRoot 'first'
+    $stopFirst = Stop-PreviewSession $first
     Add-SearchCheck 'first_session_quits_orderly_and_cleans_job' (
         $stopFirst.QuitExit -eq 0 -and $stopFirst.HostExited -and $stopFirst.HostExit -eq 0 -and
         $stopFirst.HandlesClosed -and $stopFirst.StatusAfterExit -ne 0
@@ -563,17 +851,17 @@ function Invoke-PreviewSearchAcceptance {
         throw "重启后中文拼音搜索未显示结果：logicalHeight=$($restartSearchShot.logicalHeight)"
     }
     $launchWin2 = Set-PreviewSearchQuery $script:Desktop $restart.Pid $targets.LaunchTitle
-    $beforePids2 = @($restart.Process.QueryJobPids() | ForEach-Object { [uint32]$_ })
+    $beforePids2 = @($restart.HostJob.QueryJobPids() | ForEach-Object { [uint32]$_ })
     Send-WindowKey -Window $launchWin2 -VirtualKey 0x0D -WaitMs 500
     [void](Wait-PreviewStatus $trialRoot { param($s) $s.visible -eq $false -and $s.pid -eq $restart.Pid } 15 '重启后回车启动隐藏')
-    $launched2 = Wait-PreviewLaunchedCommand $restart.Process $beforePids2 12
+    $launched2 = Wait-PreviewLaunchedCommand $restart.HostJob $beforePids2 12
     $restartState = Wait-PreviewLaunchHistory $workspace ("app:" + $targets.LaunchId) $targets.LaunchTitle 2 12
     $historyCount = if ($null -ne $restartState) { @($restartState.history | Where-Object { [string]$_.id -eq ("app:" + $targets.LaunchId) -and [string]$_.query -eq $targets.LaunchTitle }).Count } else { 0 }
     Add-SearchCheck 'restart_restores_real_index_and_relaunches_local_app' (
         $restart.Snapshot.Count -gt 100 -and $restart.Snapshot.Raw -match '"include_system_sources":true' -and
         $null -ne $launched2 -and $launched2.ProcessName -ieq 'cmd' -and $historyCount -ge 2
     ) "entries=$($restart.Snapshot.Count) cmdPid=$($launched2.Pid) launchHistory=$historyCount snapshotShaBeforeRestart=$($snapshotHashBeforeRestart.Substring(0,12))"
-    $stopRestart = Stop-PreviewSession $restart $trialRoot 'restart'
+    $stopRestart = Stop-PreviewSession $restart
     Add-SearchCheck 'restart_session_quits_orderly' (
         $stopRestart.QuitExit -eq 0 -and $stopRestart.HostExited -and $stopRestart.HostExit -eq 0 -and
         $stopRestart.HandlesClosed -and $stopRestart.StatusAfterExit -ne 0
@@ -630,15 +918,15 @@ function Invoke-PreviewSearchAcceptance {
         $legacySearchShot.logicalHeight -ge 150 -and $legacySearchShot.logicalHeight -lt 365
     ) "entries=$($legacy.Snapshot.Count) legacySnap=$($legacySnapshotSha.Substring(0,12)) newSnap=$($legacy.Snapshot.Sha256.Substring(0,12)) pinned=$pinnedPreserved windowPinned=$windowPinnedPreserved history=$historyPreserved searchLogicalH=$([Math]::Round($legacySearchShot.logicalHeight,1))"
 
-    $stopLegacy = Stop-PreviewSession $legacy $trialRoot 'legacy'
+    $stopLegacy = Stop-PreviewSession $legacy
     Add-SearchCheck 'legacy_upgrade_session_quits_orderly' (
         $stopLegacy.QuitExit -eq 0 -and $stopLegacy.HostExited -and $stopLegacy.HostExit -eq 0 -and
         $stopLegacy.HandlesClosed -and $stopLegacy.StatusAfterExit -ne 0
     ) "quit=$($stopLegacy.QuitExit) host=$($stopLegacy.HostExit)"
 
-    # 6. 隔离与财产核对：所有测试数据位于临时试用 workspace，Test 插件注册表为空，
-    #    正式在用 dist/preview 清单与真实桌面未被本脚本改写。
-    $userPreviewHashAfter = if (Test-Path -LiteralPath $userPreviewManifest -PathType Leaf) { Get-Sha256Hex $userPreviewManifest } else { '' }
+    # 6. 隔离核对：全部测试数据位于新建临时副本，不读取用户在用预览或工作区。
+    $userPreviewPath = [System.IO.Path]::GetFullPath((Join-Path $script:RepoRoot 'dist\preview')).TrimEnd('\') + '\'
+    $trialOutsideUserPreview = -not ([System.IO.Path]::GetFullPath($trialRoot).TrimEnd('\') + '\').StartsWith($userPreviewPath, [StringComparison]::OrdinalIgnoreCase)
     $registryCount = 0
     $registryPath = Join-Path $workspace 'runba-test\data\plugins\registry.json'
     if (Test-Path -LiteralPath $registryPath -PathType Leaf) {
@@ -649,11 +937,14 @@ function Invoke-PreviewSearchAcceptance {
         $registryCount -eq 0 -and
         -not (Test-Path -LiteralPath (Join-Path $workspace 'runba-production')) -and
         -not (Test-Path -LiteralPath (Join-Path $trialRoot 'app\data')) -and
-        $userPreviewHashAfter -eq $userPreviewHashBefore
-    ) "tempWorkspace=$workspace plugins=$registryCount userPreviewManifestUnchanged=$($userPreviewHashAfter -eq $userPreviewHashBefore)"
+        $trialOutsideUserPreview -and $script:Profile -ne 'runba-preview'
+    ) "tempWorkspace=$workspace plugins=$registryCount independentProfile=$($script:Profile) trialOutsideUserPreview=$trialOutsideUserPreview"
 
     return [ordered]@{
         trialRoot = $trialRoot
+        profile = $script:Profile
+        shortcut = $Shortcut
+        entryIsolation = 'profile and shortcut changed only in temporary preview copy'
         workspace = $workspace
         firstEntries = $first.Snapshot.Count
         firstSnapshotSha256 = $first.Snapshot.Sha256
@@ -693,9 +984,19 @@ $summary = $null
 try {
     $summary = Invoke-PreviewSearchAcceptance
 } catch {
-    $failure = $_
-    Write-Host "FAIL $($_.Exception.Message)"
+    $failure = $_.Exception.Message
+    Write-Host "FAIL $failure"
 } finally {
+    # 中途失败也按相同身份校验和 quit 路径收尾。仅关闭入口 Job 会遗漏 MSIX 启动的宿主。
+    if ($null -ne $script:ActiveSession) {
+        try {
+            $cleanup = Stop-PreviewSession $script:ActiveSession
+            Write-Host "cleanup pid=$($cleanup.Pid) quit=$($cleanup.QuitExit) host=$($cleanup.HostExit) remaining=$($cleanup.JobPidsAfterQuit.Count)"
+        } catch {
+            Write-Host "FAIL 试用宿主清理失败：$($_.Exception.Message)"
+            $failure = @($failure, $_.Exception.Message) -join [Environment]::NewLine
+        }
+    }
     foreach ($proc in @($script:Processes)) {
         try {
             [void]$proc.TerminateJob()
@@ -728,14 +1029,21 @@ try {
             }
         }
     }
+    $tempRemoved = -not (Test-Path -LiteralPath $script:TempRoot)
+    if (-not $KeepTemp -and -not $tempRemoved) {
+        $kept = $script:TempRoot
+        Write-Host "FAIL 本轮临时目录未清空：$kept"
+        $failure = @($failure, "本轮临时目录未清空：$kept") -join [Environment]::NewLine
+    }
     $result = [ordered]@{
         schemaVersion = 1
         task = 'P25search'
+        tempRemoved = $tempRemoved
         verified = ($null -eq $failure)
         checks = @($script:Checks)
         summary = $summary
         keptTemp = $kept
-        error = if ($null -ne $failure) { $failure.Exception.Message } else { $null }
+        error = $failure
     }
     $reportText = ($result | ConvertTo-Json -Depth 16) + [Environment]::NewLine
     if (-not (Test-Path -LiteralPath $script:Evidence -PathType Container)) {

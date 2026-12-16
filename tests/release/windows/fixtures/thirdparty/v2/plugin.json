@@ -18,7 +18,7 @@
       "description": "读取 v1 写入的数据并写入新的 last 键。",
       "keywords": ["p25probe", "p25-thirdparty"],
       "accepts": ["text"],
-      "mode": "instant",
+      "mode": "action",
       "permissions": ["storage"]
     }
   ],

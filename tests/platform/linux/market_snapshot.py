@@ -11,6 +11,8 @@ import sys
 import zipfile
 
 EXPECTED_SEQUENCE = 2
+# 本次验收锁定用户指定的六包版本，防止旧市场和旧制品彼此一致时误报通过。
+EXPECTED_VERSION = "1.0.1"
 EXPECTED_IDS = {
     "runba.calculator",
     "runba.clipboard",
@@ -128,6 +130,8 @@ def validate_snapshot(root: Path) -> dict:
             raise RuntimeError(f"{plugin_id} 应只有一个目录版本")
         version = versions[0]
         package_version = version["version"]
+        if package_version != EXPECTED_VERSION:
+            raise RuntimeError(f"{plugin_id} 版本应为 {EXPECTED_VERSION}，实际 {package_version}")
         download = version.get("download", {})
         filename = f"{plugin_id}-{package_version}.runba"
         if "/" in filename or "\\" in filename or ":" in filename:
@@ -226,6 +230,8 @@ def verify_zip_matches_artifacts(zip_path: Path, artifacts_dir: Path) -> dict:
                 manifest = json.loads(package.read("plugin.json"))
             if manifest.get("id") != plugin_id or filename != f"{plugin_id}-{manifest['version']}.runba":
                 raise RuntimeError(f"{filename} 与原始包清单不符")
+            if manifest.get("version") != EXPECTED_VERSION:
+                raise RuntimeError(f"{plugin_id} 版本应为 {EXPECTED_VERSION}，实际 {manifest.get('version')}")
             digest = sha256_bytes(artifact_bytes)
             packages[plugin_id] = {
                 "version": manifest["version"],

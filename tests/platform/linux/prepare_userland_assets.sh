@@ -38,7 +38,7 @@ declare -A WESTON_PKGS=(
   ["libinput-bin"]="1.20.0-1ubuntu0.4:c85828ba08b90f4b85fd317378d6551497ed06f287b1f5e55fe44571fc2b8bcd"
 )
 
-# 下载并校验单个 .deb；已有文件直接复用，缺失才访问已配置的 Ubuntu 仓库下载到临时目录。
+# 下载并校验单个 .deb；离线验收禁止下载，缺失资产时明确失败，不擅自访问仓库。
 ensure_deb() {
   local dir="$1" pkg="$2" version="$3" expected="$4" target_name="$5"
   local file="$dir/$target_name"
@@ -48,6 +48,10 @@ ensure_deb() {
     if [ -n "$found" ]; then
       file="$found"
     else
+      if [ "${P23_OFFLINE_ONLY:-0}" = "1" ]; then
+        echo "离线验收缺少缓存资产：$pkg" >&2
+        return 1
+      fi
       (cd "$dir" && timeout 180 apt-get download "${pkg}=${version}" >/dev/null 2>"$dir/${pkg}.err") || return 1
       found="$(ls -1 "$dir"/${pkg}_*.deb 2>/dev/null | head -1 || true)"
       [ -n "$found" ] || return 1

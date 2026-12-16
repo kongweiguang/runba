@@ -12,6 +12,10 @@ $script:RunbaP25Checks = [System.Collections.Generic.List[object]]::new()
 $script:RunbaP25Events = $null
 $script:RunbaP25RuntimeBases = $null
 $script:RunbaP25LastStatusProblem = ''
+$script:RunbaP25StatusParseSamplePath = ''
+# 套件文件名跟随宿主版本；逐包版本取签名目录，本次默认防止退回序号 1 和旧插件。
+$script:RunbaP25MinimumMarketVersion = [version]'1.0.1'
+$script:RunbaP25MinimumMarketSequence = 2
 $script:RunbaP25OfficialIds = @(
     'runba.calculator',
     'runba.clipboard',
@@ -142,7 +146,8 @@ function Get-CheckSummary {
     }
 }
 
-# 执行同步外部命令并收集 stdout/stderr；超时只终止本次创建的子进程树。
+# Rust、Node 和 Python 的管道输出按 UTF-8 读取；否则中文状态可能受父进程代码页影响。
+# 双流异步收集，超时只终止本次创建的子进程树。
 function Invoke-ExternalCapture {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -158,6 +163,8 @@ function Invoke-ExternalCapture {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     foreach ($arg in $Arguments) { [void]$psi.ArgumentList.Add([string]$arg) }
     if ($null -ne $EnvOverrides) {
         foreach ($key in $EnvOverrides.Keys) {
@@ -372,14 +379,21 @@ function Invoke-RunbaCli {
     return Invoke-ExternalCapture -FilePath $Exe -Arguments $Arguments -TimeoutMs $TimeoutMs -WorkingDirectory $WorkingDirectory -EnvOverrides $EnvOverrides
 }
 
-# 读取 status JSON 并保留原始结果，供等待/诊断使用。
+# 解析完整 UTF-8 状态；异常时只在本次隔离证据内保留一次原始输出以区分管道与产品错误。
 function Get-RunbaStatus {
     param([object]$HostInfo, [hashtable]$CliEnv, [int]$TimeoutMs = 8000)
     $res = Invoke-RunbaCli -Exe $HostInfo.Exe -Arguments @('status', '--profile', $HostInfo.Profile) -EnvOverrides $CliEnv -TimeoutMs $TimeoutMs -WorkingDirectory $HostInfo.WorkingDirectory
     $parsed = $null
     $parseError = ''
     if (-not $res.timedOut -and $res.exitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($res.stdout)) {
-        try { $parsed = $res.stdout | ConvertFrom-Json -Depth 24 } catch { $parseError = $_.Exception.Message }
+        try { $parsed = $res.stdout | ConvertFrom-Json -Depth 24 } catch {
+            $parseError = $_.Exception.Message
+            if ($script:RunbaP25StatusParseSamplePath -eq '' -and $script:EvidenceDir -ne '') {
+                $script:RunbaP25StatusParseSamplePath = Join-Path $script:EvidenceDir 'logs\status-invalid.stdout.txt'
+                Write-Utf8Text -Path $script:RunbaP25StatusParseSamplePath -Text $res.stdout
+                Write-Event -Kind 'status-json-parse-error' -Data @{ sample = $script:RunbaP25StatusParseSamplePath; chars = $res.stdout.Length; message = $parseError }
+            }
+        }
     }
     return [pscustomobject]@{ result = $res; status = $parsed; parseError = $parseError }
 }
@@ -1031,7 +1045,27 @@ function Build-ThirdPartyPackage {
     }
 }
 
-# 验证离线测试市场 ZIP：安全解包、定位快照根、核对 P03 v1 签名目录与六个原 ID 包。
+# 检查六个原 ID、单版本和最低版本，后续安装与重启逐包使用目录中的实际版本。
+function Assert-TestMarketRelease {
+    param([object]$Catalog)
+    if ($Catalog.schemaVersion -ne 1 -or $Catalog.sequence -lt $script:RunbaP25MinimumMarketSequence) {
+        throw "测试市场必须是 schemaVersion=1 且 sequence >= $script:RunbaP25MinimumMarketSequence，实际 $($Catalog.schemaVersion)/$($Catalog.sequence)"
+    }
+    $ids = @($Catalog.plugins | ForEach-Object { [string]$_.id } | Sort-Object)
+    if (($ids -join ',') -cne (($script:RunbaP25OfficialIds | Sort-Object) -join ',')) {
+        throw "测试市场必须恰含六个原 ID，实际 $($ids -join ',')"
+    }
+    foreach ($plugin in $Catalog.plugins) {
+        $versions = @($plugin.versions)
+        $parsed = $null
+        if ($versions.Count -ne 1 -or [string]$versions[0].version -cnotmatch '^\d+\.\d+\.\d+$' -or
+            -not [version]::TryParse([string]$versions[0].version, [ref]$parsed) -or $parsed -lt $script:RunbaP25MinimumMarketVersion) {
+            throw "测试市场插件 $($plugin.id) 必须恰有一个版本，且版本不低于 $script:RunbaP25MinimumMarketVersion"
+        }
+    }
+}
+
+# 同时核对签名目录、两份离线清单及六个实际文件，避免套件升级后夹入旧版本包。
 function Expand-And-ValidateTestMarketZip {
     param([string]$ZipPath, [string]$ExtractDir)
     $extractInfo = Expand-ZipSafe -ZipPath $ZipPath -Destination $ExtractDir
@@ -1044,24 +1078,17 @@ function Expand-And-ValidateTestMarketZip {
             throw "解包的测试市场缺少根 catalog.json：$ExtractDir"
         }
     }
-    foreach ($required in @('catalog.json', 'catalog.json.minisig', 'public-key.txt')) {
+    foreach ($required in @('catalog.json', 'catalog.json.minisig', 'public-key.txt', 'test-market.json', 'expected.json')) {
         if (-not (Test-Path -LiteralPath (Join-Path $root $required) -PathType Leaf)) { throw "测试市场缺少 $required" }
     }
     $digestBefore = Get-DirectoryDigest -Path $root
     $catalogText = [System.IO.File]::ReadAllText((Join-Path $root 'catalog.json'), [System.Text.Encoding]::UTF8)
     $catalog = $catalogText | ConvertFrom-Json -Depth 32
-    $testMarket = if (Test-Path -LiteralPath (Join-Path $root 'test-market.json') -PathType Leaf) { Read-JsonRetry (Join-Path $root 'test-market.json') } else { $null }
-    $expected = if (Test-Path -LiteralPath (Join-Path $root 'expected.json') -PathType Leaf) { Read-JsonRetry (Join-Path $root 'expected.json') } else { $null }
-    if ([int]$catalog.schemaVersion -ne 1) { throw "测试市场目录 schemaVersion 非法：$($catalog.schemaVersion)" }
-    if ([int]$catalog.sequence -ne 1) { throw "测试市场目录 sequence 应为 1：$($catalog.sequence)" }
+    Assert-TestMarketRelease -Catalog $catalog
+    $testMarket = Read-JsonRetry (Join-Path $root 'test-market.json')
+    $expected = Read-JsonRetry (Join-Path $root 'expected.json')
     $plugins = @($catalog.plugins)
-    if ($plugins.Count -ne 6) { throw "测试市场应恰含六个插件，实际 $($plugins.Count)" }
     $actualIds = @($plugins | ForEach-Object { [string]$_.id })
-    $expectedSorted = @($script:RunbaP25OfficialIds | Sort-Object)
-    $actualSorted = @($actualIds | Sort-Object)
-    if (($actualSorted -join ',') -ne ($expectedSorted -join ',')) {
-        throw "测试市场插件 ID 不是六个原 ID：$($actualIds -join ',')"
-    }
     $catalogSha = Get-Sha256Hex (Join-Path $root 'catalog.json')
     $sigSha = Get-Sha256Hex (Join-Path $root 'catalog.json.minisig')
     $publicKeyLines = @(Get-Content -LiteralPath (Join-Path $root 'public-key.txt') -Encoding UTF8 | Where-Object { $_.Trim() -ne '' })
@@ -1074,40 +1101,40 @@ function Expand-And-ValidateTestMarketZip {
     if ($keyIdHex -ne 'D5BE4E41EF38FB79') {
         throw "测试市场公钥不是约定的公开测试密钥（keyId=$keyIdHex）；拒绝把非约定测试来源当作隔离市场"
     }
-    if ($null -ne $testMarket) {
-        if ($testMarket.testOnly -ne $true -or $testMarket.official -ne $false) { throw 'test-market.json 必须声明 testOnly=true 且 official=false' }
-        if ([string]$testMarket.keyIdHex -ne $keyIdHex) { throw "test-market.json keyIdHex 与公钥不一致：$($testMarket.keyIdHex) / $keyIdHex" }
-        if ([string]$testMarket.catalogSha256 -ne $catalogSha) { throw 'test-market.json catalogSha256 与目录文件不一致' }
-        if ([string]$testMarket.signatureSha256 -ne $sigSha) { throw 'test-market.json signatureSha256 与签名文件不一致' }
+    if ($testMarket.testOnly -ne $true -or $testMarket.official -ne $false) { throw 'test-market.json 必须声明 testOnly=true 且 official=false' }
+    if ($testMarket.signatureSha256 -ne $sigSha) { throw 'test-market.json 签名摘要与文件不一致' }
+    foreach ($meta in @($testMarket, $expected)) {
+        if ($meta.schemaVersion -ne 1 -or $meta.sequence -ne $catalog.sequence -or
+            $meta.catalogSha256 -ne $catalogSha -or $meta.keyIdHex -ne $keyIdHex) {
+            throw '测试市场离线清单与目录的版本、序号、摘要或 keyId 不一致'
+        }
     }
     $artifactDir = Join-Path $root 'artifacts'
     if (-not (Test-Path -LiteralPath $artifactDir -PathType Container)) { throw '测试市场缺少 artifacts 目录' }
-    $expectedByKey = @{}
-    if ($null -ne $expected) {
-        foreach ($item in @($expected.plugins)) { $expectedByKey[[string]$item.id] = $item }
+    if (@($expected.plugins).Count -ne 6 -or @($testMarket.artifacts).Count -ne 6 -or
+        @(Get-ChildItem -LiteralPath $artifactDir -File -Filter '*.runba').Count -ne 6) {
+        throw '两份离线清单和实际包目录必须各含六包'
     }
     $packages = [ordered]@{}
     foreach ($plugin in $plugins) {
         $id = [string]$plugin.id
-        $versions = @($plugin.versions)
-        if ($versions.Count -ne 1) { throw "测试市场插件 $id 应只有一个版本" }
-        $ver = $versions[0]
-        if ([string]$ver.version -ne '1.0.0') { throw "测试市场插件 $id 版本不是 1.0.0：$($ver.version)" }
-        if ([string]$ver.download.url -ne "https://cdn.runba.test/packages/$id-1.0.0.runba") { throw "测试市场插件 $id 下载地址不符合测试快照约定：$($ver.download.url)" }
-        $fileName = "$id-1.0.0.runba"
+        $ver = $plugin.versions[0]
+        $fileName = "$id-$($ver.version).runba"
+        if ([string]$ver.download.url -cne "https://cdn.runba.test/packages/$fileName") { throw "测试市场插件 $id 下载地址不符合测试快照约定：$($ver.download.url)" }
         $artifactPath = Join-Path $artifactDir $fileName
         if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) { throw "测试市场缺少包文件：artifacts/$fileName" }
         $size = (Get-Item -LiteralPath $artifactPath).Length
         $sha = Get-Sha256Hex $artifactPath
         if ([int64]$ver.download.size -ne [int64]$size) { throw "测试市场包 $id 大小与目录不一致" }
         if ([string]$ver.download.sha256 -ne $sha) { throw "测试市场包 $id SHA-256 与目录不一致" }
-        if ($expectedByKey.ContainsKey($id)) {
-            $exp = $expectedByKey[$id]
-            if ([string]$exp.version -ne '1.0.0' -or [string]$exp.sha256 -ne $sha -or [int64]$exp.size -ne [int64]$size) {
-                throw "测试市场包 $id 与 expected.json 不一致"
+        foreach ($items in @($expected.plugins, $testMarket.artifacts)) {
+            $entries = @($items | Where-Object { $_.id -ceq $id })
+            if ($entries.Count -ne 1 -or $entries[0].version -cne $ver.version -or $entries[0].artifact -cne "artifacts/$fileName" -or
+                $entries[0].sha256 -ne $sha -or [int64]$entries[0].size -ne $size) {
+                throw "测试市场包 $id 与 expected.json 或 test-market.json 不一致"
             }
         }
-        $packages[$id] = [ordered]@{ id = $id; version = '1.0.0'; runtime = [string]$ver.runtime; permissions = @($ver.permissions); path = $artifactPath; size = $size; sha256 = $sha }
+        $packages[$id] = [ordered]@{ id = $id; version = $ver.version; runtime = [string]$ver.runtime; permissions = @($ver.permissions); path = $artifactPath; size = $size; sha256 = $sha }
     }
     $digestAfter = Get-DirectoryDigest -Path $root
     if ($digestBefore.digest -ne $digestAfter.digest) { throw '读取验证过程改动了测试市场快照' }

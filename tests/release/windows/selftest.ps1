@@ -161,6 +161,7 @@ try {
         (Join-Path $PSScriptRoot 'run.ps1'),
         (Join-Path $PSScriptRoot 'selftest.ps1'),
         (Join-Path $PSScriptRoot 'lib\common.ps1'),
+        (Join-Path $PSScriptRoot 'lib\launcher-ux.ps1'),
         (Join-Path $PSScriptRoot 'lib\native.ps1')
     )
     $parseErrors = @()
@@ -231,7 +232,7 @@ try {
     $marketDetail = ''
     if (Test-Path -LiteralPath $marketZip -PathType Leaf) {
         $market = Expand-And-ValidateTestMarketZip -ZipPath $marketZip -ExtractDir (Join-Path $runDir 'market')
-        $marketOk = ($market.packages.Count -eq 6) -and ($market.sequence -eq 1) -and ($market.keyIdHex -eq 'D5BE4E41EF38FB79')
+        $marketOk = ($market.packages.Count -eq 6) -and ($market.sequence -ge $script:RunbaP25MinimumMarketSequence) -and ($market.keyIdHex -eq 'D5BE4E41EF38FB79')
         $marketDetail = "sequence=$($market.sequence) keyId=$($market.keyIdHex) packages=$($market.packages.Count) catalogSha256=$($market.catalogSha256) digest=$($market.digest)"
     } else {
         $marketDetail = "未找到 dist/developer 测试市场 ZIP：$marketZip"

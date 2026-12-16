@@ -8,7 +8,8 @@ P25e Windows 成品黑盒验收（PowerShell 7）。
   - 给定最终便携 ZIP -PortableZip；
   - 给定发行 v1 产物目录 -ArtifactsDir（校验后用安装包 TestMode 安装到隔离临时目录）。
 解包 dist/developer 的签名测试市场，覆盖无预装、临时应用发现/拼音启动/固定重启、
-六个原 ID 市场包安装与面板试用、剪贴板先授权且 Test 拒绝真实系统、本地第三方包
+六个原 ID 市场包安装与面板试用、即时回车、wx 网格与二维码文本承接（Python 需 OpenCV 与 NumPy）、
+剪贴板先授权且 Test 拒绝真实系统、本地第三方包
 导入/升级/错误回滚/停用/卸载、离线重启与缓存代恢复。所有运行数据位于
 target/p25/<runId> 与私有桌面；不触碰 target/soak、真实桌面/剪贴板/注册表/凭据/生产数据。
 #>
@@ -36,6 +37,7 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\native.ps1')
 . (Join-Path $PSScriptRoot 'lib\common.ps1')
+. (Join-Path $PSScriptRoot 'lib\launcher-ux.ps1')
 
 # 注意：PowerShell 脚本作用域下 $Name 与 $script:Name 是同一变量，
 # 不能在这里把与 param 同名的 RepoRoot / EvidenceDir / InstallDir 清空，
@@ -368,8 +370,8 @@ function Show-LauncherWindow {
     return $window
 }
 
-# 等待启动器后端初始化完成：空态高度 370，初始化后首页首次推荐为 237、
-# 已有固定/最近项时为 348；在数据未推送前发查询或点击会落入空态而无效。
+# 新布局空态约 280，首次推荐或最近单组约 200，最近和固定双组约 314。
+# 排除空态和旧帧，避免后端未就绪时投递查询或对错误网格点击。
 function Wait-LauncherReady {
     param([int]$TimeoutSeconds = 40)
     $deadline = (Get-MonotonicSeconds) + $TimeoutSeconds
@@ -383,7 +385,7 @@ function Wait-LauncherReady {
         $window = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $script:CurrentHost.Pid -Title 'Runba' -TimeoutSeconds 1
         if ($null -eq $window) { $window = Show-LauncherWindow }
         $lastHeight = [double]$window.ClientHeight / [double]$window.Scale
-        if ($lastHeight -lt 365.0) {
+        if ([Math]::Abs($lastHeight - 200.0) -le 8.0 -or [Math]::Abs($lastHeight - 314.0) -le 8.0) {
             # 再等一个短稳定窗口，确保视图数据/首帧已经应用后再截首图。
             Start-Sleep -Milliseconds 260
             return (Show-LauncherWindow)
@@ -426,15 +428,20 @@ function Invoke-BrandMenuAction {
     Send-WindowKey -Window $launcher -VirtualKey 0x0D -WaitMs 160
 }
 
-# 打开插件中心独立窗口并等待本地测试快照刷新稳定。
+# 搜索承接必须从匹配格直接回车，其他流程保留品牌菜单。两条路径都等待新缓存代提交。
 function Open-PluginCenterWindow {
+    param([object]$MatchWindow = $null)
     $cacheStatePath = Join-Path $script:IsolatedRoot 'runba-test\cache\plugin-center\state.json'
     $oldGeneration = ''
     try {
         $oldState = Read-JsonRetry -Path $cacheStatePath -Attempts 1 -DelayMs 1
         $oldGeneration = [string]$oldState.cacheGeneration
     } catch { $oldGeneration = '' }
-    Invoke-BrandMenuAction -MenuIndex 0
+    if ($null -eq $MatchWindow) {
+        Invoke-BrandMenuAction -MenuIndex 0
+    } else {
+        Send-WindowKey -Window $MatchWindow -VirtualKey 0x0D -WaitMs 160
+    }
     $window = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $script:CurrentHost.Pid -Title 'Runba 插件中心' -TimeoutSeconds 12
     if ($null -eq $window) { throw "插件中心窗口未打开：$(Get-DesktopWindowSummaries -Desktop $script:Desktop -ProcessId $script:CurrentHost.Pid | ConvertTo-Json -Compress -Depth 6)" }
     # 每次打开中心都会在 attach_window 后自动刷新本地测试市场；等新缓存代提交，
@@ -546,7 +553,7 @@ function Get-PluginRecordOrThrow {
     return $record
 }
 
-# 市场安装：选择列表行、等待预检弹层、确认并等待注册表 Active；返回插件中心窗口。
+# 安装只接受本轮测试目录已核对的版本处于 Active，防止把缓存旧包当作本次安装。
 function Install-MarketPlugin {
     param(
         [string]$PluginId,
@@ -583,7 +590,7 @@ function Install-MarketPlugin {
     $predicate = {
         param($registry)
         $record = Get-RegistryPlugin -Registry $registry -PluginId $PluginId
-        return ($null -ne $record -and [string]$record.version -eq '1.0.0' -and [string]$record.state -eq 'active')
+        return ($null -ne $record -and [string]$record.version -ceq $script:MarketInfo.packages[$PluginId].version -and [string]$record.state -eq 'active')
     }
     $registry = Wait-RegistryState -IsolatedRoot $script:IsolatedRoot -Predicate $predicate -TimeoutSeconds 5 -Label "$PluginId 安装"
     if ($null -eq $registry) {
@@ -787,6 +794,14 @@ try {
     $script:TestMarketZipPath = Assert-IsolatedInputPath -Path $TestMarketZip -Label '离线测试市场 ZIP' -RepoRoot $script:RepoRoot
     if (-not (Test-Path -LiteralPath $script:TestMarketZipPath -PathType Leaf)) { throw "缺少离线测试市场 ZIP：$($script:TestMarketZipPath)" }
 
+    # 在创建桌面和安装前拒绝旧序号或混版市场，减少失败时的安装副作用。
+    Assert-FrameReaderAvailable
+    $script:TestMarketExtract = Join-Path $script:RunRoot 'market-unpacked'
+    $script:MarketInfo = Expand-And-ValidateTestMarketZip -ZipPath $script:TestMarketZipPath -ExtractDir $script:TestMarketExtract
+    $script:MarketRoot = $script:MarketInfo.snapshotRoot
+    $script:ExpectedPluginOrder = @($script:MarketInfo.pluginOrder)
+    Add-Check -Name 'test_market_snapshot_metadata_integrity' -Status 'pass' -Detail "snapshotRoot=$($script:MarketRoot) sequence=$($script:MarketInfo.sequence) keyId=$($script:MarketInfo.keyIdHex) catalogSha256=$($script:MarketInfo.catalogSha256) packages=$($script:MarketInfo.packages.Count) versions=$(($script:MarketInfo.packages.Values | ForEach-Object { "$($_.id)=$($_.version)" }) -join ',') digest=$($script:MarketInfo.digest) testOnly=true official=false signatureVerification=deferred-to-host-refresh"
+
     $script:DesktopBefore = [RunbaP25.Native]::GetCurrentDesktopName()
     $script:DesktopName = 'RunbaP25-' + $PID + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
     $script:Desktop = [RunbaP25.Native]::CreatePrivateDesktop($script:DesktopName)
@@ -880,17 +895,17 @@ try {
     $script:ArtifactInfo.installDir = $script:InstallDir
     Add-Check -Name 'three_binaries_arch_version_and_zero_preinstall' -Status 'pass' -Detail "root=$($script:InstallDir) version=$($binaryInfo.version) hashes=$(($binaryInfo.files | ForEach-Object { "$($_.name)=$($_.sha256.Substring(0,12))" }) -join ';') bundledPlugins=0 installModeProof=$(if ($null -eq $proofText) { 'none' } elseif ($script:HostMode -eq 'artifacts-testmode-install') { 'v2-bound' } else { 'present' })"
 
-    $script:TestMarketExtract = Join-Path $script:RunRoot 'market-unpacked'
-    $script:MarketInfo = Expand-And-ValidateTestMarketZip -ZipPath $script:TestMarketZipPath -ExtractDir $script:TestMarketExtract
-    $script:MarketRoot = $script:MarketInfo.snapshotRoot
-    $script:ExpectedPluginOrder = @($script:MarketInfo.pluginOrder)
-    Add-Check -Name 'test_market_signed_snapshot_integrity' -Status 'pass' -Detail "snapshotRoot=$($script:MarketRoot) sequence=$($script:MarketInfo.sequence) keyId=$($script:MarketInfo.keyIdHex) catalogSha256=$($script:MarketInfo.catalogSha256) packages=$($script:MarketInfo.packages.Count) digest=$($script:MarketInfo.digest) testOnly=true official=false"
-
     # 在隔离 apps 目录写入临时应用快捷方式；仅指向系统 cmd 并写测试标记文件。
     $markerPath = Join-Path $script:Sandbox.Root 'app-launch-marker.txt'
     $appsDir = Join-Path $script:IsolatedRoot 'apps'
-    $lnkPath = [RunbaP25.Native]::WriteLnk($appsDir, '计算器验收应用', (Join-Path $env:SystemRoot 'System32\cmd.exe'), "/c echo RUNBA_P25_APP_OK> `"$markerPath`"")
-    Add-Check -Name 'temporary_app_fixture_created' -Status 'pass' -Detail "shortcut=$lnkPath target=cmd.exe title=计算器验收应用"
+    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $lnkPath = [RunbaP25.Native]::WriteLnk($appsDir, '计算器验收应用', $cmd, "/d /c echo RUNBA_P25_APP_OK> `"$markerPath`"")
+    # 两个独立参数使 P07 不按目标去重。误回车只在沙箱落标记，绝不调用真实微信。
+    $wxMarker = Join-Path $script:Sandbox.Root 'unexpected-wx-launch.txt'
+    foreach ($title in @('微信', '企业微信')) {
+        [void][RunbaP25.Native]::WriteLnk($appsDir, $title, $cmd, "/d /c echo P25-$title> `"$wxMarker`"")
+    }
+    Add-Check -Name 'temporary_app_fixture_created' -Status 'pass' -Detail "shortcut=$lnkPath target=cmd.exe title=计算器验收应用 wxFixtures=微信,企业微信"
 
     $profile = 'p25e-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss', $script:RunbaP25Invariant) + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
     $shortcutKey = $Shortcut
@@ -914,7 +929,7 @@ try {
     $freshOk = ($status.running -eq $true) -and ([uint32]$status.pid -eq [uint32]$script:CurrentHost.Pid) -and ($status.profile -eq $profile) -and ($status.visible -eq $false) -and ($missingDirs.Count -eq 0) -and (Test-Path -LiteralPath $dbPath -PathType Leaf) -and ($freshPlugins.Count -eq 0)
     if (-not $freshOk) { throw "首次隐藏启动/零插件/隔离布局未达预期：pid=$($status.pid) visible=$($status.visible) missingDirs=$($missingDirs -join ',') db=$(Test-Path -LiteralPath $dbPath) plugins=$($freshPlugins.Count)" }
     [void](Save-WindowScreenshot -Window $launcher -Directory $script:ScreenshotsDir -Name '01-home-zero-plugins.png' -Scenario 'fresh-launcher-zero-plugins' -Manifest $script:Screenshots)
-    Add-Check -Name 'fresh_start_zero_plugins_isolated_layout' -Status 'pass' -Detail "pid=$($script:CurrentHost.Pid) profile=$profile visibleInitially=false appsDir=1 tempApp registryPlugins=0 sqlite=true dirs=ok"
+    Add-Check -Name 'fresh_start_zero_plugins_isolated_layout' -Status 'pass' -Detail "pid=$($script:CurrentHost.Pid) profile=$profile visibleInitially=false appsDir=3 tempApps registryPlugins=0 sqlite=true dirs=ok"
     Write-Event -Kind 'fresh-status' -Data @{ pid = $status.pid; profile = $status.profile; version = $status.version; visible = $status.visible }
 
     # 发现与拼音启动临时应用：输入首字母 jsqysyy，回车后核对 marker 与历史持久化。
@@ -984,6 +999,8 @@ try {
     [void](Save-WindowScreenshot -Window $launcher -Directory $script:ScreenshotsDir -Name '04-home-pinned-after-restart.png' -Scenario 'home-pinned-after-fixed-restart' -Manifest $script:Screenshots)
     Add-Check -Name 'pin_persists_fixed_restart' -Status 'pass' -Detail "appId=$appId pinnedBefore=true pinnedAfter=true oldPid=$($script:Hosts[0].Pid) newPid=$($script:CurrentHost.Pid) cleanQuit=true jobPids=0"
 
+    Test-ZeroPluginMatch
+
     # 插件中心路径：每个插件安装后立即使用并核对真实面板/历史，再返回启动器。
     $viewCommands = @{
         'runba.calculator' = 'worksheet'
@@ -1016,7 +1033,7 @@ try {
         if ([string]$summary.sourceKind -ne 'market-test') { throw "$pluginId 来源不是 market-test：$($summary.sourceKind)" }
         if ([bool]$summary.sourceOfficial) { throw "$pluginId 测试市场来源被错误标记为 official=true" }
         if ([string]$record.package_sha256 -ne $expectedPkg.sha256) { throw "$pluginId 安装包摘要与测试市场目录不一致" }
-        if ([string]$summary.state -ne 'active' -or [string]$summary.version -ne '1.0.0') { throw "$pluginId 未 Active 1.0.0：$($summary.state)/$($summary.version)" }
+        if ([string]$summary.state -ne 'active' -or [string]$summary.version -cne $expectedPkg.version) { throw "$pluginId 未 Active $($expectedPkg.version)：$($summary.state)/$($summary.version)" }
         $panelShot = "06-plugin-$shortName-panel.png"
         if ($pluginId -eq 'runba.clipboard') { $panelShot = '06-plugin-clipboard-panel-before-grant.png' }
         $panel = Open-MarketPluginPanelFromToast -CenterWindow $install.Center -PluginId $pluginId -ViewCommandId $viewCommands[$pluginId] -ScreenshotName $panelShot
@@ -1029,29 +1046,9 @@ try {
         $trialDetail = "${pluginId}:panel=open"
         if ($pluginId -in @('runba.calculator', 'runba.code-helper')) {
             $expression = if ($pluginId -eq 'runba.calculator') { '0.1 + 0.2' } else { 'SGVsbG8=' }
-            $beforeHistory = @((Read-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe).history).Count
-            $queryWindow = Set-LauncherQueryText -Text $expression -SettleMs 1200
-            [void](Save-WindowScreenshot -Window $queryWindow -Directory $script:ScreenshotsDir -Name "07-plugin-$shortName-instant.png" -Scenario "plugin-instant-$pluginId" -Manifest $script:Screenshots)
-            Send-WindowKey -Window $queryWindow -VirtualKey 0x0D -WaitMs 170
-            $instantState = Wait-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe -TimeoutSeconds 14 -Label "$pluginId 即时命令执行" -Predicate {
-                param($state)
-                $history = @($state.history)
-                if ($history.Count -le $beforeHistory) { return $false }
-                foreach ($event in $history) {
-                    if (([string]$event.id).StartsWith("plugin:${pluginId}:", [System.StringComparison]::Ordinal) -and (Get-HistoryQueryText -Event $event) -eq $expression) { return $true }
-                }
-                return $false
-            }
-            if ($null -eq $instantState) { throw "$pluginId 即时命令回车未执行成功" }
-            Start-Sleep -Milliseconds 450
-            $afterEnterWindow = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $script:CurrentHost.Pid -Title 'Runba' -TimeoutSeconds 3
-            if ($null -ne $afterEnterWindow -and (([double]$afterEnterWindow.ClientHeight / [double]$afterEnterWindow.Scale) -ge 560.0)) {
-                [void](Close-PluginPanelAndWait -PanelWindow $afterEnterWindow -TimeoutSeconds 8)
-            }
-            $currentLauncher = Show-LauncherWindow
-            Send-WindowKey -Window $currentLauncher -VirtualKey 0x1B -WaitMs 180
-            $script:LauncherQuery = ''
-            $trialDetail += ";instant=$expression;historyQueryRecorded=true"
+            $instantTarget = "plugin:${pluginId}:$($viewCommands[$pluginId])"
+            [void](Invoke-InstantPanelTrial -Query $expression -ExpectedId $instantTarget -Layout $shortName -Name "07-plugin-$shortName-instant")
+            $trialDetail += ";instantSelected=true;enter=$instantTarget;panelAndInputObserved=true"
         }
         $trialDetails.Add($trialDetail)
         Write-Event -Kind 'plugin-trial' -Data @{ pluginId = $pluginId; detail = $trialDetail }
@@ -1067,9 +1064,14 @@ try {
             $script:ClipboardPreAuth = $clipAuth
         }
     }
+    $installed = Read-PluginRegistry -IsolatedRoot $script:IsolatedRoot
+    Assert-SixMarketPlugins -Registry $installed
     $marketSnapshot = Save-StateSnapshot -Label 'six-market-plugins-installed' -IsolatedRoot $script:IsolatedRoot -EvidenceDir $script:EvidenceDir -RepoRoot $script:RepoRoot -PythonExe $script:PythonExe
-    Add-Check -Name 'install_six_original_id_market_plugins' -Status 'pass' -Detail "ids=$($script:ExpectedPluginOrder -join ',') source=isolated-test-market active=6 packageHashesMatch=true stateSnapshot=$($script:EvidenceDir)\state\six-market-plugins-installed-summary.json"
+    Add-Check -Name 'install_six_original_id_market_plugins' -Status 'pass' -Detail "ids=$($script:ExpectedPluginOrder -join ',') source=market-test sequence=$($script:MarketInfo.sequence) versions=$(($script:MarketInfo.packages.Values | ForEach-Object { "$($_.id)=$($_.version)" }) -join ',') active=6 packageHashesMatch=true stateSnapshot=$($script:EvidenceDir)\state\six-market-plugins-installed-summary.json"
     Add-Check -Name 'trial_six_original_plugins_real_panels' -Status 'pass' -Detail ($trialDetails -join ' | ') -Evidence @{ registrySnapshot = $marketSnapshot.registry.path; screenshots = @($script:Screenshots | Where-Object { $_.scenario -like 'plugin-*' } | ForEach-Object { $_.file }) }
+
+    Test-WxGridHandoff
+    if (Test-Path -LiteralPath $wxMarker) { throw 'wx 错误启动了临时应用' }
 
     # 剪贴板先授权：在设置 -> 插件权限显式授予 clipboard.read/watch，再核对 Test 环境仍拒绝真实系统监听。
     $settings = Open-SettingsWindow
@@ -1160,8 +1162,11 @@ try {
     $launcher = Close-AuxiliaryWindowToLauncher -Window $center -ExpectedTitle 'Runba 插件中心'
     $script:LauncherQuery = ''
     $probeWindow = Set-LauncherQueryText -Text 'p25probe' -SettleMs 1200
-    [void](Save-WindowScreenshot -Window $probeWindow -Directory $script:ScreenshotsDir -Name '13-thirdparty-v1-instant.png' -Scenario 'thirdparty-v1-instant-probe' -Manifest $script:Screenshots)
-    Send-WindowKey -Window $probeWindow -VirtualKey 0x0D -WaitMs 170
+    if (Test-Path -LiteralPath $thirdPartyStorage) { throw '输入查询时本地第三方动作不应预先写入存储' }
+    # 普通查询不产生即时行，直接命中的第三方动作应已选中；无需移动到下组。
+    $probeFrame = Save-LauncherFrame -Name '13-thirdparty-v1-action.png' -Scenario 'thirdparty-v1-action-selected'
+    Assert-LauncherFrame -Frame $probeFrame -Layout 'probe' -Selected 'result1'
+    Invoke-LauncherEnter -Window $probeWindow
     $storageV1Ok = Wait-Until -Condition {
         if (-not (Test-Path -LiteralPath $thirdPartyStorage -PathType Leaf)) { return $false }
         try {
@@ -1170,12 +1175,10 @@ try {
         } catch { return $false }
     } -TimeoutSeconds 12 -Label 'v1 存储写入'
     if (-not $storageV1Ok) { throw "本地第三方面包 v1 未通过公开存储接口写入 seed：$thirdPartyStorage" }
-    $v1RunEvent = Wait-LauncherHistoryEvent -ExactId "plugin:${thirdPartyId}:probe" -Query 'p25probe' -TimeoutSeconds 10 -Label 'v1 探针历史'
-    if ($null -eq $v1RunEvent) { throw '本地第三方面包 v1 探针未写入历史' }
     $hiddenAfterProbe = Wait-ProductStatus -HostInfo $script:CurrentHost -Predicate { param($s) $s.visible -eq $false } -TimeoutSeconds 10 -CliEnv $script:CliEnv
     if ($null -eq $hiddenAfterProbe) { throw '本地探针执行后启动器未隐藏' }
     $v1RunSnap = Save-StateSnapshot -Label 'thirdparty-v1-run' -IsolatedRoot $script:IsolatedRoot -EvidenceDir $script:EvidenceDir -RepoRoot $script:RepoRoot -PythonExe $script:PythonExe
-    Add-Check -Name 'local_thirdparty_import_permission_and_run' -Status 'pass' -Detail "id=$thirdPartyId version=1.0.0 source=local permissions=storage approved=storage packageSha256=$($pkgV1.sha256) storage.seed=v1 history=plugin:${thirdPartyId}:probe launcherHidden=true" -Evidence @{ registrySnapshot = $v1Snap.registry.path; runSnapshot = $v1RunSnap.registry.path; package = $pkgV1.path }
+    Add-Check -Name 'local_thirdparty_import_permission_and_run' -Status 'pass' -Detail "id=$thirdPartyId version=1.0.0 source=local permissions=storage approved=storage packageSha256=$($pkgV1.sha256) storage.seed=v1 actionSelected=true launcherHidden=true" -Evidence @{ registrySnapshot = $v1Snap.registry.path; runSnapshot = $v1RunSnap.registry.path; package = $pkgV1.path }
 
     # v2 升级：确认前后 storage.json 字节不变，升级后运行读取旧 seed 并写 last。
     [void](Show-LauncherWindow)
@@ -1197,9 +1200,10 @@ try {
     $launcher = Close-AuxiliaryWindowToLauncher -Window $center -ExpectedTitle 'Runba 插件中心'
     $script:LauncherQuery = ''
     $probeWindow2 = Set-LauncherQueryText -Text 'p25probe' -SettleMs 1200
-    [void](Save-WindowScreenshot -Window $probeWindow2 -Directory $script:ScreenshotsDir -Name '16-thirdparty-v2-instant.png' -Scenario 'thirdparty-v2-instant-probe' -Manifest $script:Screenshots)
-    $historyBeforeV2Run = @((Read-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe).history).Count
-    Send-WindowKey -Window $probeWindow2 -VirtualKey 0x0D -WaitMs 170
+    if ((Get-Sha256Hex $thirdPartyStorage) -ne $storageBeforeUpgrade) { throw '输入查询时本地第三方动作改写了存储' }
+    $probeFrame2 = Save-LauncherFrame -Name '16-thirdparty-v2-action.png' -Scenario 'thirdparty-v2-action-selected'
+    Assert-LauncherFrame -Frame $probeFrame2 -Layout 'probe' -Selected 'result1'
+    Invoke-LauncherEnter -Window $probeWindow2
     $storageV2Ok = Wait-Until -Condition {
         try {
             $map = Read-JsonRetry $thirdPartyStorage
@@ -1207,10 +1211,6 @@ try {
         } catch { return $false }
     } -TimeoutSeconds 12 -Label 'v2 存储追加'
     if (-not $storageV2Ok) { throw "v2 执行后未保留 seed=v1 或未写入 last：$(Read-LogTail $thirdPartyStorage 500)" }
-    $v2RunEvent = Wait-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe -TimeoutSeconds 10 -Label 'v2 探针历史' -Predicate {
-        param($state) return (@($state.history).Count -gt $historyBeforeV2Run)
-    }
-    if ($null -eq $v2RunEvent) { throw 'v2 探针未写入历史' }
     $hiddenV2 = Wait-ProductStatus -HostInfo $script:CurrentHost -Predicate { param($s) $s.visible -eq $false } -TimeoutSeconds 10 -CliEnv $script:CliEnv
     if ($null -eq $hiddenV2) { throw 'v2 探针执行后启动器未隐藏' }
     $storageV2Digest = Get-Sha256Hex $thirdPartyStorage
@@ -1244,6 +1244,7 @@ try {
     $downloadsAfterBad = @(Get-ChildItem -LiteralPath (Join-Path $script:IsolatedRoot 'runba-test\cache\plugin-center\downloads') -File -ErrorAction SilentlyContinue).Count
     $v3Snap = Save-StateSnapshot -Label 'thirdparty-bad-upgrade-rollback' -IsolatedRoot $script:IsolatedRoot -EvidenceDir $script:EvidenceDir -RepoRoot $script:RepoRoot -PythonExe $script:PythonExe
     $rollbackRec = Get-RegistryPlugin -Registry $v3Rollback -PluginId $thirdPartyId
+    if ([string]$rollbackRec.last_failure.code -ne 'activation-failed' -or $downloadsAfterBad -ne 0) { throw '坏升级未记录激活失败或未清理下载临时文件' }
     Add-Check -Name 'bad_upgrade_rolls_back_old_version_and_data' -Status 'pass' -Detail "version=2.0.0 state=active lastFailure=$([string]$rollbackRec.last_failure.code) storageDigestUnchanged=true tempDownloads=$downloadsAfterBad packageSha256=$($pkgV3.sha256)" -Evidence @{ registrySnapshot = $v3Snap.registry.path; storageSha256 = $storageAfterBad }
 
     # 停用插件：命令与实例停止、数据保留，随后启动器搜索不再出现该本地命令。
@@ -1263,35 +1264,15 @@ try {
     $dataKeptOnDisable = Test-Path -LiteralPath $thirdPartyStorage -PathType Leaf
     $launcher = Close-AuxiliaryWindowToLauncher -Window $center -ExpectedTitle 'Runba 插件中心'
     $script:LauncherQuery = ''
-    $stateBeforeDisabledQuery = Read-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe
-    $targetHistoryBefore = @($stateBeforeDisabledQuery.history | Where-Object { ([string]$_.id) -eq "plugin:${thirdPartyId}:probe" -and (Get-HistoryQueryText -Event $_) -eq 'p25probe' }).Count
     $storageDigestBeforeDisabled = Get-Sha256Hex $thirdPartyStorage
-    $disabledQueryWindow = Set-LauncherQueryText -Text 'p25probe' -SettleMs 900
-    [void](Save-WindowScreenshot -Window $disabledQueryWindow -Directory $script:ScreenshotsDir -Name '20-thirdparty-disabled-no-command.png' -Scenario 'thirdparty-disabled-command-absent' -Manifest $script:Screenshots)
-    # 停用后 p25probe 仍会命中内置编码助手的即时结果（任意文本都触发），但不应再出现
-    # 本地插件的"可直接处理当前输入"匹配组：窗口高度会从约 314 逻辑像素降到约 200。
-    $disabledQuerySized = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $script:CurrentHost.Pid -Title 'Runba' -TimeoutSeconds 3
-    $sizeWindow = if ($null -ne $disabledQuerySized) { $disabledQuerySized } else { $disabledQueryWindow }
-    $disabledLogicalHeight = [double]$sizeWindow.ClientHeight / [double]$sizeWindow.Scale
-    $noMatchGroup = ($disabledLogicalHeight -lt 260.0)
-    Send-WindowKey -Window $disabledQueryWindow -VirtualKey 0x0D -WaitMs 170
-    Start-Sleep -Milliseconds 700
-    $stateAfterDisabledQuery = Read-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe
-    $targetHistoryAfter = @($stateAfterDisabledQuery.history | Where-Object { ([string]$_.id) -eq "plugin:${thirdPartyId}:probe" -and (Get-HistoryQueryText -Event $_) -eq 'p25probe' }).Count
-    $targetHistoryAbsent = ($targetHistoryAfter -eq $targetHistoryBefore)
+    # 停用后只保留二维码与插件中心，回车前后对比探针隔离存储字节。
+    $disabledTrial = Invoke-MatchedTextPanelTrial -Query 'p25probe' -Name '20-thirdparty-disabled-no-command'
     $storageDigestAfterDisabled = if (Test-Path -LiteralPath $thirdPartyStorage -PathType Leaf) { Get-Sha256Hex $thirdPartyStorage } else { '' }
     $storageUnchangedAfterDisabled = ($storageDigestAfterDisabled -eq $storageDigestBeforeDisabled)
-    $afterDisabledEnter = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $script:CurrentHost.Pid -Title 'Runba' -TimeoutSeconds 2
-    if ($null -ne $afterDisabledEnter -and (([double]$afterDisabledEnter.ClientHeight / [double]$afterDisabledEnter.Scale) -ge 560.0)) {
-        [void](Close-PluginPanelAndWait -PanelWindow $afterDisabledEnter -TimeoutSeconds 8)
+    if (-not ($dataKeptOnDisable -and $storageUnchangedAfterDisabled)) {
+        throw "停用后数据保留/命令消失校验失败：dataKept=$dataKeptOnDisable storageUnchanged=$storageUnchangedAfterDisabled"
     }
-    if (-not ($dataKeptOnDisable -and $noMatchGroup -and $targetHistoryAbsent -and $storageUnchangedAfterDisabled)) {
-        throw "停用后数据保留/命令消失校验失败：dataKept=$dataKeptOnDisable noMatchGroup=$noMatchGroup logicalHeight=$disabledLogicalHeight targetHistoryAdded=$(-not $targetHistoryAbsent) storageUnchanged=$storageUnchangedAfterDisabled"
-    }
-    $disabledLauncher = Show-LauncherWindow
-    Send-WindowKey -Window $disabledLauncher -VirtualKey 0x1B -WaitMs 180
-    $script:LauncherQuery = ''
-    Add-Check -Name 'disable_stops_plugin_commands_and_keeps_data' -Status 'pass' -Detail "id=$thirdPartyId state=disabled noMatchGroup=true disabledQueryLogicalHeight=$([Math]::Round($disabledLogicalHeight,1)) targetHistoryAdded=false storageFileKept=true storageUnchanged=true" -Evidence @{ registrySnapshot = $disabledSnap.registry.path }
+    Add-Check -Name 'disable_stops_plugin_commands_and_keeps_data' -Status 'pass' -Detail "id=$thirdPartyId state=disabled instant=false directMatches=0 matches=2 selected=action1 enter=plugin:runba.qrcode:generate decoded=p25probe historyInputAbsent=true storageFileKept=true storageUnchanged=true" -Evidence @{ registrySnapshot = $disabledSnap.registry.path; grid = $disabledTrial.grid; preview = $disabledTrial.preview; storageSha256 = $storageDigestAfterDisabled }
 
     # 启用 -> 卸载（默认保留数据）-> 清除保留数据。
     $center = Open-PluginCenterWindow
@@ -1349,6 +1330,10 @@ try {
         [void](Close-AuxiliaryWindowToLauncher -Window $center -ExpectedTitle 'Runba 插件中心')
     }
     if ($genCount -lt 2) { throw "缓存代目录不足 2 个（$genCount），无法验证上一代恢复" }
+    # 再次核对异步持久化后的模拟输入隐私；不会要求插件增加历史条目。
+    foreach ($inputText in @('0.1 + 0.2', 'SGVsbG8=', 'wx', 'p25probe')) { Assert-NoInputInHistory -InputText $inputText }
+    $beforeOfflineState = Read-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe
+    if ($null -eq $beforeOfflineState) { throw '离线重启前无法读取启动器状态' }
     $quitBeforeOffline = Stop-ProductHostGraceful -HostInfo $script:CurrentHost -CliEnv $script:CliEnv -TimeoutSeconds 20
     if (-not (($quitBeforeOffline.quitExitCode -eq 0) -and $quitBeforeOffline.hostExited -and ($quitBeforeOffline.hostExitCode -eq 0) -and $quitBeforeOffline.cleanMarker -and (@($quitBeforeOffline.jobPidsAfterQuit).Count -eq 0) -and $quitBeforeOffline.handlesAllClosed)) {
         throw "离线重启前有序退出不干净：$(ConvertTo-Json $quitBeforeOffline -Compress -Depth 6)"
@@ -1373,43 +1358,20 @@ try {
     $afterOfflineState = Read-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe
     if ($null -eq $afterOfflineState) { throw '离线重启后无法读取启动器持久状态' }
     $pinnedKept = (@($afterOfflineState.pinnedIds) -contains $appId)
-    $historyKept = (@($afterOfflineState.history).Count -ge 4)
+    $historyKept = ((ConvertTo-Json -InputObject @($beforeOfflineState.history) -Compress -Depth 20) -ceq
+        (ConvertTo-Json -InputObject @($afterOfflineState.history) -Compress -Depth 20))
     $offlineRegistry = Read-PluginRegistry -IsolatedRoot $script:IsolatedRoot
-    $offlineMarketRecordsOk = $true
-    foreach ($pluginId in $script:ExpectedPluginOrder) {
-        $rec = Get-RegistryPlugin -Registry $offlineRegistry -PluginId $pluginId
-        if ($null -eq $rec -or [string]$rec.state -ne 'active' -or [string]$rec.version -ne '1.0.0') { $offlineMarketRecordsOk = $false }
-    }
+    Assert-SixMarketPlugins -Registry $offlineRegistry
     $offlineClipRecord = Get-RegistryPlugin -Registry $offlineRegistry -PluginId 'runba.clipboard'
     $offlineClipAuth = Get-AuthorizationSummary -Record $offlineClipRecord -RuntimeBases $script:RuntimeBases
     $offlineClipKept = (($offlineClipAuth.runtimeGranted -contains 'clipboard.read') -and ($offlineClipAuth.runtimeGranted -contains 'clipboard.watch'))
-    if (-not ($pinnedKept -and $historyKept -and $offlineMarketRecordsOk -and $offlineClipKept)) {
-        throw "离线重启持久化丢失：pinned=$pinnedKept history=$historyKept market6=$offlineMarketRecordsOk clipboardGrants=$offlineClipKept"
+    if (-not ($pinnedKept -and $historyKept -and $offlineClipKept)) {
+        throw "离线重启持久化丢失：pinned=$pinnedKept history=$historyKept clipboardGrants=$offlineClipKept"
     }
     Clear-LauncherQuery
     Start-Sleep -Milliseconds 200
     [void](Save-WindowScreenshot -Window $launcher -Directory $script:ScreenshotsDir -Name '24-home-after-offline-restart.png' -Scenario 'home-after-offline-restart' -Manifest $script:Screenshots)
-    $offlineQueryWindow = Set-LauncherQueryText -Text '0.1 + 0.2' -SettleMs 1200
-    $historyBeforeOfflineRun = @($afterOfflineState.history).Count
-    Send-WindowKey -Window $offlineQueryWindow -VirtualKey 0x0D -WaitMs 170
-    $offlineRunState = Wait-LauncherState -RepoRoot $script:RepoRoot -IsolatedRoot $script:IsolatedRoot -PythonExe $script:PythonExe -TimeoutSeconds 14 -Label '离线计算插件执行' -Predicate {
-        param($state)
-        $history = @($state.history)
-        if ($history.Count -le $historyBeforeOfflineRun) { return $false }
-        foreach ($event in $history) {
-            if (([string]$event.id).StartsWith('plugin:runba.calculator:', [System.StringComparison]::Ordinal) -and (Get-HistoryQueryText -Event $event) -eq '0.1 + 0.2') { return $true }
-        }
-        return $false
-    }
-    if ($null -eq $offlineRunState) { throw '离线重启后计算插件命令执行失败' }
-    Start-Sleep -Milliseconds 400
-    $offlinePanel = Get-DesktopWindowByTitle -Desktop $script:Desktop -ProcessId $script:CurrentHost.Pid -Title 'Runba' -TimeoutSeconds 3
-    if ($null -ne $offlinePanel -and (([double]$offlinePanel.ClientHeight / [double]$offlinePanel.Scale) -ge 560.0)) {
-        [void](Close-PluginPanelAndWait -PanelWindow $offlinePanel -TimeoutSeconds 8)
-    }
-    $launcher = Show-LauncherWindow
-    Send-WindowKey -Window $launcher -VirtualKey 0x1B -WaitMs 180
-    $script:LauncherQuery = ''
+    [void](Invoke-InstantPanelTrial -Query '0.1 + 0.2' -ExpectedId 'plugin:runba.calculator:worksheet' -Layout 'six' -Name '24a-offline-instant')
     $center = Open-PluginCenterWindow
     # 打开插件中心触发自动刷新；等到提交指针切换到新的有效代，而不是固定睡眠后抢读旧指针。
     $recoveryWait = Wait-Until -Condition {
