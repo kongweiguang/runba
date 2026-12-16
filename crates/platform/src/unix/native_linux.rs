@@ -725,12 +725,12 @@ impl ksni::Tray for RunbaTray {
         "Runba".to_owned()
     }
 
-    /// 使用主题中的搜索图标作为名称，同时提供内嵌 pixmap 作为缺失主题的回退。
+    /// 使用与安装到 hicolor 主题的 runba 图标同名，缺失主题图标时由内嵌 pixmap 回退。
     fn icon_name(&self) -> String {
-        "system-search".to_owned()
+        "runba".to_owned()
     }
 
-    /// 内嵌 16×16 ARGB 图标，避免依赖用户额外安装图标资源。
+    /// 内嵌 16×16 ARGB 图标，内容为与品牌标记一致的箭头胶囊模板，避免依赖用户额外安装图标资源。
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         vec![ksni::Icon {
             width: 16,

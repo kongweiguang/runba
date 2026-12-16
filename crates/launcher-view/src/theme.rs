@@ -138,6 +138,7 @@ impl ThemePalette {
     }
 
     /// 石墨深色：窗口 #18191E→#121317，选中底为 11% 白，暖橙命中色 #FFB067。
+    /// 品牌按钮采用与新应用图标一致的深石墨渐变，细亮边和中性阴影保证在暗色表面可辨。
     fn dark() -> Self {
         Self {
             kind: ThemeKind::Dark,
@@ -173,11 +174,11 @@ impl ThemePalette {
             success: rgb(0x64D6A4).into(),
             popover: rgb(0x1C1D23).into(),
             scroll: rgba(0xFFFFFF2E).into(),
-            brand_top: rgb(0x7C89FF).into(),
-            brand_mid: rgb(0x5662E8).into(),
-            brand_bottom: rgb(0x414CC4).into(),
-            brand_border: rgba(0xFFFFFF1F).into(),
-            brand_shadow: rgba(0x526DFFC0).into(),
+            brand_top: rgb(0x3C4043).into(),
+            brand_mid: rgb(0x2D3037).into(),
+            brand_bottom: rgb(0x1F2427).into(),
+            brand_border: rgba(0xFFFFFF38).into(),
+            brand_shadow: rgba(0x00000099).into(),
             white: rgb(0xFFFFFF).into(),
             kbd_bg: rgba(0xFFFFFF0A).into(),
             toast_bg: rgb(0x1C1D23).into(),
@@ -185,6 +186,7 @@ impl ThemePalette {
     }
 
     /// 暖白浅色：窗口 #FFFFFF→#F7F8FA，选中底为 9% 墨色，命中色 #B4570A 保证对比度。
+    /// 品牌按钮沿用同一深石墨渐变，以浅色细边框和中性投影在亮底上保持清晰轮廓。
     fn light() -> Self {
         Self {
             kind: ThemeKind::Light,
@@ -220,11 +222,11 @@ impl ThemePalette {
             success: rgb(0x167A54).into(),
             popover: rgb(0xFFFFFF).into(),
             scroll: rgba(0x1115212E).into(),
-            brand_top: rgb(0x7C89FF).into(),
-            brand_mid: rgb(0x5662E8).into(),
-            brand_bottom: rgb(0x414CC4).into(),
-            brand_border: rgba(0xFFFFFF33).into(),
-            brand_shadow: rgba(0x526DFFA6).into(),
+            brand_top: rgb(0x3C4043).into(),
+            brand_mid: rgb(0x2D3037).into(),
+            brand_bottom: rgb(0x1F2427).into(),
+            brand_border: rgba(0xFFFFFF4D).into(),
+            brand_shadow: rgba(0x00000059).into(),
             white: rgb(0xFFFFFF).into(),
             kbd_bg: rgba(0x151A2809).into(),
             toast_bg: rgb(0xFFFFFF).into(),

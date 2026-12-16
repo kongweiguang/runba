@@ -1,14 +1,27 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- @author kongweiguang -->
-<!-- Runba Linux 桌面图标矢量源：几何取自 P02 原创品牌标记，PNG 由 packaging/linux/icons 提供。 -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="512" height="512">
+<!-- Runba 应用图标矢量源：深石墨圆角底与几何箭头胶囊标记，各平台位图图标由此派生。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#6E7DFF"/>
-      <stop offset="1" stop-color="#4453C9"/>
+    <linearGradient id="runba-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3C4043"/>
+      <stop offset="52%" stop-color="#2D3037"/>
+      <stop offset="100%" stop-color="#1F2427"/>
+    </linearGradient>
+    <linearGradient id="runba-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+    <linearGradient id="runba-mark" x1="0.12" y1="0.08" x2="0.92" y2="0.92">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="58%" stop-color="#F3F5F8"/>
+      <stop offset="100%" stop-color="#DCE0E6"/>
     </linearGradient>
   </defs>
-  <rect width="24" height="24" rx="6" fill="url(#bg)"/>
-  <path d="M12 3.2l1.9 5.6 5.6 1.9-5.6 1.9L12 18.2l-1.9-5.6-5.6-1.9 5.6-1.9z" fill="#FFFFFF"/>
-  <circle cx="18.4" cy="18.4" r="2.2" fill="#FFFFFF" fill-opacity=".72"/>
+  <rect x="0" y="0" width="1024" height="1024" rx="224" fill="url(#runba-bg)"/>
+  <rect x="4" y="4" width="1016" height="1016" rx="220" fill="none" stroke="url(#runba-rim)" stroke-width="8"/>
+  <g fill="url(#runba-mark)">
+    <path d="M 326.86 210.45 L 506.25 389.84 A 121.33 121.33 0 0 0 506.25 634.16 L 326.86 813.55 A 91.85 91.85 0 1 1 196.97 683.66 L 326.36 554.27 A 59.10 59.10 0 0 0 326.36 469.73 L 196.97 340.34 A 91.85 91.85 0 1 1 326.86 210.45 Z"/>
+    <rect x="430.69" y="420.15" width="423.31" height="183.70" rx="91.85"/>
+  </g>
 </svg>

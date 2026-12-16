@@ -2110,7 +2110,7 @@ impl LauncherView {
         .into_any_element()
     }
 
-    /// 右上角圆形品牌入口：渐变底、星芒标记与可更新提示点，点击打开品牌菜单。
+    /// 右上角圆形品牌入口：深石墨渐变底、几何箭头胶囊标记与可更新提示点，点击打开品牌菜单。
     fn build_brand_button(&self, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let mut button = div()
             .id("runba-brand")
@@ -2136,7 +2136,7 @@ impl LauncherView {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(mono_icon_svg(BRAND_LOGO_SVG, 20.0, theme.white))
+            .child(mono_icon_svg(BRAND_LOGO_SVG, 22.0, theme.white))
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                 window.focus(&this.focus_handle, cx);
                 if this.controller.brand_menu().is_some() {

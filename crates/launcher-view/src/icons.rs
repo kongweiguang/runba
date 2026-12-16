@@ -2,7 +2,7 @@
 
 //! 内嵌图标资产与 GPUI 单色图标数据。
 //!
-//! 应用图标来自 P02 已验收原型的原创 SVG，经离线栅格化为 PNG 后随 crate 嵌入；
+//! 应用图标来自 P02 已验收原型与后续品牌更新的原创 SVG，经离线栅格化为 PNG 后随 crate 嵌入；
 //! 运行时只读内存字节，不访问网络、系统图标缓存或设计目录。界面线性图标沿用
 //! 原型 24px 网格，直接作为 SVG 字节交给 GPUI 的单色 alpha-mask 渲染，双主题通过
 //! `text_color` 着色；卡片底色与选中底仍由 GPUI 原生样式绘制。
@@ -187,8 +187,9 @@ pub fn mono_svg(name: &str) -> String {
     )
 }
 
-/// 品牌标记：原型 `RUNBA_LOGO` 的星芒与右上圆点，单色填充由主题白色提供。
-pub const BRAND_LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M12 3.2l1.9 5.6 5.6 1.9-5.6 1.9L12 18.2l-1.9-5.6-5.6-1.9 5.6-1.9z"/><circle cx="18.4" cy="18.4" r="2.2" opacity=".72"/></svg>"##;
+/// 品牌标记：与主应用图标一致的 24px 几何箭头与胶囊单色版本，负空间分离两块，
+/// 填充色由 GPUI `text_color` 统一提供，避免在 SVG 内写死主题色。
+pub const BRAND_LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M 6.58 3.20 L 11.87 8.48 A 3.55 3.55 0 0 0 11.87 15.52 L 6.58 20.80 A 2.69 2.69 0 1 1 2.79 17.01 L 6.57 13.22 A 1.73 1.73 0 0 0 6.57 10.78 L 2.79 6.99 A 2.69 2.69 0 1 1 6.58 3.20 Z"/><rect x="9.66" y="9.31" width="12.34" height="5.37" rx="2.69"/></svg>"##;
 
 #[cfg(test)]
 mod tests {
