@@ -1,8 +1,51 @@
 <!-- @author kongweiguang -->
 
-# P23 Linux 跨平台适配验收（P23l3 / P23l4 / P23l5 / P25l / P25l2 / P25l4 / P25l5，WSL Ubuntu-22.04 / Xvfb / Weston）
+# P23 Linux 跨平台适配验收（WSL Ubuntu-22.04 / Xvfb / Weston）
 
-2026-12-15 · [主仓入口](../README.md) · [实施计划](../../../docs/实施计划.md) · [实施进度](../../../docs/实施进度.md) · [界面设计](../../../docs/界面设计.md)
+2026-12-16 · [主仓入口](../README.md) · [实施计划](../../../docs/实施计划.md) · [实施进度](../../../docs/实施进度.md) · [界面设计](../../../docs/界面设计.md)
+
+## P25linuxUX3 · Linux x64 安装版复验
+
+本轮使用主仓 `7901ed6` 上含 P25match7、P25match8 和 P25t6 的实际工作树。WSL Ubuntu 22.04 x86_64、Rust 1.100.0、离线 `--locked --offline`。总脚本退出 0，**图形 99/99、DEB 23/23**。`dist/linux-x64/` 已更新为本地未签名安装版，未发布。后文各轮的哈希和通过数仅对应各自的历史候选。
+
+### 复跑与证据
+
+```bash
+P25_LINUX_TASK=P25linuxUX3 RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true bash tests/platform/linux/run_linux_ux.sh
+(cd dist/linux-x64 && sha256sum -c SHA256SUMS.txt)
+```
+
+第一条命令独占既有 WSL 缓存，在新目录构建和验收，保留原始打包脚本生成的 `.deb.sha256` 和 `SHA256SUMS`，不会自动更新 `dist`。第二条命令校验本轮另行生成的交接文件。GUI 与 DEB 报告从 `P25_LINUX_TASK` 读取任务号，避免把后续复验标成 UX2。
+
+证据根为 `target/p25linuxUX/p25ux-7UFMwj/`，下方路径均相对此目录。`execution/run.exit`、`execution/preflight.exit`、`execution/verify.exit`、`execution/readback.exit` 均为 0。
+
+- `source.before`、`source.built`、`p25ux-WvV0k5/source.after`、`source.final` 逐字节一致。364 项输入清单 SHA-256 为 `1119f4e17f686ab0f5531fae013d16d3932514c49187d6905fc7f2bbab81fa63`。从 Cargo `.d` 文件核对宿主、安装桥、脚本工作进程各自引用的 262、86、60 个仓内输入，详见 `cargo-inputs.json`。`compiled.sha256` 单列 `integration.rs`、`plugins.rs`、`backend.rs`、`state.rs` 和 `controller.rs`，均出现在 `runba.d` 且实测摘要一致。
+- `p25ux-WvV0k5/gui/report.json` 记录从隔离 `dpkg` 安装目录启动的 99 项检查和 60 张截图。全部截图已逐一核对大小和 SHA-256。`p25ux-WvV0k5/panels.png` 对照两种图形环境的六款面板和 Wayland 返回状态。X11 热键首次唤醒、IPC 和再次热键唤醒分别为 567、220、248 ms，均低于脚本原 800 ms 阈值。另测焦点恢复、连续重启、`.runba` 路径转发、排队、取消和重试。Weston 嵌套及 headless 无 `wl_seat` 均通过，Runba 未设置 `DISPLAY`，通过合成器截图核对渲染。
+- `market.json` 与报告中的 `officialMarket` 核对测试快照序号 2、六款 `1.0.1` 包及离线保留。测试市场 ZIP SHA-256 为 `098a079979b08de0f08f9e4bdf2e71fe7861b8a57fb1c42686e578fb4bf26601`。六包与插件仓 `dist/artifacts/` 逐字节一致，由 X11 插件中心安装后保持 `active`、`market-test`、`official=false`。X11 和原生 Wayland 都实际打开面板并用 Esc 返回。截图中 `worksheet` 和 `jsonfmt` 搜索词被带入插件并出现输入错误提示。剪贴板历史显示未授权，未读取真实剪贴板。面板开合通过不代表所有插件操作都已验证。
+- `p25ux-WvV0k5/deb.json` 记录 23 项检查。安装包为 `1.0.0`，隔离首启零预装，`--smoke` 14/14。测试使用独立 `dpkg --root` 和数据库，空库下忽略系统依赖记录，桌面缓存刷新由隔离替身接收。派生测试包只用于升级与故障注入。正常升级到 `1.0.1`，截断解包被拒后旧版本仍完整，`1.0.2` 配置中断留下 `half-configured`，同版本修正包重装恢复，再拒绝截断的 `1.0.3`，最后 purge 成功。三次预期故障的原始退出码均为 1。9 个隔离数据文件在各阶段的摘要相同，系统 dpkg 与缓存检查点未变。
+
+### 成品和回读
+
+`bin.sha256`、`unpacked.sha256`、`p25ux-WvV0k5/payload-deb.tsv`、GUI 和 DEB 报告中的三件摘要全部一致。另用 `dpkg-deb -x` 独立解包并逐件 `cmp`。汇总见 `verified.json`，最终目录校验见 `dist-readback.txt`。旧版五文件含 AppImage 保存在 `prior-linux-x64/`，原始摘要在 `execution/prior.sha256`。
+
+| 文件 | 字节 | SHA-256 |
+|---|---:|---|
+| `runba` | 143659328 | `bfc8de29dc4bd83be9f6b01f6a566a1928b97c6c265db36f81adef2149705b58` |
+| `runba-plugin-host` | 17910944 | `10d9973ab56d3e8d794e4c6c143bf02614923d13ee74cd1ce9a5a95a9abead22` |
+| `runba-script-worker` | 2460672 | `80ab4764375ede35858b90b6916b88e144a8ce15f26fec03a301c2eaa520428b` |
+| `Runba-1.0.0-linux-x64.deb` | 40950060 | `a8593c89c2bedadc9f50fd994b1e7925e0eee8b74a332960c9815924054f6a35` |
+| `Runba-1.0.0-linux-x64-manifest.json` | 1504 | `c920ee0fcc270581be8e71ab7ce386c2b0aa4076b16154f55e6bd98f33ceb7b5` |
+| `SHA256SUMS.txt` | 194 | `eac4a7c389e0e1e8c591f0d7a202e13cbfb5b95c60d97669328fbcfd5bbe6751` |
+
+`dist/linux-x64/` 只含表中最后三项。交接 manifest 标注 `signed=false`、`distribution=local-test`，`SHA256SUMS.txt` 列出 DEB 和 manifest。回读时两项均为 `OK`，重新计算的完整清单与文件逐字节一致。此命名按本次交接要求生成，仓库 Linux 打包脚本与 `xtask` 默认仍使用 `.deb.sha256` 和 `SHA256SUMS`。
+
+### 历史异常与剩余限制
+
+- UX2 曾因测试进程缺少 sbin 路径、Openbox 未找到主题、旧版固定 600 高假设而失败。新版 1280×800 工作区下实际面板为 800×528，按居中上沿和 12 px 底部余量核验，Esc 后还需恢复查询态尺寸。历史一次首次热键唤起 3556 ms 超阈值，后续未复现，不能由单次通过推断长期延迟。旧候选曾发生源码漂移或被暂停，保留在其他 `target/p25linuxUX/` 子目录。
+- 本轮 `build.log` 有 `runba-app-index` 的 9 条 Linux 警告，涉及 `icon.rs`、`launch.rs` 与 `windows_settings.rs` 的未使用项。未改 Rust、未复跑 Linux 严格 Clippy 和全量库测试。
+- 未验证 ARM64 实机、原生 GNOME/KDE 与 Portal 授权、Fcitx5/IBus、真实多屏与 GPU、托盘、文件管理器双击、真实剪贴板和密钥环、真实系统安装及跨发行版依赖解析。正式签名、更新源、macOS 与 24 小时长测不在本轮范围。
+
+---
 
 ## P25l5 续修记录（最新 P25f3 六包 + Linux 真实 `.runba` 打开请求）
 
