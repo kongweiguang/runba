@@ -29,7 +29,8 @@ pub use open_file::{
 };
 pub use placement::{
     DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH, DisplayInfo, Rect, WindowPlacement,
-    clamp_rect_to_work_area, compute_placement, ensure_visible_on_work_area,
+    align_placement_to_visible_rect, center_rect_in_work_area, clamp_rect_to_work_area,
+    compute_placement, dpi_scale, ensure_visible_on_work_area,
 };
 pub use session::{
     CleanupReport, DEFAULT_PROFILE, DEFAULT_SHORTCUT, FocusRestoreRecord, HotkeyState,

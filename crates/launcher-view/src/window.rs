@@ -10,8 +10,8 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, AsyncApp, Bounds, Entity, Pixels, Render, Size, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, point, px, size,
+    App, AsyncApp, Bounds, Entity, Pixels, Render, Size, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, point, px, size,
 };
 
 use crate::view::LauncherView;
@@ -38,9 +38,14 @@ pub fn launcher_window_options(
         focus,
         show,
         kind: WindowKind::PopUp,
-        window_background: WindowBackgroundAppearance::Transparent,
+        // 由平台策略决定初始背景：启用 DWM 模糊时直接用 Blurred，禁用/不支持时用
+        // Transparent 承载根视图的实色圆角裁切，避免首帧闪白或出现方形系统背景。
+        window_background: crate::platform_glass::initial_background_appearance(),
         app_id: Some("runba".to_owned()),
-        is_movable: false,
+        // 拖动由视图的空白区域命中与平台平移实现；保留可移动标志让 macOS/Linux
+        // 原生移动路径和窗口菜单行为一致，不依赖系统标题栏。
+        is_movable: true,
+        app_owns_titlebar_drag: true,
         is_resizable: resizable,
         is_minimizable: false,
         inactive_frame_interval: None,

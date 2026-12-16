@@ -244,6 +244,39 @@ fn action_target(action: &runba_contracts::Action) -> Option<String> {
     }
 }
 
+/// 内置“插件中心搜一搜”动作的稳定 ID；它不是已安装插件，也不会进入首页或搜索索引。
+pub const PLUGIN_CENTER_SEARCH_ACTION_ID: &str = "builtin:plugin-center-search";
+/// 内置插件中心搜索动作的固定标题，供真实宿主与测试断言保持一致。
+pub const PLUGIN_CENTER_SEARCH_ACTION_TITLE: &str = "插件中心搜一搜";
+
+/// 是否为只在查询匹配组临时出现的宿主内置动作。
+///
+/// 这类动作不属于应用目录、插件清单或持久化条目：控制器菜单、状态写入与恢复清理
+/// 共用同一判断，避免旧版本脏数据或直接事件把它固定、设别名或绑定独立快捷键。
+pub fn is_ephemeral_match_action_id(item_id: &str) -> bool {
+    item_id == PLUGIN_CENTER_SEARCH_ACTION_ID
+}
+
+/// 构造内置插件中心搜索动作，供真实宿主在查询匹配组尾部展示。
+///
+/// 该动作只表达“主动携带当前查询进入插件中心”的宿主能力：来源标记为 Builtin，
+/// 不伪装成插件命令、不携带预装包，也不会在构造或展示时联网或读取剪贴板；
+/// 只有用户选中并回车/点击后，宿主才会把查询词交给插件中心。
+/// 使用已注册的 `market` 图标，避免未安装插件时依赖插件资源。
+pub fn plugin_center_search_action() -> LauncherItem {
+    LauncherItem {
+        id: PLUGIN_CENTER_SEARCH_ACTION_ID.to_owned(),
+        title: PLUGIN_CENTER_SEARCH_ACTION_TITLE.to_owned(),
+        subtitle: None,
+        icon: IconSpec::named("market"),
+        kind: ItemKind::Command,
+        source: ItemSource::Builtin,
+        target: None,
+        accepts: Vec::new(),
+        highlights: Vec::new(),
+    }
+}
+
 /// 带命中范围的搜索结果条目。
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchHit {

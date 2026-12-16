@@ -60,6 +60,9 @@ pub(crate) struct DiscoveryPlan {
     pub include_system_sources: bool,
     pub windows_app_paths: bool,
     pub windows_store: bool,
+    /// 内置 Windows 设置页面入口开关：与系统来源总开关同生共死，
+    /// 自定义目录/隔离模式不会读取或注入系统设置页。
+    pub windows_settings: bool,
     pub macos_launch_services: bool,
     pub locale: Option<String>,
     pub desktop_environments: Vec<String>,
@@ -105,6 +108,7 @@ impl DiscoveryPlan {
             include_system_sources: include_system,
             windows_app_paths: include_system && platform == IndexPlatform::Windows,
             windows_store: include_system && platform == IndexPlatform::Windows,
+            windows_settings: include_system && platform == IndexPlatform::Windows,
             macos_launch_services: include_system && platform == IndexPlatform::MacOs,
             locale,
             desktop_environments,
@@ -689,6 +693,11 @@ pub(crate) fn virtual_candidates(plan: &DiscoveryPlan) -> (Vec<Candidate>, usize
             candidates.extend(items);
             skipped += count;
         }
+        if plan.windows_settings {
+            let (items, count) = crate::windows::scan_settings_pages(&plan.vars);
+            candidates.extend(items);
+            skipped += count;
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -700,7 +709,11 @@ pub(crate) fn virtual_candidates(plan: &DiscoveryPlan) -> (Vec<Candidate>, usize
     }
     #[cfg(not(windows))]
     {
-        let _ = (plan.windows_app_paths, plan.windows_store);
+        let _ = (
+            plan.windows_app_paths,
+            plan.windows_store,
+            plan.windows_settings,
+        );
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -749,6 +762,10 @@ pub(crate) fn merge_candidates(
     let mut merged: BTreeMap<String, AppEntry> = BTreeMap::new();
     let mut skipped = 0usize;
     for candidate in candidates {
+        if crate::model::candidate_is_auxiliary(&candidate) {
+            skipped += 1;
+            continue;
+        }
         let Some(entry) = candidate.into_entry(platform) else {
             skipped += 1;
             continue;
@@ -878,7 +895,7 @@ mod tests {
         let plan =
             DiscoveryPlan::from_inputs(IndexPlatform::Windows, true, Vec::new(), env, &known);
         assert!(plan.include_system_sources);
-        assert!(plan.windows_app_paths && plan.windows_store);
+        assert!(plan.windows_app_paths && plan.windows_store && plan.windows_settings);
         assert!(!plan.macos_launch_services);
         let custom_plan = DiscoveryPlan::from_inputs(
             IndexPlatform::Windows,
@@ -888,7 +905,11 @@ mod tests {
             &known,
         );
         assert!(!custom_plan.include_system_sources);
-        assert!(!custom_plan.windows_app_paths && !custom_plan.windows_store);
+        assert!(
+            !custom_plan.windows_app_paths
+                && !custom_plan.windows_store
+                && !custom_plan.windows_settings
+        );
     }
 
     /// Linux 纯规则覆盖 XDG 用户/系统目录、Flatpak 用户/系统导出、Snap 与图标
@@ -1008,7 +1029,12 @@ mod tests {
             env,
             &BTreeMap::new(),
         );
-        assert!(plan.macos_launch_services && !plan.windows_app_paths && !plan.windows_store);
+        assert!(
+            plan.macos_launch_services
+                && !plan.windows_app_paths
+                && !plan.windows_store
+                && !plan.windows_settings
+        );
         assert_eq!(locale_from_vars(&vars(&[("LANG", "C.UTF-8")])), None);
         assert_eq!(
             locale_from_vars(&vars(&[("LANG", "en_US.UTF-8"), ("LC_ALL", "de_DE.UTF-8")]))
@@ -1062,6 +1088,79 @@ mod tests {
             &["--profile".to_owned(), "work".to_owned()]
         );
         assert_ne!(plain.id(), with_args.id());
+    }
+
+    /// 同一设置页即使被重复提供也只保留一个稳定条目；不同白名单页面
+    /// 保持不同稳定 ID，供搜索按通用拼音与去重键展示。
+    #[test]
+    fn merge_candidates_dedups_system_settings_pages() {
+        use crate::windows_settings::WindowsSettingsPage;
+        let make = |page: WindowsSettingsPage| Candidate {
+            title: page.title().to_owned(),
+            source: ApplicationSource::StartMenu,
+            launch: LaunchTarget::WindowsSettings { page },
+            arguments: Vec::new(),
+            working_dir: None,
+            icon: None,
+        };
+        let (merged, skipped) = merge_candidates(
+            IndexPlatform::Windows,
+            vec![
+                make(WindowsSettingsPage::NetworkWifi),
+                make(WindowsSettingsPage::NetworkWifi),
+                make(WindowsSettingsPage::NetworkEthernet),
+            ],
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(merged.len(), 2, "重复页面按稳定 ID 去重，不同页面保留");
+        let titles: Vec<&str> = merged.values().map(|entry| entry.title()).collect();
+        assert!(titles.contains(&"无线网络"));
+        assert!(titles.contains(&"网线网络"));
+        assert!(merged.values().all(|entry| entry.is_windows_settings()));
+    }
+
+    /// 合并阶段在生成稳定 ID 前过滤卸载器、卸载参数与 App Paths 辅助程序，
+    /// 普通应用及其有意义参数仍正常进入索引，过滤项计入 skipped。
+    #[test]
+    fn merge_candidates_filters_uninstallers_and_auxiliary_entries() {
+        let env = TestEnv::new("p07-merge-filter");
+        let app = env.root().join("weixin.exe");
+        let uninstaller = env.root().join("Uninstall.exe");
+        let askpass = env.root().join("claude-ssh-askpass.exe");
+        for path in [&app, &uninstaller, &askpass] {
+            std::fs::write(path, b"placeholder").expect("写测试目标");
+        }
+        let platform = IndexPlatform::current();
+        let candidates = vec![
+            candidate(
+                "微信",
+                ApplicationSource::StartMenu,
+                &app,
+                &["--scene=startmenu"],
+            ),
+            candidate("卸载微信", ApplicationSource::StartMenu, &uninstaller, &[]),
+            candidate(
+                "卸载向日葵",
+                ApplicationSource::StartMenu,
+                &app,
+                &["--mod=uninstall"],
+            ),
+            candidate(
+                "claude-ssh-askpass",
+                ApplicationSource::AppPaths,
+                &askpass,
+                &[],
+            ),
+            candidate("Uninstall Tool", ApplicationSource::StartMenu, &app, &[]),
+        ];
+        let (merged, skipped) = merge_candidates(platform, candidates);
+        assert_eq!(skipped, 3);
+        let titles: Vec<&str> = merged.values().map(|entry| entry.title()).collect();
+        assert!(titles.contains(&"微信"));
+        assert!(titles.contains(&"Uninstall Tool"));
+        assert!(!titles.contains(&"卸载微信"));
+        assert!(!titles.contains(&"卸载向日葵"));
+        assert!(!titles.contains(&"claude-ssh-askpass"));
     }
 
     /// Linux 桌面 ID 覆盖：高优先级目录中的 Hidden/无效条目同样屏蔽低优先级

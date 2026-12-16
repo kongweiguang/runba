@@ -123,8 +123,14 @@ pub(crate) fn load_snapshot(
     if payload.platform != platform || payload.entries.len() > MAX_SNAPSHOT_ENTRIES {
         return Ok(SnapshotLoad::Invalid);
     }
+    let include_system_sources = payload.include_system_sources;
     let mut entries: BTreeMap<String, AppEntry> = BTreeMap::new();
     for entry in payload.entries {
+        // 系统设置入口仅在本机系统发现启用时生成；关闭系统发现后即使收到
+        // 校验和正确的快照也不得恢复，防止持久化数据绕过来源开关。
+        if entry.is_windows_settings() && include_system_sources != Some(true) {
+            return Ok(SnapshotLoad::Invalid);
+        }
         if !entry.validate(platform) || entries.contains_key(entry.id.as_str()) {
             return Ok(SnapshotLoad::Invalid);
         }
@@ -132,7 +138,7 @@ pub(crate) fn load_snapshot(
     }
     Ok(SnapshotLoad::Loaded {
         entries,
-        include_system_sources: payload.include_system_sources,
+        include_system_sources,
     })
 }
 
@@ -217,4 +223,137 @@ pub(crate) fn preserve_corrupt(paths: &StoragePaths) -> Result<Option<PathBuf>, 
     fs::rename(&snapshot, &backup)
         .map_err(|error| IndexError::from_io("preserve-corrupt-snapshot", &error))?;
     Ok(Some(backup))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ApplicationSource, Candidate, LaunchTarget, stable_id};
+    use crate::test_support::TestEnv;
+    use crate::windows_settings::WindowsSettingsPage;
+
+    /// 构造一个合法的内置系统设置条目，供隔离快照读写测试。
+    fn settings_entry(page: WindowsSettingsPage) -> AppEntry {
+        Candidate {
+            title: page.title().to_owned(),
+            source: ApplicationSource::StartMenu,
+            launch: LaunchTarget::WindowsSettings { page },
+            arguments: Vec::new(),
+            working_dir: None,
+            icon: None,
+        }
+        .into_entry(IndexPlatform::Windows)
+        .expect("白名单设置页条目")
+    }
+
+    /// 写入单条快照并回读；测试全部在隔离临时目录，不读取真实用户索引。
+    fn write_single(env: &TestEnv, include_system: bool, entry: AppEntry) {
+        let mut entries = BTreeMap::new();
+        entries.insert(entry.id.as_str().to_owned(), entry);
+        save_snapshot(
+            &env.paths(),
+            IndexPlatform::Windows,
+            include_system,
+            &entries,
+        )
+        .expect("写入隔离快照");
+    }
+
+    /// 合法系统设置快照仅在记录系统发现启用时可恢复；关闭系统来源时即使
+    /// 校验和匹配也必须拒绝，防止把设置入口恢复到自定义/隔离索引。
+    #[test]
+    fn settings_snapshot_requires_system_sources_enabled() {
+        let env = TestEnv::new("p07-settings-snapshot-scope");
+        let entry = settings_entry(WindowsSettingsPage::NetworkWifi);
+        write_single(&env, true, entry.clone());
+        match load_snapshot(&env.paths(), IndexPlatform::Windows).expect("加载快照") {
+            SnapshotLoad::Loaded {
+                entries,
+                include_system_sources,
+            } => {
+                assert_eq!(include_system_sources, Some(true));
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries.values().next().expect("条目").title(), "无线网络");
+            }
+            _ => panic!("合法系统设置快照应可恢复"),
+        }
+
+        write_single(&env, false, entry);
+        assert!(matches!(
+            load_snapshot(&env.paths(), IndexPlatform::Windows).expect("加载快照"),
+            SnapshotLoad::Invalid
+        ));
+    }
+
+    /// 非法系统设置快照必须在语义校验阶段被拒绝：参数注入、工作目录、
+    /// 页面与稳定 ID 不匹配、未知启动类型或未知页面字符串都不得恢复。
+    #[test]
+    fn illegal_settings_snapshots_are_rejected() {
+        let env = TestEnv::new("p07-settings-snapshot-illegal");
+
+        // 参数注入：即使重算稳定 ID 且校验和正确，settings 目标仍禁止参数。
+        let mut injected = settings_entry(WindowsSettingsPage::NetworkWifi);
+        injected.arguments = vec!["--evil=1".to_owned()];
+        injected.id = stable_id(
+            IndexPlatform::Windows,
+            &injected.launch,
+            &injected.arguments,
+        );
+        write_single(&env, true, injected);
+        assert!(matches!(
+            load_snapshot(&env.paths(), IndexPlatform::Windows).expect("加载快照"),
+            SnapshotLoad::Invalid
+        ));
+
+        // 工作目录注入：设置页不允许附带工作目录。
+        let mut bad_dir = settings_entry(WindowsSettingsPage::NetworkWifi);
+        bad_dir.working_dir = Some(PathBuf::from(r"C:\\Windows"));
+        write_single(&env, true, bad_dir);
+        assert!(matches!(
+            load_snapshot(&env.paths(), IndexPlatform::Windows).expect("加载快照"),
+            SnapshotLoad::Invalid
+        ));
+
+        // 来源篡改：系统设置页只允许内置系统入口来源 StartMenu。
+        let mut bad_source = settings_entry(WindowsSettingsPage::NetworkWifi);
+        bad_source.source = ApplicationSource::Store;
+        write_single(&env, true, bad_source);
+        assert!(matches!(
+            load_snapshot(&env.paths(), IndexPlatform::Windows).expect("加载快照"),
+            SnapshotLoad::Invalid
+        ));
+
+        // 页面与稳定 ID 不匹配（用另一个页面 ID 冒充当前页面）。
+        let mut swapped = settings_entry(WindowsSettingsPage::NetworkWifi);
+        swapped.id = stable_id(
+            IndexPlatform::Windows,
+            &LaunchTarget::WindowsSettings {
+                page: WindowsSettingsPage::NetworkEthernet,
+            },
+            &[],
+        );
+        write_single(&env, true, swapped);
+        assert!(matches!(
+            load_snapshot(&env.paths(), IndexPlatform::Windows).expect("加载快照"),
+            SnapshotLoad::Invalid
+        ));
+
+        // 校验和正确的合法快照被改写为任意协议页面/未知启动类型时也必须拒绝。
+        let valid = settings_entry(WindowsSettingsPage::NetworkWifi);
+        write_single(&env, true, valid);
+        let snapshot_path = snapshot_file_path(&env.paths());
+        let original = fs::read_to_string(&snapshot_path).expect("读快照文本");
+        for (from, to) in [
+            ("\"network-wifi\"", "\"arbitrary-protocol\""),
+            ("\"windows-settings\"", "\"windows-store\""),
+        ] {
+            let tampered = original.replace(from, to);
+            assert_ne!(tampered, original);
+            fs::write(&snapshot_path, tampered).expect("写篡改快照");
+            assert!(matches!(
+                load_snapshot(&env.paths(), IndexPlatform::Windows).expect("加载篡改快照"),
+                SnapshotLoad::Invalid
+            ));
+        }
+    }
 }

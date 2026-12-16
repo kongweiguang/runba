@@ -10,15 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, AppContext as _, AsyncApp, Bounds, Entity, Subscription, WindowHandle, point, px, size,
+    App, AppContext as _, AsyncApp, Bounds, Entity, Keystroke, Modifiers, Subscription,
+    WindowHandle, point, px, size,
 };
 use nsh_platform_gpui::Appearance;
 use runba_app_index::{AppIndex, IndexConfig, IndexError, OpenReport};
 use runba_infrastructure::{SqliteConfig, StoragePaths};
 use runba_launcher_view::adapter::{GpuiLauncherDriver, LauncherUiBridge};
 use runba_launcher_view::{
-    LanguageKind, LauncherData, LauncherEvent, LauncherItem, LauncherOptions, LauncherView,
-    SearchOutcome, ThemeKind,
+    LanguageKind, LauncherController, LauncherData, LauncherEvent, LauncherItem, LauncherOptions,
+    LauncherView, SearchOutcome, ThemeKind,
 };
 use runba_nsh_runtime::NshLaunch;
 #[cfg(windows)]
@@ -252,6 +253,18 @@ fn host_event_is_current(event_generation: u64, current_generation: u64) -> bool
     event_generation == current_generation
 }
 
+/// 合并插件中心准备期间到达的查询词：只接受新的显式关键词，不因无关键词请求清掉旧值。
+///
+/// 插件中心后台初始化跨多帧完成；用户在此期间再次主动提交“插件中心搜一搜”时，
+/// 应把最新关键词带入即将创建的窗口，同时保留此前已经排队的非空查询词。
+fn merge_pending_center_query(current: Option<String>, incoming: Option<String>) -> Option<String> {
+    if incoming.is_some() {
+        incoming
+    } else {
+        current
+    }
+}
+
 /// 判断宿主错误条目是否应由运行时接管重试，而不是落入普通应用条目查找。
 fn is_host_open_file_error(item_id: &str) -> bool {
     item_id == HOST_PLUGIN_CENTER_ERROR_ID || item_id == HOST_OPEN_FILE_ERROR_ID
@@ -339,6 +352,9 @@ pub struct LauncherRuntime {
     center_window: Option<CenterWindowState>,
     settings_window: Option<SettingsWindowState>,
     pending_center: bool,
+    /// 窗口准备期间最近一次“插件中心搜一搜”携带的关键词；连续请求时保留最新值，
+    /// 避免后台打开准备尚未完成就丢弃用户本次主动提交的搜索词。
+    pending_center_query: Option<String>,
     pending_settings: bool,
     active_panel: Option<ActivePanel>,
     detached_panel: Option<DetachedPanelState>,
@@ -547,6 +563,7 @@ impl LauncherRuntime {
             center_window: None,
             settings_window: None,
             pending_center: false,
+            pending_center_query: None,
             pending_settings: false,
             active_panel: None,
             detached_panel: None,
@@ -1056,7 +1073,8 @@ impl LauncherRuntime {
     /// 主循环单次 tick：平台泵 → 视图事件 → 后台消息 → 设置端口 → 宿主窗口/面板动作 → 窗口驱动。
     ///
     /// 所有磁盘/网络/插件执行都在共享执行器或独立窗口工作线程中完成；主线程只处理
-    /// GPUI 状态、平台外壳与设置端口应答，确保回调顺序与焦点/窗口状态一致。
+    /// GPUI 状态、平台外壳与设置端口应答；只有隐藏后真实新建窗口才选中旧查询，
+    /// 普通焦点恢复和窗口重定位不改变用户的光标、选区或输入法状态。
     pub async fn tick(&mut self, cx: &mut AsyncApp) -> Result<LauncherTick, String> {
         let tick = next_paste_handoff_tick();
         // 平台热键可能在本 tick 的 poll_events 内直接显示窗口；先捕获显示前的前台目标。
@@ -1174,7 +1192,11 @@ impl LauncherRuntime {
         // 在主线程请求隐藏启动器；本 tick 内绝不确认回执，等待 driver.tick 移除窗口
         // 及后续 tick 的目标/前台复核。
         self.process_paste_handoff_before_driver_tick(tick);
+        let was_hidden = self.driver.window().is_none();
         self.driver.tick(cx).await;
+        if was_hidden && let Some(window) = self.driver.window() {
+            self.select_reopened_query(cx, window);
+        }
         self.process_paste_handoff_after_driver_tick(tick);
         self.try_open_pending_panel(cx);
         self.prune_closed_windows(cx);
@@ -1187,6 +1209,33 @@ impl LauncherRuntime {
         Ok(LauncherTick {
             quit_requested: self.quit_requested,
         })
+    }
+
+    /// 仅在真正隐藏后重新建立窗口时选中原查询，继续输入可直接覆盖。
+    /// 面板、上下文、编辑浮层和 IME 组合均不改动；无剪贴板或系统按键注入。
+    fn select_reopened_query(&self, cx: &mut AsyncApp, window: WindowHandle<LauncherView>) {
+        let should_select = cx.update(|app| {
+            let view = self.view().read(app);
+            should_select_reopened_query(view.controller(), view.panel_active())
+        });
+        if !should_select {
+            return;
+        }
+        let _ = cx.update(|app| {
+            app.update_window(window.into(), |_, window, app| {
+                window.dispatch_keystroke(
+                    Keystroke {
+                        key: "a".to_owned(),
+                        key_char: None,
+                        modifiers: Modifiers {
+                            control: true,
+                            ..Modifiers::default()
+                        },
+                    },
+                    app,
+                );
+            })
+        });
     }
 
     /// 判断当前是否仍有需要 GPUI 图形会话的窗口或待打开窗口。
@@ -1889,6 +1938,7 @@ impl LauncherRuntime {
         self.close_center_window(cx);
         self.close_settings_window(cx);
         self.pending_center = false;
+        self.pending_center_query = None;
         self.pending_settings = false;
         // 旧禁用请求的完成事件按代次丢弃，这里同步清空在途标记，避免恢复后同名插件
         // 无法再次发起禁用。
@@ -2106,10 +2156,13 @@ impl LauncherRuntime {
                     }
                     self.pending_center = false;
                     if self.center_window.is_some() {
+                        self.pending_center_query = None;
                         continue;
                     }
+                    // 取准备期间最新主动提交的关键词；没有新值时沿用事件携带的原关键词。
+                    let effective_query = self.pending_center_query.take().or(query);
                     match self
-                        .open_center_window_with_faults(cx, *initial, query)
+                        .open_center_window_with_faults(cx, *initial, effective_query)
                         .await
                     {
                         Ok(()) => {
@@ -2416,6 +2469,7 @@ impl LauncherRuntime {
             .ok_or_else(|| "共享运行时尚未就绪，暂时无法打开插件中心".to_owned())?;
         let generation = self.host_event_generation;
         self.pending_center = true;
+        self.pending_center_query = query.clone();
         let _ = self.platform.as_shell().hide();
         let host_events = Arc::clone(&self.host_events);
         let wake = Arc::clone(&self.wake_hook);
@@ -2451,11 +2505,15 @@ impl LauncherRuntime {
     /// 创建失败时路径保留并退避重试，不会静默丢失。
     fn request_plugin_center(&mut self, cx: &mut AsyncApp, query: Option<String>) {
         if self.pending_center {
+            // 多帧准备期间重复提交时只保留最新关键词，任务完成后统一带入中心。
+            self.pending_center_query =
+                merge_pending_center_query(self.pending_center_query.take(), query);
             return;
         }
         if let Some(state) = &self.center_window {
             let view = state.view.clone();
             let window = state.window;
+            let _ = self.platform.as_shell().hide();
             cx.update(|app| {
                 let _ = window.update(app, |_root, window, _cx| {
                     window.activate_window();
@@ -4231,6 +4289,15 @@ fn install_panel_view(
     let _ = view.focus_active_input(window, cx);
 }
 
+/// 恢复启动器输入时不干扰插件面板、上下文、浮层或输入法，且不为空查询派发操作。
+fn should_select_reopened_query(controller: &LauncherController, panel_active: bool) -> bool {
+    !panel_active
+        && controller.context().is_none()
+        && !controller.overlay_open()
+        && !controller.is_composing()
+        && !controller.query().is_empty()
+}
+
 /// 排空线程安全事件队列；锁中毒时仍取出已有事件避免窗口卡死。
 fn drain_queue<T>(queue: &Arc<Mutex<VecDeque<T>>>) -> Vec<T> {
     queue
@@ -4389,8 +4456,50 @@ async fn run_session_foreground(
 
 #[cfg(test)]
 mod tests {
-    use super::{LauncherRuntime, host_event_is_current, open_file_retry_delay};
+    use super::{
+        LauncherRuntime, host_event_is_current, merge_pending_center_query, open_file_retry_delay,
+    };
     use std::time::Duration;
+
+    /// 重开后仅普通查询可全选；输入法组合和面板均保留各自输入状态。
+    #[test]
+    fn reopen_query_selection_preserves_input_exceptions() {
+        use runba_launcher_view::LauncherData;
+        use runba_launcher_view::controller::{KeyChord, LauncherController, LauncherOptions};
+        let mut controller =
+            LauncherController::new(LauncherData::default(), LauncherOptions::default());
+        assert!(!super::should_select_reopened_query(&controller, false));
+        controller.set_query_text("微信");
+        assert!(super::should_select_reopened_query(&controller, false));
+        assert!(!super::should_select_reopened_query(&controller, true));
+        assert!(controller.open_brand_menu());
+        assert!(!super::should_select_reopened_query(&controller, false));
+        controller.close_brand_menu();
+        assert!(controller.handle_key(&KeyChord::plain("a").ctrl()));
+        assert_eq!(controller.text_selection(), 0.."微信".len());
+        assert!(controller.ime_replace_text(None, "wx"));
+        assert_eq!(controller.query(), "wx");
+        assert!(controller.ime_replace_and_mark(None, "ni", None));
+        assert!(!super::should_select_reopened_query(&controller, false));
+    }
+
+    /// 插件中心准备期间的新关键词覆盖旧值，无关键词请求不得清掉已携带的查询词。
+    #[test]
+    fn pending_center_query_keeps_latest_keyword() {
+        assert_eq!(
+            merge_pending_center_query(Some("wx".to_owned()), Some("json".to_owned())),
+            Some("json".to_owned())
+        );
+        assert_eq!(
+            merge_pending_center_query(Some("wx".to_owned()), None),
+            Some("wx".to_owned())
+        );
+        assert_eq!(
+            merge_pending_center_query(None, Some("json".to_owned())),
+            Some("json".to_owned())
+        );
+        assert_eq!(merge_pending_center_query(None, None), None);
+    }
 
     /// 打开包失败退避必须按指数增长并有上限，避免共享句柄/窗口创建持续失败时热循环。
     #[test]

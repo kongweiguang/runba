@@ -43,12 +43,16 @@ x11rb = "=0.13.2"
 
 [target.'cfg(windows)'.dev-dependencies]
 # 验收示例用私有桌面隔离真实窗口，不切换、不接触用户当前桌面。
+# P25center 独立验收需要读取真实窗口矩形、显示器工作区与 DPI，并模拟原生拖动坐标。
+raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

@@ -8,7 +8,7 @@
 #![cfg(windows)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use runba_platform::placement::Rect;
@@ -26,6 +26,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, HDESK, SetThreadDesktop,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, IDC_ARROW, LoadCursorW,
     PostMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow, WM_COMMAND, WM_DISPLAYCHANGE,
@@ -33,6 +36,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 同一集成测试进程的多个私有桌面用例仍共享系统会话热键表；串行化热键选择与运行期。
+///
+/// 这样每个用例都能在用户不占用固定键位的情况下选到空闲热键，又不会因为测试彼此
+/// 并行选中同一候选而互相制造伪冲突；锁只约束测试线程，不触碰真实桌面或用户热键。
+static HOTKEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 获取热键测试串行锁；前一个断言失败毒化锁时恢复内部值，保证后续用例仍可独立验证。
+fn lock_hotkey_tests() -> MutexGuard<'static, ()> {
+    HOTKEY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// 生成当前测试进程唯一的标签，隔离 profile 与桌面名。
 fn unique_tag(prefix: &str) -> String {
@@ -123,6 +139,50 @@ fn hidden_config(profile: &str, shortcut: &str) -> SessionConfig {
     config
 }
 
+/// 在私有桌面探测并返回一个当前未被用户或系统占用的 Ctrl+Alt+Shift+F1..F24 测试热键。
+///
+/// 程序通过临时隐藏窗口真实调用 RegisterHotKey 逐个探测：被占用的组合会直接失败，
+/// 不会被抢占；首个成功的空闲组合立即注销后再交由平台会话注册，既保留真实注册与
+/// 冲突验证，也不依赖用户机器上恰巧空闲的固定键位。全部功能键候选都忙时扩展探测
+/// Ctrl+Alt+Shift+A..Z，仍无可用组合才明确报错，不静默跳过测试。
+fn choose_free_test_hotkey() -> String {
+    let probe = create_focus_target();
+    let modifiers = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+    let function_order = [
+        10u8, 11, 12, 9, 8, 7, 6, 5, 4, 3, 2, 1, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    ];
+    let mut candidates: Vec<(String, u32)> = function_order
+        .into_iter()
+        .map(|number| {
+            (
+                format!("Ctrl+Alt+Shift+F{number}"),
+                u32::from(0x70u8 + number - 1),
+            )
+        })
+        .collect();
+    candidates.extend((b'A'..=b'Z').map(|letter| {
+        (
+            format!("Ctrl+Alt+Shift+{}", char::from(letter)),
+            u32::from(letter),
+        )
+    }));
+    for (slot, (label, virtual_key)) in candidates.into_iter().enumerate() {
+        let id = 0x7000 + slot as i32;
+        // 安全：probe 是本测试在私有桌面创建的隐藏窗口；RegisterHotKey 只登记热键。
+        let registered = unsafe { RegisterHotKey(probe, id, modifiers, virtual_key) } != 0;
+        if registered {
+            // 安全：同一隐藏窗口与 ID 由本函数独占，探测成功后立即释放避免占用系统热键。
+            let _ = unsafe { UnregisterHotKey(probe, id) };
+            // 安全：probe 由本函数创建并在返回前销毁，避免残留隐藏窗口。
+            let _ = unsafe { DestroyWindow(probe) };
+            return label;
+        }
+    }
+    // 安全：候选全部被占用时也销毁探测窗口再报错，避免窗口句柄泄漏。
+    let _ = unsafe { DestroyWindow(probe) };
+    panic!("没有可用的空闲测试热键候选（Ctrl+Alt+Shift+F1..F24 / A..Z）");
+}
+
 /// 投递窗口消息后循环泵事件直到条件满足或超时，仅驱动本测试私有桌面里的会话。
 fn pump_until<F>(runtime: &mut PlatformRuntime, timeout: Duration, mut predicate: F)
 where
@@ -173,18 +233,19 @@ fn assert_rect_inside_work_area(rect: Rect, status: &SessionStatus) {
 /// 验证真实注册/切换/托盘消息/退出清理，并在退出后可重新注册相同 profile 与热键。
 #[test]
 fn runtime_registers_hotkey_toggles_and_cleans_up() {
+    let _hotkey_guard = lock_hotkey_tests();
     let desktop = PrivateDesktop::new(&unique_tag("lifecycle"));
     desktop.run(|| {
         let profile = unique_tag("profile-lifecycle");
-        let shortcut = "Ctrl+Alt+Shift+F9";
-        let config = hidden_config(&profile, shortcut);
+        let shortcut = choose_free_test_hotkey();
+        let config = hidden_config(&profile, &shortcut);
         let mut runtime = PlatformRuntime::start(config.clone(), Box::new(NativeShellUi::new()))
             .expect("启动会话失败");
         let status = runtime.status();
         assert!(status.running);
         assert!(!status.visible);
         assert_eq!(status.shortcut.state, HotkeyState::Active);
-        assert_eq!(status.shortcut.active.as_deref(), Some(shortcut));
+        assert_eq!(status.shortcut.active.as_deref(), Some(shortcut.as_str()));
         assert!(
             status
                 .fallback_entries
@@ -300,13 +361,14 @@ fn runtime_registers_hotkey_toggles_and_cleans_up() {
 /// 验证热键冲突提示、备用入口、改键事务性（失败保留旧键）及退出释放可再次注册。
 #[test]
 fn hotkey_conflict_reports_fallback_and_rebind_is_transactional() {
+    let _hotkey_guard = lock_hotkey_tests();
     let desktop = PrivateDesktop::new(&unique_tag("conflict"));
     desktop.run(|| {
-        let shortcut = "Ctrl+Alt+Shift+F10";
+        let shortcut = choose_free_test_hotkey();
         let profile_a = unique_tag("profile-a");
         let profile_b = unique_tag("profile-b");
         let mut runtime_a = PlatformRuntime::start(
-            hidden_config(&profile_a, shortcut),
+            hidden_config(&profile_a, &shortcut),
             Box::new(NativeShellUi::new()),
         )
         .expect("启动 A 失败");
@@ -314,7 +376,7 @@ fn hotkey_conflict_reports_fallback_and_rebind_is_transactional() {
 
         // 第二个 profile 在私有桌面注册同一组合必须被系统判定为冲突，而不是误报成功。
         let mut runtime_b = PlatformRuntime::start(
-            hidden_config(&profile_b, shortcut),
+            hidden_config(&profile_b, &shortcut),
             Box::new(NativeShellUi::new()),
         )
         .expect("冲突时 B 仍应启动并保留备用入口");
@@ -352,7 +414,7 @@ fn hotkey_conflict_reports_fallback_and_rebind_is_transactional() {
 
         // 改回 A 占用的快捷键失败且不破坏冲突状态；改用候选成功。
         let error = runtime_b
-            .rebind_shortcut(shortcut)
+            .rebind_shortcut(&shortcut)
             .expect_err("占用中的快捷键不能改绑成功");
         assert!(error.contains("占用") || error.contains("1409"), "{error}");
         assert_eq!(runtime_b.status().shortcut.state, HotkeyState::Conflict);
@@ -381,7 +443,7 @@ fn hotkey_conflict_reports_fallback_and_rebind_is_transactional() {
 
         // 已是激活态时改绑到冲突组合必须失败并继续保留原快捷键。
         let error = runtime_b
-            .rebind_shortcut(shortcut)
+            .rebind_shortcut(&shortcut)
             .expect_err("激活态改绑到冲突组合应失败");
         assert!(
             error.contains("占用") || error.contains("1409") || error.contains("继续保留"),
@@ -409,7 +471,7 @@ fn hotkey_conflict_reports_fallback_and_rebind_is_transactional() {
         // 退出后原快捷键和候选快捷键都应释放，可被新 profile 真实注册。
         let profile_c = unique_tag("profile-c");
         let mut runtime_c = PlatformRuntime::start(
-            hidden_config(&profile_c, shortcut),
+            hidden_config(&profile_c, &shortcut),
             Box::new(NativeShellUi::new()),
         )
         .expect("A 退出后原快捷键应可重新注册");
@@ -487,19 +549,20 @@ impl LauncherUi for RecordingUi {
 /// P09 协调接口应收到托盘不可用和热键冲突通知，并可通过 `poll` 非阻塞消费 IPC/信号。
 #[test]
 fn launcher_ui_receives_conflict_notice_and_poll_does_not_dispatch_messages() {
+    let _hotkey_guard = lock_hotkey_tests();
     let desktop = PrivateDesktop::new(&unique_tag("notice"));
     desktop.run(|| {
-        let shortcut = "Ctrl+Alt+Shift+F11";
+        let shortcut = choose_free_test_hotkey();
         let profile_a = unique_tag("notice-a");
         let mut runtime_a = PlatformRuntime::start(
-            hidden_config(&profile_a, shortcut),
+            hidden_config(&profile_a, &shortcut),
             Box::new(NativeShellUi::new()),
         )
         .expect("启动通知测试 A 失败");
         let profile_b = unique_tag("notice-b");
         let notices = Arc::new(Mutex::new(Vec::new()));
         let mut runtime_b = PlatformRuntime::start(
-            hidden_config(&profile_b, shortcut),
+            hidden_config(&profile_b, &shortcut),
             Box::new(RecordingUi::new(notices.clone())),
         )
         .expect("启动通知测试 B 失败");
@@ -515,7 +578,7 @@ fn launcher_ui_receives_conflict_notice_and_poll_does_not_dispatch_messages() {
                     suggestions,
                     fallback_entries,
                     ..
-                } if requested == shortcut
+                } if requested == &shortcut
                     && !suggestions.is_empty()
                     && fallback_entries.iter().any(|item| item == "runba toggle")
             )),
@@ -597,6 +660,7 @@ fn create_focus_target() -> HWND {
 /// 尝试与系统返回原因，不把未恢复伪报成成功。
 #[test]
 fn hide_restores_previous_foreground_when_platform_allows() {
+    let _hotkey_guard = lock_hotkey_tests();
     let desktop = PrivateDesktop::new(&unique_tag("focus"));
     desktop.run(|| {
         let target = create_focus_target();
@@ -609,7 +673,8 @@ fn hide_restores_previous_foreground_when_platform_allows() {
         let foreground_available = initial_foreground == target;
 
         let profile = unique_tag("profile-focus");
-        let config = hidden_config(&profile, "Ctrl+Alt+Shift+F8");
+        let shortcut = choose_free_test_hotkey();
+        let config = hidden_config(&profile, &shortcut);
         let mut runtime = PlatformRuntime::start(config, Box::new(NativeShellUi::new()))
             .expect("启动焦点测试失败");
         let shown = runtime.show().expect("显示失败");
@@ -675,10 +740,11 @@ fn send_request_while_pumping(
 /// 首次启动和已有实例 IPC 均原样转交含空格中文的 `.runba` 路径，并拒绝错误后缀/失效文件。
 #[test]
 fn ipc_open_file_forwards_unicode_path_and_rejects_invalid_paths() {
+    let _hotkey_guard = lock_hotkey_tests();
     let desktop = PrivateDesktop::new(&unique_tag("open-file"));
     desktop.run(|| {
         let profile = unique_tag("profile-open-file");
-        let shortcut = "Ctrl+Alt+Shift+F7";
+        let shortcut = choose_free_test_hotkey();
         let dir = std::env::temp_dir().join(unique_tag("runba-open-file-test"));
         std::fs::create_dir_all(&dir).expect("创建打开文件测试目录");
         let first = dir.join("插件 包 一.runba");
@@ -690,7 +756,7 @@ fn ipc_open_file_forwards_unicode_path_and_rejects_invalid_paths() {
         std::fs::write(&invalid, b"zip").expect("写入错误后缀测试文件");
 
         let mut runtime = PlatformRuntime::start_with_open_file(
-            hidden_config(&profile, shortcut),
+            hidden_config(&profile, &shortcut),
             Box::new(NativeShellUi::new()),
             Some(first.clone()),
         )
@@ -732,14 +798,16 @@ fn ipc_open_file_forwards_unicode_path_and_rejects_invalid_paths() {
 /// 首次启动前校验失效路径，拒绝时不创建平台会话或占用互斥量。
 #[test]
 fn start_with_open_file_rejects_stale_path_before_lock() {
+    let _hotkey_guard = lock_hotkey_tests();
     let desktop = PrivateDesktop::new(&unique_tag("open-file-stale"));
     desktop.run(|| {
         let profile = unique_tag("profile-open-stale");
+        let shortcut = choose_free_test_hotkey();
         let dir = std::env::temp_dir().join(unique_tag("runba-open-stale"));
         std::fs::create_dir_all(&dir).expect("创建失效路径测试目录");
         let missing = dir.join("不存在.runba");
         let error = PlatformRuntime::start_with_open_file(
-            hidden_config(&profile, "Ctrl+Alt+Shift+F6"),
+            hidden_config(&profile, &shortcut),
             Box::new(NativeShellUi::new()),
             Some(missing),
         )
@@ -751,7 +819,7 @@ fn start_with_open_file_rejects_stale_path_before_lock() {
         );
         // 拒绝发生在获取单实例前，随后普通启动仍可成功。
         let mut runtime = PlatformRuntime::start(
-            hidden_config(&profile, "Ctrl+Alt+Shift+F6"),
+            hidden_config(&profile, &shortcut),
             Box::new(NativeShellUi::new()),
         )
         .expect("拒绝失效路径后应能正常启动");

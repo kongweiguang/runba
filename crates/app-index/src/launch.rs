@@ -6,6 +6,7 @@ use runba_contracts::AppId;
 
 use crate::error::{IndexError, IndexErrorKind};
 use crate::model::{AppEntry, LaunchTarget, is_valid_argument, validate_launch_arguments};
+use crate::windows_settings::WindowsSettingsPage;
 
 /// 启动或定位请求已成功交给操作系统后的回执。返回 PID 只用于诊断和测试，
 /// 不等待应用退出；宿主不把“进程创建成功”当应用业务已完成。
@@ -36,6 +37,16 @@ pub(crate) fn spawn_child(entry: &AppEntry, extra_args: &[String]) -> Result<Chi
         return Err(IndexError::invalid_input(
             "launch-app",
             "附加启动参数必须是非空、无控制字符且不超过 512 字符的文本",
+        ));
+    }
+    // 系统设置页只允许封闭白名单页面与固定 explorer 激活方式；额外参数
+    // 一律在创建子进程前拒绝，避免借 explorer.exe 注入任意协议或命令行。
+    if matches!(entry.launch, LaunchTarget::WindowsSettings { .. })
+        && (!extra_args.is_empty() || !entry.arguments.is_empty())
+    {
+        return Err(IndexError::invalid_input(
+            "launch-app",
+            "系统设置入口不接受附加启动参数",
         ));
     }
     let mut arguments = entry.arguments.clone();
@@ -87,6 +98,26 @@ pub(crate) fn spawn_child(entry: &AppEntry, extra_args: &[String]) -> Result<Chi
             command.arg(format!("shell:AppsFolder\\{app_user_model_id}"));
             command
         }
+        LaunchTarget::WindowsSettings { page } => {
+            #[cfg(windows)]
+            {
+                // 沿用 WindowsStore 的 explorer.exe 激活方式，参数只能是枚举
+                // 固定的 ms-settings 页面 URI，不接受外部拼接或附加参数。
+                let (program, uri) = windows_settings_launch_target(*page);
+                let mut command = Command::new(program);
+                command.arg(uri);
+                command
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = page;
+                return Err(IndexError::new(
+                    IndexErrorKind::TargetUnavailable,
+                    "launch-app",
+                    "系统设置入口仅在 Windows 可用",
+                ));
+            }
+        }
     };
     command
         .stdin(Stdio::null())
@@ -117,6 +148,14 @@ fn spawn_error(operation: &'static str, error: &std::io::Error) -> IndexError {
             "无法启动目标程序，请确认应用仍可用后重新扫描",
         )
     }
+}
+
+/// 系统设置页的最终激活目标：统一返回 `explorer.exe` 与枚举内固定 URI，
+/// 测试直接核对这对参数即可验证最终目标而不启动真实系统设置界面。
+pub(crate) fn windows_settings_launch_target(
+    page: WindowsSettingsPage,
+) -> (&'static str, &'static str) {
+    ("explorer.exe", page.uri())
 }
 
 /// 把已创建子进程交给后台回收线程，避免 Unix 上应用退出后留下僵尸进程；
@@ -160,7 +199,7 @@ pub(crate) fn reveal_entry(entry: &AppEntry) -> Result<LaunchOutcome, IndexError
             }
             path
         }
-        LaunchTarget::WindowsStore { .. } => {
+        LaunchTarget::WindowsStore { .. } | LaunchTarget::WindowsSettings { .. } => {
             return Err(IndexError::new(
                 IndexErrorKind::RevealUnsupported,
                 "reveal-app",
@@ -267,6 +306,50 @@ mod tests {
         let error = spawn_child(&entry, &[]).expect_err("缺失目标应返回不可用");
         assert_eq!(error.kind(), IndexErrorKind::TargetUnavailable);
         assert!(!error.to_string().contains("tool.exe"));
+    }
+
+    /// 系统设置页最终目标只由封闭白名单枚举决定，统一为 explorer.exe + 固定
+    /// ms-settings URI；条目不带参数、不接受附加参数、不可定位，且有纯函数
+    /// 目标校验，不需要启动真实系统设置界面。
+    #[test]
+    fn settings_pages_have_closed_final_target_and_reject_extra_arguments() {
+        for &page in WindowsSettingsPage::ALL {
+            let (program, uri) = windows_settings_launch_target(page);
+            assert_eq!(program, "explorer.exe");
+            assert_eq!(uri, page.uri());
+            assert!(uri.starts_with("ms-settings:"));
+            let entry = Candidate {
+                title: page.title().to_owned(),
+                source: ApplicationSource::StartMenu,
+                launch: LaunchTarget::WindowsSettings { page },
+                arguments: Vec::new(),
+                working_dir: None,
+                icon: None,
+            }
+            .into_entry(IndexPlatform::Windows)
+            .expect("系统设置白名单条目应可构造");
+            assert!(entry.launch_action().arguments.is_none());
+            assert_eq!(entry.target_path(), None);
+            assert_eq!(
+                reveal_entry(&entry).expect_err("设置页不可定位").kind(),
+                IndexErrorKind::RevealUnsupported
+            );
+            let error = spawn_child(&entry, &["--evil=1".to_owned()])
+                .expect_err("附加参数必须在启动前拒绝");
+            assert_eq!(error.kind(), IndexErrorKind::InvalidInput);
+            assert!(!error.to_string().contains("ms-settings"));
+            let extra_entry = {
+                let mut entry = entry;
+                entry.arguments = vec!["--evil=1".to_owned()];
+                entry
+            };
+            assert_eq!(
+                spawn_child(&extra_entry, &[])
+                    .expect_err("条目自带参数也必须拒绝")
+                    .kind(),
+                IndexErrorKind::InvalidInput
+            );
+        }
     }
 
     /// Store 应用没有本地可定位路径，定位操作明确返回不支持而不是

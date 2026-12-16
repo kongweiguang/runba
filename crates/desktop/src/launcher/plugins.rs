@@ -31,7 +31,7 @@ use runba_plugin_center::{MarketConfig, PluginCenterBackend};
 use runba_plugin_host::{
     ClipboardBackend, ClipboardFile, ClipboardHistoryContent, ClipboardHistoryImage,
     CommandRequest, HostAccessContext, PluginHostConfig, PluginHostEngine, RoutedCommand,
-    UnsupportedClipboardBackend,
+    UnsupportedClipboardBackend, build_v1_request,
 };
 use runba_plugin_manager::{ManagerConfig, RegisteredCommand};
 use runba_script_runtime::{HostCallContext, HostCallError, HostCallHandler};
@@ -44,8 +44,8 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 
 use super::integration::{
-    HostAction, InstantCallback, PluginCallCallback, PluginCallResult, PluginCommand,
-    PluginIntegration,
+    HostAction, InstantCallback, InstantInput, PluginCallCallback, PluginCallResult, PluginCommand,
+    PluginIntegration, select_context_kind,
 };
 use super::native_services::history::{PasteHandoff, PasteHandoffController, PasteHandoffQueue};
 use super::native_services::{
@@ -894,7 +894,7 @@ impl LivePlugins {
             .map(|command| Self::build_plugin_command(&command))
     }
 
-    /// 在当前查询上异步执行所有适配的即时命令；完成回调携带查询代次，迟到结果由后端丢弃。
+    /// 仅向声明能力匹配的首个即时命令提交结构化输入；代次和取消令牌隔离迟到结果。
     fn spawn_instant(&self, query: String, generation: u64, done: InstantCallback) {
         let Some(handle) = self.handle() else {
             done(generation, None);
@@ -2266,49 +2266,6 @@ fn text_context(kind: ContextKind, text: &str) -> Result<Context, String> {
     })
 }
 
-/// 根据命令 accepts 与输入文本选择最合适的上下文种类；只返回契约可表达的简要类型。
-fn select_context_kind(accepts: &[ContextKind], query: &str) -> Option<ContextKind> {
-    let is_json = query.starts_with('{') || query.starts_with('[');
-    let json_valid = is_json && serde_json::from_str::<serde_json::Value>(query).is_ok();
-    let url_valid = query.starts_with("http://") || query.starts_with("https://");
-    let color_valid = query.starts_with('#')
-        && matches!(query.len(), 7 | 9)
-        && query[1..].chars().all(|ch| ch.is_ascii_hexdigit());
-    let number_valid = !query.is_empty()
-        && query
-            .chars()
-            .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-')
-        && query.chars().any(|ch| ch.is_ascii_digit());
-    let expression_valid =
-        !query.contains('\n') && !query.chars().any(char::is_control) && query.len() <= 4096;
-    let has = |kind: ContextKind| accepts.contains(&kind);
-    if json_valid && has(ContextKind::Json) {
-        return Some(ContextKind::Json);
-    }
-    if url_valid && has(ContextKind::Url) {
-        return Some(ContextKind::Url);
-    }
-    if color_valid && has(ContextKind::Color) {
-        return Some(ContextKind::Color);
-    }
-    if number_valid && has(ContextKind::Number) {
-        return Some(ContextKind::Number);
-    }
-    if has(ContextKind::Text) {
-        return Some(ContextKind::Text);
-    }
-    if expression_valid && has(ContextKind::Expression) {
-        return Some(ContextKind::Expression);
-    }
-    if json_valid && has(ContextKind::Json) {
-        return Some(ContextKind::Json);
-    }
-    if has(ContextKind::Empty) {
-        return Some(ContextKind::Empty);
-    }
-    None
-}
-
 /// 为插件条目挑选已注册的内置图标名；未知插件回退中性文件图标。
 fn plugin_icon_name(plugin_id: &str) -> String {
     let lower = plugin_id.to_ascii_lowercase();
@@ -2532,7 +2489,8 @@ fn execute_script_command(
     }
 }
 
-/// 依次尝试活动即时命令；只接受清单声明为 instant 且 accepts 适配查询的命令。
+/// 以优先级、插件 ID、命令 ID 确定唯一候选。只在该版本的有效授权下执行一次，
+/// 即使失败也不向其余候选发送正文。即时预览只读脚本返回值，不执行声明式动作。
 fn compute_instant(
     engine: &PluginHostEngine,
     resources: &Arc<ExplicitResources>,
@@ -2542,62 +2500,62 @@ fn compute_instant(
     query: &str,
     cancel: &CancelToken,
 ) -> Option<InstantResult> {
-    for command in commands {
-        if cancel.is_cancelled() {
-            return None;
-        }
-        if command.mode != CommandMode::Instant {
-            continue;
-        }
-        let Some(kind) = select_context_kind(&command.accepts, query) else {
-            continue;
-        };
-        let context = match kind {
-            ContextKind::Url => Context {
-                kind: ContextKind::Url,
-                handle: None,
-                handles: None,
-                text: None,
-                url: Some(HttpUrl(query.to_owned())),
-            },
-            ContextKind::Empty => continue,
-            kind => match text_context(kind, query) {
-                Ok(context) => context,
-                Err(_) => continue,
-            },
-        };
-        let mut request = CommandRequest::new(&command.plugin_id, &command.command_id, context);
-        request.timeout_ms = Some(3_000);
-        let host_calls = TrackedHostCalls::new(engine, resources, clipboard, interaction, cancel);
-        let _scope = InvocationScope::enter(vec![command.plugin_id.clone()]);
-        let Ok(RoutedCommand::Script { outcome, .. }) =
-            engine.route_command(&request, &host_calls, cancel)
-        else {
-            continue;
-        };
-        if outcome.response.status != ResponseStatus::Ok {
-            continue;
-        }
-        let Some(output) = outcome.response.output.as_ref() else {
-            continue;
-        };
-        let Some(result) = output_display_text(output) else {
-            continue;
-        };
-        let open = engine
-            .manager()
-            .active_commands()
-            .into_iter()
-            .find(|item| item.plugin_id == command.plugin_id && item.mode == CommandMode::View)
-            .map(|item| LivePlugins::build_plugin_command(&item).item)
-            .unwrap_or_else(|| LivePlugins::build_plugin_command(command).item);
-        return Some(InstantResult {
-            expression: query.to_owned(),
-            result,
-            open,
-        });
+    if cancel.is_cancelled() {
+        return None;
     }
-    None
+    let input = InstantInput::classify(query)?;
+    let (_, command) = commands
+        .iter()
+        .filter_map(|command| {
+            input
+                .match_priority(
+                    command.mode,
+                    command.accepts.iter().map(|kind| kind.as_str()),
+                    &command.keywords,
+                )
+                .map(|priority| (priority, command))
+        })
+        .min_by_key(|(priority, command)| (*priority, &command.plugin_id, &command.command_id))?;
+    // 只解析一次 P11 活动描述符，v1 请求和 P12 执行绑定同一授权代次，避免核验后换版。
+    let descriptor = engine.resolve_descriptor(&command.plugin_id).ok()?;
+    let authorization = &descriptor.authorization;
+    if !authorization.effective
+        || authorization.plugin_version != command.plugin_version
+        || command
+            .permissions
+            .iter()
+            .any(|permission| !authorization.has_permission(permission))
+        || cancel.is_cancelled()
+    {
+        return None;
+    }
+    let context = text_context(input.kind, query).ok()?;
+    let request = CommandRequest::new(&command.plugin_id, &command.command_id, context)
+        .with_timeout_ms(3_000);
+    let request = build_v1_request(&descriptor, &request).ok()?;
+    let host_calls = TrackedHostCalls::new(engine, resources, clipboard, interaction, cancel);
+    let _scope = InvocationScope::enter(vec![command.plugin_id.clone()]);
+    let outcome = engine
+        .script_runtime()
+        .execute(&descriptor, &request, &host_calls, cancel)
+        .ok()?;
+    if outcome.response.status != ResponseStatus::Ok {
+        return None;
+    }
+    let output = outcome.response.output.as_ref()?;
+    let result = output_display_text(output)?;
+    let open = engine
+        .manager()
+        .active_commands()
+        .into_iter()
+        .find(|item| item.plugin_id == command.plugin_id && item.mode == CommandMode::View)
+        .map(|item| LivePlugins::build_plugin_command(&item).item)
+        .unwrap_or_else(|| LivePlugins::build_plugin_command(command).item);
+    Some(InstantResult {
+        expression: query.to_owned(),
+        result,
+        open,
+    })
 }
 
 /// 提取即时结果行的可展示文本；items 输出取首行标题与可选副标题。
@@ -3320,5 +3278,358 @@ mod action_tests {
         assert!(take_host_ui_updates().is_empty());
         clear_host_ui_updates();
         clear_shortcut_setup_requests();
+    }
+
+    /// 在隔离宿主安装可升级、可撤权的最小脚本包。脚本只返回标记，不访问真实系统能力。
+    fn install_instant_fixture(
+        engine: &PluginHostEngine,
+        root: &std::path::Path,
+        name: &str,
+        version: &str,
+        accepts: &[&str],
+        keywords: &[&str],
+        output: &str,
+    ) {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let id = format!("dev.runba.p25match.{name}");
+        let manifest = serde_json::json!({
+            "schemaVersion": 1, "id": id, "name": name, "version": version,
+            "description": "isolated instant fixture", "author": "Runba Test", "license": "MIT",
+            "apiVersion": 1, "minHostVersion": "1.0.0", "platforms": ["windows", "macos", "linux"],
+            "runtime": "script", "entry": "dist/main.js",
+            "commands": [{"id": "run", "title": name, "keywords": keywords,
+                          "accepts": accepts, "mode": "instant", "permissions": ["storage"]}],
+            "permissions": ["storage"]
+        });
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("plugin.json", options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.start_file("dist/main.js", options).unwrap();
+        let script = if output == "FAIL" {
+            "globalThis.runbaMain = async function () { throw new Error('isolated fixture'); };"
+                .to_owned()
+        } else {
+            format!(
+                "globalThis.runbaMain = async function (request) {{ return {{ kind: 'text', text: '{output}' }}; }};"
+            )
+        };
+        zip.write_all(script.as_bytes()).unwrap();
+        zip.start_file("README.md", options).unwrap();
+        zip.write_all(b"# isolated fixture\n").unwrap();
+        let package = root.join(format!("{name}-{version}.runba"));
+        std::fs::write(&package, zip.finish().unwrap().into_inner()).unwrap();
+        let preflight = engine.preflight(&package).unwrap();
+        engine
+            .confirm(&preflight.preflight_id, preflight.required_approval)
+            .unwrap();
+    }
+
+    /// 即便预筛时命令有效，分发前也须拒绝已撤权、禁用或升级前的候选，不能创建脚本实例。
+    #[test]
+    fn instant_dispatch_rechecks_permissions_and_active_version() {
+        let mut workspace = runba_infrastructure::IsolatedWorkspace::create("match7-auth").unwrap();
+        let engine = PluginHostEngine::open_isolated(workspace.root().join("host")).unwrap();
+        let id = "dev.runba.p25match.auth";
+        let install = |version| {
+            install_instant_fixture(
+                &engine,
+                workspace.root(),
+                "auth",
+                version,
+                &["text", "url"],
+                &["url"],
+                "ALLOWED",
+            )
+        };
+        let clipboard: Arc<dyn ClipboardBackend> = Arc::new(UnsupportedClipboardBackend);
+        let resources = Arc::new(ExplicitResources::new());
+        let interaction = Arc::new(InteractionDispatchQueue::new());
+        let run = |commands: &[RegisteredCommand]| {
+            compute_instant(
+                &engine,
+                &resources,
+                &clipboard,
+                &interaction,
+                commands,
+                "%E4%BD%A0",
+                &CancelToken::new(),
+            )
+        };
+        install("1.0.0");
+        let original = engine.manager().active_commands();
+        assert_eq!(original.len(), 1);
+        assert_eq!(run(&original).unwrap().result, "ALLOWED");
+        assert_eq!(engine.script_runtime().reclaim_idle().unwrap(), 1);
+
+        let revoked = engine.manager().revoke_permission(id, "storage").unwrap();
+        assert!(revoked.effective && !revoked.has_permission("storage"));
+        assert!(run(&original).is_none());
+        assert_eq!(engine.script_runtime().worker_count(), 0);
+        engine.manager().grant_permission(id, "storage").unwrap();
+        install("2.0.0");
+        let current = engine.manager().active_commands();
+        assert_eq!(current[0].plugin_version, "2.0.0");
+        assert!(run(&original).is_none());
+        assert_eq!(engine.script_runtime().worker_count(), 0);
+        assert_eq!(run(&current).unwrap().result, "ALLOWED");
+        assert_eq!(engine.script_runtime().reclaim_idle().unwrap(), 1);
+
+        engine.manager().disable_plugin(id).unwrap();
+        assert!(!engine.manager().authorization(id).unwrap().effective);
+        assert!(run(&current).is_none());
+        assert_eq!(engine.script_runtime().worker_count(), 0);
+        drop(engine);
+        workspace.cleanup().unwrap();
+    }
+
+    /// 宿主逐次分配实例，逐次核对唯一接收方和进程回收。颠倒快照顺序也不能改变同分路由。
+    #[test]
+    fn real_instant_plugins_only_receive_declared_structured_inputs() {
+        let mut workspace =
+            runba_infrastructure::IsolatedWorkspace::create("p25match-instant-real").unwrap();
+        let engine = PluginHostEngine::open_isolated(workspace.root().join("host")).unwrap();
+        for (name, accepts, keywords, output) in [
+            ("generic", vec!["text"], vec!["hash"], "GENERIC"),
+            (
+                "encoder",
+                vec!["text", "url"],
+                vec!["base64", "url", "unicode", "hex"],
+                "ENCODED",
+            ),
+            ("clock", vec!["number", "text"], vec!["timestamp"], "TIME"),
+            ("zfail", vec!["text"], vec!["base64"], "FAIL"),
+            ("zfallback", vec!["text"], vec!["base64"], "FALLBACK"),
+            (
+                "calculator",
+                vec!["expression", "number"],
+                vec!["calc"],
+                "CALCULATED",
+            ),
+        ] {
+            install_instant_fixture(
+                &engine,
+                workspace.root(),
+                name,
+                "1.0.0",
+                &accepts,
+                &keywords,
+                output,
+            );
+        }
+        let commands = engine.manager().active_commands();
+        let resources = Arc::new(ExplicitResources::new());
+        let clipboard: Arc<dyn ClipboardBackend> = Arc::new(UnsupportedClipboardBackend);
+        let interaction = Arc::new(InteractionDispatchQueue::new());
+        let run = |query: &str| {
+            compute_instant(
+                &engine,
+                &resources,
+                &clipboard,
+                &interaction,
+                &commands,
+                query,
+                &CancelToken::new(),
+            )
+        };
+        for query in [
+            "wx",
+            "weixin",
+            "微信电脑版",
+            "notepad",
+            "微信 电脑版",
+            "https://example.test/path?token=private%20value",
+            "https://example.test/private%20note",
+            "http://example.test/a%20b?secret=test&token=private",
+            "file:///C:/private%20folder/info?secret=test",
+            "HTTPS://example.test/?token=private%20value",
+            r#"{"secret":"\u4f60"}"#,
+            "private note %41",
+        ] {
+            assert!(run(query).is_none());
+            assert_eq!(engine.script_runtime().worker_count(), 0);
+        }
+        for (query, target, expected) in [
+            ("SGVsbG8=", "encoder", "ENCODED"),
+            ("%E4%BD%A0%E5%A5%BD", "encoder", "ENCODED"),
+            (r"\u4f60\u597d", "encoder", "ENCODED"),
+            ("48656c6c6f", "encoder", "ENCODED"),
+            ("123*456", "calculator", "CALCULATED"),
+            ("1700000000", "clock", "TIME"),
+            ("1700000000000", "clock", "TIME"),
+        ] {
+            let instant = run(query).expect("有效输入应有即时结果");
+            assert_eq!(instant.result, expected);
+            assert_eq!(instant.expression, query);
+            let plugin = format!("dev.runba.p25match.{target}");
+            assert_eq!(instant.open.id, format!("plugin:{plugin}:run"));
+            assert_eq!(engine.script_runtime().worker_pids(&plugin).len(), 1);
+            assert_eq!(engine.script_runtime().worker_count(), 1);
+            assert_eq!(engine.script_runtime().reclaim_idle().unwrap(), 1);
+        }
+        let mut reversed = commands.clone();
+        reversed.reverse();
+        let selected = compute_instant(
+            &engine,
+            &resources,
+            &clipboard,
+            &interaction,
+            &reversed,
+            "SGVsbG8=",
+            &CancelToken::new(),
+        )
+        .expect("候选遍历顺序不应改变同分路由");
+        assert_eq!(selected.open.id, "plugin:dev.runba.p25match.encoder:run");
+        assert_eq!(engine.script_runtime().reclaim_idle().unwrap(), 1);
+        let fail_first: Vec<_> = ["dev.runba.p25match.zfail", "dev.runba.p25match.zfallback"]
+            .iter()
+            .map(|id| {
+                commands
+                    .iter()
+                    .find(|command| command.plugin_id == *id)
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        assert!(
+            compute_instant(
+                &engine,
+                &resources,
+                &clipboard,
+                &interaction,
+                &fail_first,
+                "SGVsbG8=",
+                &CancelToken::new()
+            )
+            .is_none(),
+            "失败后不得把内容交给下一个即时插件"
+        );
+        assert!(
+            engine
+                .script_runtime()
+                .worker_pids("dev.runba.p25match.zfallback")
+                .is_empty()
+        );
+        drop(engine);
+        workspace.cleanup().unwrap();
+    }
+
+    /// 真实 `.runba` 安装包经 P11 管理器加载后，LivePlugins 只暴露活动命令元数据，
+    /// 选中查询动作时才按 accepts 生成文本上下文；禁用后命令与上下文匹配立即消失。
+    #[test]
+    fn real_installed_plugin_exposes_metadata_and_adapts_selected_text() {
+        use std::io::{Cursor, Write};
+
+        use runba_infrastructure::IsolatedWorkspace;
+        use serde_json::json;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        const PLUGIN_ID: &str = "dev.runba.p25match.qrcode";
+        let mut workspace = IsolatedWorkspace::create("p25match-real-plugin").expect("隔离工作区");
+        let engine = PluginHostEngine::open_isolated(workspace.root().join("host"))
+            .expect("打开真实隔离插件宿主");
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": PLUGIN_ID,
+            "name": "P25match 二维码插件",
+            "version": "1.0.0",
+            "description": "P25match 真实匹配动作夹具",
+            "author": "Runba Test",
+            "license": "MIT",
+            "apiVersion": 1,
+            "minHostVersion": "1.0.0",
+            "platforms": ["windows", "macos", "linux"],
+            "runtime": "action",
+            "commands": [{
+                "id": "generate",
+                "title": "生成二维码",
+                "description": "按文本或网址生成二维码",
+                "keywords": ["qrcode", "二维码", "生成"],
+                "accepts": ["empty", "text", "url"],
+                "mode": "action",
+                "actions": [{ "kind": "copy-text", "text": "generated" }]
+            }],
+            "permissions": []
+        });
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("plugin.json", options).expect("写入清单");
+        writer
+            .write_all(&serde_json::to_vec(&manifest).expect("编码清单"))
+            .expect("写入清单内容");
+        writer.start_file("README.md", options).expect("写入说明");
+        writer
+            .write_all(b"# P25match fixture\n")
+            .expect("写入说明内容");
+        let package = workspace.root().join("qrcode.runba");
+        std::fs::write(&package, writer.finish().expect("完成包").into_inner())
+            .expect("写入测试包");
+        let report = engine.preflight(&package).expect("预检测试包");
+        engine
+            .confirm(&report.preflight_id, report.required_approval)
+            .expect("确认安装测试包");
+
+        let live = LivePlugins::new();
+        *lock(&live.engine) = Some(Arc::new(engine));
+        let commands = live.commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].item.title, "生成二维码");
+        assert_eq!(commands[0].mode, CommandMode::Action);
+        assert_eq!(commands[0].accepts, vec!["empty", "text", "url"]);
+
+        let text_context = LauncherContext::from_text("wx");
+        let context_matches = live.context_matches(&text_context);
+        assert_eq!(context_matches.len(), 1);
+        assert_eq!(context_matches[0].title, "生成二维码");
+
+        let engine = live.engine().expect("真实宿主引擎可读");
+        let registered = engine.manager().active_commands();
+        assert_eq!(registered.len(), 1);
+        let descriptor = engine.resolve_descriptor(PLUGIN_ID).expect("插件描述符");
+        let selected = live
+            .context_for_command(
+                &descriptor,
+                &registered[0],
+                None,
+                "wx",
+                &commands[0].item.title,
+            )
+            .expect("选中后生成文本上下文");
+        assert_eq!(selected.kind, ContextKind::Text);
+        assert_eq!(selected.text.as_deref(), Some("wx"));
+        assert!(selected.url.is_none());
+
+        let selected_url = live
+            .context_for_command(
+                &descriptor,
+                &registered[0],
+                None,
+                "https://example.com/a",
+                &commands[0].item.title,
+            )
+            .expect("选中后生成网址上下文");
+        assert_eq!(selected_url.kind, ContextKind::Url);
+        assert_eq!(
+            selected_url.url.as_ref().map(|url| url.as_str()),
+            Some("https://example.com/a")
+        );
+
+        engine
+            .manager()
+            .disable_plugin(PLUGIN_ID)
+            .expect("禁用真实测试插件");
+        assert!(live.commands().is_empty(), "禁用后不得再暴露动作元数据");
+        assert!(
+            live.context_matches(&text_context).is_empty(),
+            "禁用后上下文匹配也必须为空"
+        );
+        drop(commands);
+        drop(live);
+        let _ = workspace.cleanup();
     }
 }

@@ -76,6 +76,34 @@ impl DisplayInfo {
 pub const DEFAULT_LOGICAL_WIDTH: f64 = 800.0;
 pub const DEFAULT_LOGICAL_HEIGHT: f64 = 560.0;
 
+/// 把 DPI 归一为逻辑像素换算比例，与 GPUI 窗口适配器保持同一套 96 DPI 基准。
+///
+/// 低于 96 或 0 的异常返回值按 96 处理，避免尺寸被错误压到不可用范围；Windows
+/// 实际返回的最小有效 DPI 也是 96，因此此归一不会影响正常多屏缩放。
+pub fn dpi_scale(dpi: u32) -> f64 {
+    let effective = if dpi == 0 { 96 } else { dpi.max(96) };
+    f64::from(effective) / 96.0
+}
+
+/// 在工作区内按物理尺寸水平、垂直居中放置矩形。
+///
+/// 宽高先夹紧到工作区，避免小屏或高缩放下出现负尺寸或越界；坐标统一用 i64
+/// 计算，兼容位于负坐标的副屏和任务栏造成的不对称工作区。
+pub fn center_rect_in_work_area(work: Rect, width: i32, height: i32) -> Rect {
+    let work_width = work.width.max(1);
+    let work_height = work.height.max(1);
+    let width = width.max(1).min(work_width);
+    let height = height.max(1).min(work_height);
+    let x = i64::from(work.x) + (i64::from(work_width) - i64::from(width)) / 2;
+    let y = i64::from(work.y) + (i64::from(work_height) - i64::from(height)) / 2;
+    Rect::new(
+        x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        width,
+        height,
+    )
+}
+
 /// 把窗口矩形夹紧到工作区内，尽量保持原有宽高和位置。
 ///
 /// 当显示器被移除、分辨率改变或任务栏移动后，窗口可能完全落在工作区外；此时要
@@ -94,9 +122,9 @@ pub fn clamp_rect_to_work_area(rect: Rect, work: Rect) -> Rect {
 
 /// 按显示器工作区和 DPI 计算启动器窗口位置。
 ///
-/// 宽度按逻辑像素乘缩放并夹紧到工作区，水平居中；垂直方向沿用参考图的上缘策略，
-/// 默认留约 8% 高度且不小于 12 逻辑像素，窗口过高时优先保证完整落在工作区内。
-/// 这样换屏、缩放或小工作区时不会出现窗口标题/输入框不可达。
+/// 宽高按调用方传入的逻辑尺寸乘缩放后夹紧到工作区，并在工作区内水平、垂直
+/// 居中。调用方需要传入真实窗口尺寸而不是占位高度，否则垂直位置会随占位值
+/// 偏移；最小/最大尺寸约束仍由调用方在传入前处理。
 pub fn compute_placement(
     monitor: Rect,
     work_area: Rect,
@@ -104,8 +132,8 @@ pub fn compute_placement(
     logical_width: f64,
     logical_height: f64,
 ) -> WindowPlacement {
-    let effective_dpi = if dpi == 0 { 96 } else { dpi };
-    let scale = f64::from(effective_dpi) / 96.0;
+    let effective_dpi = if dpi == 0 { 96 } else { dpi.max(96) };
+    let scale = dpi_scale(effective_dpi);
     let logical_width = if logical_width.is_finite() && logical_width > 0.0 {
         logical_width
     } else {
@@ -118,29 +146,33 @@ pub fn compute_placement(
     };
     let work_width = work_area.width.max(1);
     let work_height = work_area.height.max(1);
-    let scaled_width = (logical_width * scale).round();
-    let scaled_height = (logical_height * scale).round();
-    let width = (scaled_width as i64).clamp(1, i64::from(work_width)) as i32;
-    let height = (scaled_height as i64).clamp(1, i64::from(work_height)) as i32;
-    let horizontal_offset = (work_width - width) / 2;
-    let preferred_top =
-        ((f64::from(work_height) * 0.08).round() as i64).max((12.0 * scale).round() as i64);
-    let max_top = i64::from(work_height - height);
-    let vertical_offset = preferred_top.clamp(0, max_top.max(0)) as i32;
-    let rect = clamp_rect_to_work_area(
-        Rect::new(
-            work_area.x.saturating_add(horizontal_offset),
-            work_area.y.saturating_add(vertical_offset),
-            width,
-            height,
-        ),
-        work_area,
-    );
+    let scaled_width = (logical_width * scale).round() as i64;
+    let scaled_height = (logical_height * scale).round() as i64;
+    let width = scaled_width.clamp(1, i64::from(work_width)) as i32;
+    let height = scaled_height.clamp(1, i64::from(work_height)) as i32;
+    let rect = center_rect_in_work_area(work_area, width, height);
     WindowPlacement {
         rect,
         work_area,
         monitor,
         dpi: effective_dpi,
+    }
+}
+
+/// 用真实可见矩形覆盖最近放置矩形，保留显示器、工作区和 DPI 上下文。
+///
+/// GPUI 适配器会按实际内容高度重新居中或拖动窗口，平台状态若继续报告占位高度
+/// 的旧矩形，会与真实窗口坐标不一致；统一由本函数生成对外状态快照。
+pub fn align_placement_to_visible_rect(
+    placement: Option<WindowPlacement>,
+    visible_rect: Option<Rect>,
+) -> Option<WindowPlacement> {
+    match (placement, visible_rect) {
+        (Some(mut placement), Some(rect)) => {
+            placement.rect = rect;
+            Some(placement)
+        }
+        (placement, _) => placement,
     }
 }
 
@@ -166,37 +198,50 @@ pub fn ensure_visible_on_work_area(
 mod tests {
     use super::*;
 
-    /// 100% 缩放主屏上窗口应居中、顶部留白且完整落在工作区。
+    /// 100% 缩放主屏上窗口应按真实宽高在水平、垂直方向都居中。
     #[test]
-    fn centers_and_anchors_on_primary_work_area() {
+    fn centers_on_primary_work_area() {
         let monitor = Rect::new(0, 0, 1920, 1080);
         let work = Rect::new(0, 0, 1920, 1040);
         let placement = compute_placement(monitor, work, 96, 800.0, 560.0);
         assert_eq!(placement.rect.width, 800);
         assert_eq!(placement.rect.height, 560);
         assert_eq!(placement.rect.x, 560);
-        let expected_top = (1040.0_f64 * 0.08).round() as i32;
-        assert_eq!(placement.rect.y, expected_top);
+        assert_eq!(placement.rect.y, 240);
         assert!(placement.rect.y + placement.rect.height <= work.y + work.height);
         assert_eq!(placement.dpi, 96);
     }
 
-    /// 150% 缩放副屏位于左侧负坐标时，尺寸按 DPI 放大并夹紧到该屏工作区。
+    /// 同一工作区传入不同真实内容高度时，垂直中心必须随实际高度变化而不是按占位值。
     #[test]
-    fn scales_and_clamps_on_negative_secondary_monitor() {
+    fn vertical_center_tracks_actual_content_height() {
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let work = Rect::new(0, 0, 1920, 1040);
+        let compact = compute_placement(monitor, work, 96, 800.0, 208.0);
+        let expanded = compute_placement(monitor, work, 96, 800.0, 640.0);
+        assert_eq!(compact.rect.y, 416);
+        assert_eq!(expanded.rect.y, 200);
+        assert_ne!(compact.rect.y, expanded.rect.y);
+        assert_eq!(compact.rect.x, expanded.rect.x);
+    }
+
+    /// 150% 缩放副屏位于左侧负坐标时，尺寸按 DPI 放大并在工作区内双向居中。
+    #[test]
+    fn scales_and_centers_on_negative_secondary_monitor() {
         let monitor = Rect::new(-2560, -200, 2560, 1440);
         let work = Rect::new(-2560, -200, 2560, 1380);
         let placement = compute_placement(monitor, work, 144, 800.0, 560.0);
         assert_eq!(placement.rect.width, 1200);
         assert_eq!(placement.rect.height, 840);
         assert_eq!(placement.rect.x, -2560 + (2560 - 1200) / 2);
+        assert_eq!(placement.rect.y, -200 + (1380 - 840) / 2);
         assert!(placement.rect.x >= work.x);
         assert!(placement.rect.x + placement.rect.width <= work.x + work.width);
         assert!(placement.rect.y >= work.y);
         assert!(placement.rect.y + placement.rect.height <= work.y + work.height);
     }
 
-    /// 工作区小于逻辑窗口时不能溢出屏幕或出现负尺寸。
+    /// 工作区小于逻辑窗口时不能溢出屏幕或出现负尺寸，坐标回到工作区原点。
     #[test]
     fn clamps_when_work_area_smaller_than_window() {
         let monitor = Rect::new(0, 0, 640, 480);
@@ -205,6 +250,37 @@ mod tests {
         assert_eq!(placement.rect.width, 600);
         assert_eq!(placement.rect.height, 440);
         assert_eq!(placement.rect, Rect::new(0, 0, 600, 440));
+    }
+
+    /// 小于最小工作区、带负坐标偏移和异常 DPI 时也必须给出合法矩形。
+    #[test]
+    fn clamps_negative_work_area_and_normalizes_invalid_dpi() {
+        let work = Rect::new(-900, -500, 500, 400);
+        let placement = compute_placement(work, work, 0, 800.0, 560.0);
+        assert_eq!(placement.dpi, 96);
+        assert_eq!(placement.rect, Rect::new(-900, -500, 500, 400));
+        let centered = center_rect_in_work_area(Rect::new(-100, 20, 101, 51), 80, 40);
+        assert_eq!(centered, Rect::new(-100 + 10, 20 + 5, 80, 40));
+    }
+
+    /// 状态快照用真实可见矩形覆盖占位矩形，同时保留工作区和 DPI。
+    #[test]
+    fn align_placement_uses_visible_rect_without_losing_work_area() {
+        let placement = compute_placement(
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1040),
+            96,
+            800.0,
+            560.0,
+        );
+        let visible = Rect::new(560, 416, 800, 208);
+        let aligned =
+            align_placement_to_visible_rect(Some(placement), Some(visible)).expect("应有放置结果");
+        assert_eq!(aligned.rect, visible);
+        assert_eq!(aligned.work_area, placement.work_area);
+        assert_eq!(aligned.monitor, placement.monitor);
+        assert_eq!(aligned.dpi, placement.dpi);
+        assert!(align_placement_to_visible_rect(None, Some(visible)).is_none());
     }
 
     /// 窗口越界后应被完整拉回工作区，且保持原尺寸（在工作区能容纳时）。

@@ -10,7 +10,8 @@
 
 use std::path::PathBuf;
 
-use runba_contracts::CommandMode;
+use base64::Engine as _;
+use runba_contracts::{CommandMode, Context, ContextKind, HttpUrl};
 use runba_infrastructure::{StoragePaths, StorageService};
 use runba_launcher_view::{InstantResult, LauncherContext, LauncherItem};
 use runba_search::CommandItem;
@@ -209,3 +210,513 @@ pub trait PluginIntegration: Send + Sync {
 pub struct NoPlugins;
 
 impl PluginIntegration for NoPlugins {}
+
+/// 用户明确选择命令后优先提供已声明的结构类型。允许文本或空输入的命令仍保留原来的兜底能力。
+pub(crate) fn select_context_kind(accepts: &[ContextKind], query: &str) -> Option<ContextKind> {
+    let text = query.trim();
+    if let Some(kind) = query_input_kind(text) {
+        if accepts.contains(&kind) {
+            return Some(kind);
+        }
+        if kind == ContextKind::Number
+            && accepts.contains(&ContextKind::Expression)
+            && context_kind_valid(ContextKind::Expression, text)
+        {
+            return Some(ContextKind::Expression);
+        }
+        if accepts.contains(&ContextKind::Text) && context_kind_valid(ContextKind::Text, text) {
+            return Some(ContextKind::Text);
+        }
+    }
+    accepts
+        .contains(&ContextKind::Empty)
+        .then_some(ContextKind::Empty)
+}
+
+/// 每轮只识别一次输入类型。普通搜索只展示通用分享动作，或精确关键词指向的文本命令。
+/// 文件和图片必须由显式上下文提供，不能将搜索栏里的路径字符串当作已获授权的文件。
+pub(crate) fn query_accepts_command(
+    accepts: &[String],
+    keywords: &[String],
+    query: &str,
+    kind: ContextKind,
+) -> bool {
+    let has = |candidate: ContextKind| accepts.iter().any(|name| name == candidate.as_str());
+    if kind != ContextKind::Text && has(kind) {
+        return true;
+    }
+    has(ContextKind::Text)
+        && (has(ContextKind::Url)
+            || (kind == ContextKind::Text
+                && keywords.iter().any(|word| word.eq_ignore_ascii_case(query))))
+}
+
+/// 根据 v1 校验器先识别结构化类型，普通文本不靠长度、字符类别或插件身份推断意图。
+pub(crate) fn query_input_kind(query: &str) -> Option<ContextKind> {
+    let text = query.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if (text.starts_with('{') || text.starts_with('['))
+        && context_kind_valid(ContextKind::Json, text)
+    {
+        return Some(ContextKind::Json);
+    }
+    if (text.starts_with("http://") || text.starts_with("https://"))
+        && context_kind_valid(ContextKind::Url, text)
+    {
+        return Some(ContextKind::Url);
+    }
+    if context_kind_valid(ContextKind::Date, text) {
+        return Some(ContextKind::Date);
+    }
+    if text.starts_with('#') && context_kind_valid(ContextKind::Color, text) {
+        return Some(ContextKind::Color);
+    }
+    if context_kind_valid(ContextKind::Number, text) {
+        return Some(ContextKind::Number);
+    }
+    if looks_like_expression(text) && context_kind_valid(ContextKind::Expression, text) {
+        return Some(ContextKind::Expression);
+    }
+    context_kind_valid(ContextKind::Text, text).then_some(ContextKind::Text)
+}
+
+/// 只有宿主能确认格式的输入才可自动分发，泛 text、整条网址和显式粘贴均不在此路径。
+/// 编码类型在 v1 中用 text 承载，必须再核对命令自己的格式关键词。
+#[derive(Clone, Copy)]
+pub(crate) struct InstantInput {
+    pub kind: ContextKind,
+    encoding: Option<&'static str>,
+    timestamp: bool,
+}
+
+impl InstantInput {
+    /// 提交前与执行时共享输入边界。包含协议的完整地址一律留在宿主，避免将文件地址、
+    /// 非标准 URL 或带令牌的网址因局部转义交给编码命令。
+    pub(crate) fn classify(query: &str) -> Option<Self> {
+        let text = query.trim();
+        if text.contains("://") {
+            return None;
+        }
+        let kind = query_input_kind(text)?;
+        let mut input = Self {
+            kind,
+            encoding: None,
+            timestamp: false,
+        };
+        match kind {
+            ContextKind::Number => {
+                // Unix 秒与毫秒的数值区间对应转换器自动模式，其他数字按清单顺序匹配。
+                input.timestamp = text.parse::<i64>().ok().is_some_and(|value| {
+                    let magnitude = value.unsigned_abs();
+                    (1_000_000_000..10_000_000_000).contains(&magnitude)
+                        || (1_000_000_000_000..10_000_000_000_000).contains(&magnitude)
+                });
+            }
+            ContextKind::Expression => {}
+            ContextKind::Text => {
+                input.encoding = Some(
+                    if text.ends_with('=')
+                        && base64::engine::general_purpose::STANDARD
+                            .decode(text)
+                            .is_ok_and(|decoded| readable_text(&decoded))
+                    {
+                        "base64"
+                    } else if looks_like_percent_encoding(text) {
+                        "url"
+                    } else if looks_like_unicode_escape(text) {
+                        "unicode"
+                    } else if looks_like_encoded_hex(text) {
+                        "hex"
+                    } else {
+                        return None;
+                    },
+                );
+            }
+            _ => return None,
+        }
+        Some(input)
+    }
+
+    /// 后端缓存和 P11 清单的 accepts 表示不同，统一对照 v1 类型名、模式和编码能力。
+    /// 返回优先级只代表类型匹配，实际调用前还须核验当前版本的有效授权。
+    pub(super) fn match_priority<'a>(
+        self,
+        mode: CommandMode,
+        accepts: impl IntoIterator<Item = &'a str>,
+        keywords: &[String],
+    ) -> Option<u8> {
+        if mode != CommandMode::Instant
+            || !accepts.into_iter().any(|kind| kind == self.kind.as_str())
+        {
+            return None;
+        }
+        self.priority(keywords)
+    }
+
+    /// 编码命令必须声明对应关键词，时间戳转换优先于同样接受数字的通用计算。
+    fn priority(self, keywords: &[String]) -> Option<u8> {
+        let declared = |name: &str| keywords.iter().any(|word| word.eq_ignore_ascii_case(name));
+        if self.encoding.is_some_and(|name| !declared(name)) {
+            return None;
+        }
+        let convert_time =
+            self.timestamp && (declared("时间戳") || declared("timestamp") || declared("epoch"));
+        Some(u8::from(!convert_time))
+    }
+}
+
+/// 仅把能解码为可见文本的内容视为编码结果，避免二进制巧合或普通搜索词触发插件。
+fn readable_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).ok().is_some_and(|value| {
+        !value.is_empty()
+            && value
+                .chars()
+                .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+    })
+}
+
+/// 按 percent 编码规范验证转义和 UTF-8，避免裸百分号或坏序列触发 URL 即时插件。
+fn looks_like_percent_encoding(text: &str) -> bool {
+    let input = text.as_bytes();
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut found = false;
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' {
+            let Some(pair) = input.get(index + 1..index + 3) else {
+                return false;
+            };
+            let Some(high) = (pair[0] as char).to_digit(16) else {
+                return false;
+            };
+            let Some(low) = (pair[1] as char).to_digit(16) else {
+                return false;
+            };
+            decoded.push((high * 16 + low) as u8);
+            found = true;
+            index += 3;
+        } else {
+            // 只接受编码组件。完整 URL、查询参数、JSON 或正文中的零散转义不能带出其余输入。
+            if !input[index].is_ascii_alphanumeric() && !b"-._~".contains(&input[index]) {
+                return false;
+            }
+            decoded.push(input[index]);
+            index += 1;
+        }
+    }
+    found && readable_text(&decoded)
+}
+
+/// 只接受整串 Unicode 转义，避免因正文中的单个转义把其余文本一并发给插件。
+fn looks_like_unicode_escape(mut text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    while let Some(rest) = text.strip_prefix(r"\u") {
+        if let Some(braced) = rest.strip_prefix('{') {
+            let Some((digits, tail)) = braced.split_once('}') else {
+                return false;
+            };
+            if digits.len() > 6
+                || !digits.bytes().all(|ch| ch.is_ascii_hexdigit())
+                || u32::from_str_radix(digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .is_none()
+            {
+                return false;
+            }
+            text = tail;
+        } else {
+            let Some((digits, tail)) = rest.split_at_checked(4) else {
+                return false;
+            };
+            if !digits.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+                return false;
+            }
+            text = tail;
+        }
+    }
+    text.is_empty()
+}
+
+/// 十六进制必须有前缀或数位混合。只解码完整字节对，防止忽略末尾半字节后误触发即时插件。
+fn looks_like_encoded_hex(text: &str) -> bool {
+    let prefixed = text.starts_with("0x") || text.starts_with("0X");
+    let digits = if prefixed { &text[2..] } else { text };
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || (!prefixed
+            && !(digits.bytes().any(|byte| byte.is_ascii_digit())
+                && digits.bytes().any(|byte| byte.is_ascii_alphabetic())))
+    {
+        return false;
+    }
+    let (pairs, []) = digits.as_bytes().as_chunks::<2>() else {
+        return false;
+    };
+    let mut decoded = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        let Some(high) = (high as char).to_digit(16) else {
+            return false;
+        };
+        let Some(low) = (low as char).to_digit(16) else {
+            return false;
+        };
+        decoded.push((high * 16 + low) as u8);
+    }
+    readable_text(&decoded)
+}
+
+/// 构造对应种类的契约上下文，并交给 v1 校验器确认内容合法。
+///
+/// 与执行路径复用同一校验规则，避免界面展示的动作在真正传递时被插件宿主以
+/// 非法上下文拒绝；文件/图片等需要资源句柄的类型不在查询文本匹配范围内。
+fn context_kind_valid(kind: ContextKind, text: &str) -> bool {
+    let context = match kind {
+        ContextKind::Url => Context {
+            kind,
+            handle: None,
+            handles: None,
+            text: None,
+            url: Some(HttpUrl(text.to_owned())),
+        },
+        ContextKind::Text
+        | ContextKind::Json
+        | ContextKind::Number
+        | ContextKind::Date
+        | ContextKind::Expression
+        | ContextKind::Color => Context {
+            kind,
+            handle: None,
+            handles: None,
+            text: Some(text.to_owned()),
+            url: None,
+        },
+        _ => return false,
+    };
+    runba_contracts::validate_context(&context).is_ok()
+}
+
+/// 保守判断查询是否像算式：普通短词、中文和自然语言不视为表达式。
+///
+/// 只接受带运算符的算式，避免普通词、数字片段以及以百分号开头的编码组件
+/// 被误交给计算插件。合法的裸数字已由 v1 Number 类型优先识别，
+/// 保证 `123*456`、`sqrt(9)`、`50%` 可命中而 `wx`、`hello` 不会。
+fn looks_like_expression(query: &str) -> bool {
+    const KNOWN_IDENTIFIERS: &[&str] = &[
+        "sqrt", "abs", "round", "floor", "ceil", "sin", "cos", "tan", "ln", "log", "exp", "pi", "e",
+    ];
+    let trimmed = query.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.contains('\n')
+        || trimmed.starts_with('%')
+    {
+        return false;
+    }
+    if !trimmed.chars().all(|ch| {
+        ch.is_ascii_alphanumeric()
+            || ch.is_ascii_whitespace()
+            || matches!(
+                ch,
+                '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')' | '.' | ',' | '='
+            )
+    }) {
+        return false;
+    }
+    let mut identifiers = Vec::new();
+    let mut current = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphabetic() {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            identifiers.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        identifiers.push(current);
+    }
+    if identifiers
+        .iter()
+        .any(|identifier| !KNOWN_IDENTIFIERS.contains(&identifier.as_str()))
+    {
+        return false;
+    }
+    let has_digit = trimmed.chars().any(|ch| ch.is_ascii_digit());
+    let has_operator = trimmed
+        .chars()
+        .any(|ch| matches!(ch, '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')' | '='));
+    has_operator && (has_digit || !identifiers.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 覆盖通用分享、结构化能力与完整命令关键词。显式选中后仍可传入普通文本。
+    #[test]
+    fn query_accepts_command_distinguishes_text_and_structured_inputs() {
+        let matches = |accepts: &[&str], query: &str| {
+            let accepts = accepts
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>();
+            query_input_kind(query)
+                .is_some_and(|kind| query_accepts_command(&accepts, &["panel".into()], query, kind))
+        };
+        for query in [
+            "wx",
+            "weixin",
+            "微信电脑版",
+            "notepad",
+            "微信 电脑版",
+            "SGVsbG8=",
+        ] {
+            assert!(matches(&["empty", "text", "url"], query));
+            for capability in [
+                "empty",
+                "number",
+                "expression",
+                "json",
+                "file",
+                "files",
+                "image",
+            ] {
+                assert!(!matches(&["text", capability], query));
+            }
+        }
+        assert!(matches(&["text", "json"], r#"{"a":1}"#));
+        assert!(!matches(&["text", "json"], "123*456"));
+        assert!(matches(&["text", "number"], "42"));
+        assert!(!matches(&["text", "number"], "0.1 + 0.2"));
+        assert!(matches(&["text", "json", "file"], "panel"));
+        assert!(!matches(&["file"], "panel"));
+        assert!(matches(&["text", "expression"], "sqrt(9)"));
+        assert!(matches(&["url"], "https://example.com/a"));
+        assert!(!matches(&["empty", "text", "url"], "  "));
+        assert_eq!(
+            select_context_kind(&[ContextKind::Json, ContextKind::Text], "wx"),
+            Some(ContextKind::Text)
+        );
+        assert_eq!(
+            select_context_kind(&[ContextKind::Text, ContextKind::Expression], "123*456"),
+            Some(ContextKind::Expression)
+        );
+    }
+
+    /// 编码要求格式与声明一致，显式协议地址、普通文本和局部转义均不能触发即时命令。
+    #[test]
+    fn instant_policy_requires_structured_capability_and_explicit_encoding_keyword() {
+        for query in [
+            "wx",
+            "weixin",
+            "微信电脑版",
+            "微信 电脑版",
+            "notepad",
+            "hello===",
+            "%ZZ",
+            "https://example.test/?token=a%20b",
+            "http://example.test/path%20name?secret=private",
+            "file:///C:/private%20data/file.txt",
+            "HTTP://example.test/?secret=private",
+            "123 456",
+            "e3",
+            "private%41=value",
+            r"note\u0041",
+            r"\u0041tail",
+            r#"{"secret":"\u0041"}"#,
+            "0xFFFF",
+            "0x414", // 完整前缀 41 可读，剩余半字节仍应使整串失效。
+        ] {
+            assert!(InstantInput::classify(query).is_none(), "{query}");
+        }
+        for (word, sample) in [
+            ("base64", "SGVsbG8="),
+            ("url", "%E4%BD%A0%E5%A5%BD"),
+            ("url", "Hello%20World"),
+            ("url", "%41%42"),
+            ("unicode", r"\u4f60\u597d"),
+            ("unicode", r"\u{1F600}"),
+            ("hex", "48656c6c6f"),
+        ] {
+            let input = InstantInput::classify(sample).unwrap();
+            assert_eq!(input.kind, ContextKind::Text);
+            let keywords = [word.to_owned()];
+            assert!(
+                input
+                    .match_priority(CommandMode::Instant, ["text", "url"], &keywords)
+                    .is_some()
+            );
+            assert_eq!(
+                input.match_priority(CommandMode::View, ["text"], &keywords),
+                None
+            );
+            assert_eq!(
+                input.match_priority(CommandMode::Instant, ["url"], &keywords),
+                None
+            );
+            assert_eq!(
+                input.match_priority(CommandMode::Instant, ["text"], &["hash".into()]),
+                None
+            );
+        }
+        let time = ["timestamp".to_owned()];
+        let calc = ["calc".to_owned()];
+        for sample in ["1700000000", "1700000000000"] {
+            let input = InstantInput::classify(sample).unwrap();
+            assert_eq!(input.kind, ContextKind::Number);
+            assert!(input.priority(&time).unwrap() < input.priority(&calc).unwrap());
+        }
+        let number = InstantInput::classify("42").unwrap();
+        assert_eq!(number.priority(&time), number.priority(&calc));
+        assert_eq!(
+            InstantInput::classify("123*456").unwrap().kind,
+            ContextKind::Expression
+        );
+    }
+
+    /// JSON、URL、日期、颜色、数字与表达式分类使用 v1 校验器，非法格式不会被误认。
+    #[test]
+    fn context_kind_selection_validates_structured_inputs() {
+        let calls = |kind| [kind];
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Json), "{\"a\":1}"),
+            Some(ContextKind::Json)
+        );
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Url), "https://example.com/a"),
+            Some(ContextKind::Url)
+        );
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Date), "2026-12-15"),
+            Some(ContextKind::Date)
+        );
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Color), "#1b1c20ff"),
+            Some(ContextKind::Color)
+        );
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Number), "-12.5e3"),
+            Some(ContextKind::Number)
+        );
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Expression), "50%"),
+            Some(ContextKind::Expression)
+        );
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Expression), "wx"),
+            None
+        );
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Json), "{broken"),
+            None
+        );
+        assert_eq!(
+            select_context_kind(&calls(ContextKind::Date), "2026-02-30"),
+            None
+        );
+    }
+}

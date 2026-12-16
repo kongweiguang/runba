@@ -26,6 +26,7 @@ mod model;
 mod shortcut;
 mod snapshot;
 mod watch;
+mod windows_settings;
 
 #[cfg(windows)]
 mod windows;

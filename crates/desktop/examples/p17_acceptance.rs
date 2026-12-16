@@ -728,47 +728,63 @@ mod acceptance {
         Ok(())
     }
 
-    /// 有界等待条件成立。
-    async fn wait_until(
-        cx: &mut AsyncApp,
-        session: &mut LauncherRuntime,
+    /// 在创建 future 时记录调用位置，避免多个异步等待共用超时信息而无法定位失败步骤。
+    #[track_caller]
+    fn wait_until<'a>(
+        cx: &'a mut AsyncApp,
+        session: &'a mut LauncherRuntime,
         timeout: Duration,
-        mut condition: impl FnMut(&LauncherRuntime) -> bool,
-    ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            tick_once(cx, session).await?;
-            if condition(session) {
-                return Ok(());
+        mut condition: impl FnMut(&LauncherRuntime) -> bool + 'a,
+    ) -> impl std::future::Future<Output = Result<(), String>> + 'a {
+        let caller = std::panic::Location::caller();
+        async move {
+            let deadline = Instant::now() + timeout;
+            loop {
+                tick_once(cx, session).await?;
+                if condition(session) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "等待真实启动器状态超时：{}:{}",
+                        caller.file(),
+                        caller.line()
+                    ));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
             }
-            if Instant::now() >= deadline {
-                return Err("等待真实启动器状态超时".to_owned());
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(16))
-                .await;
         }
     }
 
-    /// 通用等待异步条件，同时驱动会话 tick。
-    async fn wait_for<T>(
-        cx: &mut AsyncApp,
-        session: &mut LauncherRuntime,
+    /// 保留调用位置并持续驱动会话，确保异步验收超时能定位到原始等待点。
+    #[track_caller]
+    fn wait_for<'a, T: 'a>(
+        cx: &'a mut AsyncApp,
+        session: &'a mut LauncherRuntime,
         timeout: Duration,
-        mut probe: impl FnMut(&mut AsyncApp, &mut LauncherRuntime) -> Result<Option<T>, String>,
-    ) -> Result<T, String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            tick_once(cx, session).await?;
-            if let Some(value) = probe(cx, session)? {
-                return Ok(value);
+        mut probe: impl FnMut(&mut AsyncApp, &mut LauncherRuntime) -> Result<Option<T>, String> + 'a,
+    ) -> impl std::future::Future<Output = Result<T, String>> + 'a {
+        let caller = std::panic::Location::caller();
+        async move {
+            let deadline = Instant::now() + timeout;
+            loop {
+                tick_once(cx, session).await?;
+                if let Some(value) = probe(cx, session)? {
+                    return Ok(value);
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "等待异步状态超时：{}:{}",
+                        caller.file(),
+                        caller.line()
+                    ));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
             }
-            if Instant::now() >= deadline {
-                return Err("等待异步状态超时".to_owned());
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(16))
-                .await;
         }
     }
 
@@ -1089,30 +1105,61 @@ mod acceptance {
         Ok(())
     }
 
-    /// 从真实搜索路径打开 NSH 面板并等待实例就绪；复用 P17 入口，不绕过权限链。
+    /// 名称与别名须在上组首项，面板还须在下组；回车前必须等视图实际选中该结果，
+    /// 避免搜索回包早于 UI 更新时误执行旧的匹配动作。
+    async fn wait_named_command(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        query: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        let expected_selection = format!("results:{id}");
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let found = session.current_search().is_some_and(|search| {
+                search.query == query
+                    && search.results.first().is_some_and(|hit| hit.item.id == id)
+                    && search.matches.iter().any(|item| item.id == id) == (id == PANEL_COMMAND)
+            });
+            let selected = found
+                && cx.update(|app| {
+                    session.view().read(app).controller().selected_key()
+                        == Some(expected_selection.as_str())
+                });
+            Ok(selected.then_some(()))
+        })
+        .await
+        .map_err(|error| {
+            let actual = launcher_query_selected(cx, session);
+            let navigated = cx.update(|app| {
+                session.view().read(app).controller().has_user_navigated()
+            });
+            format!(
+                "等待命令 {id} 的名称命中、动作分组与选中状态：{error}，实际查询及选中={actual:?}，用户已导航={navigated}"
+            )
+        })
+    }
+
+    /// 从真实搜索路径打开 NSH 面板，核对关键词命中后再回车，避免仅凭下组动作判定成功。
     async fn open_nsh_panel_from_search(
         cx: &mut AsyncApp,
         session: &mut LauncherRuntime,
     ) -> Result<Entity<PanelHost>, String> {
+        let before_search = launcher_query_selected(cx, session);
         set_query(cx, session, "p17panel").await?;
-        wait_for(cx, session, Duration::from_secs(10), |_cx, session| {
-            if session
-                .current_search()
-                .is_some_and(|search| search.matches.iter().any(|item| item.id == PANEL_COMMAND))
-            {
-                Ok(Some(()))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?;
+        wait_named_command(cx, session, "p17panel", PANEL_COMMAND)
+            .await
+            .map_err(|error| format!("{error}，查询前状态={before_search:?}"))?;
         pump(cx, session, 2).await?;
+        let selected_before_enter = launcher_query_selected(cx, session);
         let launcher = session.window().ok_or("打开面板前启动器窗口未显示")?;
         dispatch_key(cx, launcher, "enter", None, false, false, false)?;
         wait_until(cx, session, Duration::from_secs(10), |session| {
             session.active_panel_entity().is_some()
         })
-        .await?;
+        .await
+        .map_err(|error| {
+            format!("搜索打开面板失败：{error}，回车前查询及选中={selected_before_enter:?}")
+        })?;
         wait_for(cx, session, Duration::from_secs(10), |cx, session| {
             let Some(panel) = session.active_panel_entity() else {
                 return Ok(None);
@@ -2954,7 +3001,8 @@ mod acceptance {
         Ok(shutdown_instance)
     }
 
-    /// 真实桌面主验收流程；返回检查列表。
+    /// 私有桌面的全局热键仍可能与试用版冲突，改键与重启回读使用同一专用验收键。
+    /// 即时预览和执行共用插件命令，只核对回车新增的历史，避免旧记录掩盖输入正文泄露。
     pub async fn run_in_process(
         cx: &mut AsyncApp,
         root: &Path,
@@ -2981,7 +3029,7 @@ mod acceptance {
                     "id": "count",
                     "title": "P17 计数",
                     "keywords": ["p17count", "count"],
-                    "accepts": ["text"],
+                    "accepts": ["text", "number"],
                     "mode": "instant",
                     "permissions": ["storage"]
                 }],
@@ -3018,7 +3066,7 @@ mod acceptance {
                     "id": "count",
                     "title": "P17 计数",
                     "keywords": ["p17count", "count"],
-                    "accepts": ["text"],
+                    "accepts": ["text", "number"],
                     "mode": "instant",
                     "permissions": ["storage"]
                 }],
@@ -3052,7 +3100,7 @@ mod acceptance {
                     "id": "count",
                     "title": "P17 计数",
                     "keywords": ["p17count", "count"],
-                    "accepts": ["text"],
+                    "accepts": ["text", "number"],
                     "mode": "instant",
                     "permissions": ["storage"]
                 }],
@@ -3146,6 +3194,7 @@ report("ready");"#,
         fs::create_dir_all(&apps).map_err(|error| format!("创建隔离应用目录失败：{error}"))?;
         let profile = format!("p17-gui-{}", std::process::id());
         let shortcut = "Ctrl+Alt+Shift+F11";
+        const REBOUND_SHORTCUT: &str = "Ctrl+Alt+Shift+F7";
         let session_config = SessionConfig {
             profile: profile.clone(),
             shortcut: shortcut.to_owned(),
@@ -3255,32 +3304,26 @@ report("ready");"#,
         .await?;
         pump(cx, &mut session, 4).await?;
         let (prefill_query, _) = launcher_query_selected(cx, &session);
-        wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
-            if session
-                .current_search()
-                .is_some_and(|search| search.matches.iter().any(|item| item.id == SCRIPT_COMMAND))
-            {
-                Ok(Some(()))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?;
+        wait_named_command(cx, &mut session, &prefill_query, SCRIPT_COMMAND).await?;
         record(
             &mut checks,
             "center_install_then_use_plugin_immediate",
-            !prefill_query.is_empty()
+            prefill_query == "p17count"
                 && session.current_search().is_some_and(|search| {
-                    search.matches.iter().any(|item| item.id == SCRIPT_COMMAND)
+                    search
+                        .results
+                        .iter()
+                        .any(|hit| hit.item.id == SCRIPT_COMMAND)
                 }),
             format!("query={prefill_query:?}"),
         );
         set_query(cx, &mut session, "").await?;
-        set_query(cx, &mut session, "hello").await?;
+        // 即时调用仅处理清单声明的结构化输入，数字夹具同时保留显式文本执行覆盖。
+        set_query(cx, &mut session, "123").await?;
         wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
             if session
                 .current_search()
-                .is_some_and(|search| search.query == "hello" && search.instant.is_some())
+                .is_some_and(|search| search.query == "123" && search.instant.is_some())
             {
                 Ok(Some(()))
             } else {
@@ -3302,17 +3345,18 @@ report("ready");"#,
         record(
             &mut checks,
             "real_script_instant_uses_shared_host_services",
-            instant_v1.result.contains("P17:hello")
-                && stored.contains("hello")
-                && instant_v1.expression == "hello",
+            instant_v1.result.contains("P17:123")
+                && stored.contains("123")
+                && instant_v1.expression == "123",
             format!(
-                "instant={:?} storage_exists={} stored_contains_hello={}",
+                "instant={:?} storage_exists={} stored_contains_query={}",
                 instant_v1.result,
                 storage_path.is_file(),
-                stored.contains("hello")
+                stored.contains("123")
             ),
         );
         // 回车执行即时结果：真实脚本重新执行、记录历史并隐藏窗口。
+        let history_before_enter = session.state().history.len();
         let launcher = session.window().ok_or("启动器窗口未打开")?;
         dispatch_key(cx, launcher, "enter", None, false, false, false)?;
         wait_until(cx, &mut session, Duration::from_secs(10), |session| {
@@ -3325,18 +3369,25 @@ report("ready");"#,
                     .any(|id| id == SCRIPT_COMMAND)
         })
         .await?;
+        let state = session.state();
+        let hidden = session.window().is_none() && !session.status().visible;
+        let recent = state.recent_ids.first().map(String::as_str);
+        let command = state.history.last().map(|event| event.id.as_str());
+        let query_absent = state
+            .history
+            .last()
+            .is_some_and(|event| event.query.is_none());
         record(
             &mut checks,
             "instant_enter_records_history_and_hides",
-            session
-                .state()
-                .history
-                .iter()
-                .any(|event| event.id == SCRIPT_COMMAND && event.query.as_deref() == Some("hello")),
+            hidden
+                && recent == Some(SCRIPT_COMMAND)
+                && state.history.len() == history_before_enter + 1
+                && command == Some(SCRIPT_COMMAND)
+                && query_absent,
             format!(
-                "recent={:?} history_len={}",
-                session.state().recent_ids,
-                session.state().history.len()
+                "hidden={hidden} recent={recent:?} history_len={history_before_enter}->{} command={command:?} query_absent={query_absent}",
+                state.history.len()
             ),
         );
         let toggle = client_while_pumping(
@@ -3358,14 +3409,22 @@ report("ready");"#,
         .await?;
         pump(cx, &mut session, 4).await?;
         let launcher = session.window().ok_or("启动器窗口未打开")?;
+        let (restored_query, _) = launcher_query_selected(cx, &session);
+        let selection = cx.update(|app| session.view().read(app).controller().text_selection());
+        let (focused, _) = launcher_focus_state(cx, &session)?;
         dispatch_key(cx, launcher, "x", Some("x"), false, false, false)?;
         pump(cx, &mut session, 2).await?;
         let (after_reopen_query, _) = launcher_query_selected(cx, &session);
         record(
             &mut checks,
             "reopen_restores_query_history_and_focus",
-            after_reopen_query == "hellox",
-            format!("query_after_type={after_reopen_query:?}"),
+            restored_query == "123"
+                && selection == (0..restored_query.len())
+                && focused
+                && after_reopen_query == "x",
+            format!(
+                "selection={selection:?} focused={focused} query_after_type={after_reopen_query:?}"
+            ),
         );
         set_query(cx, &mut session, "").await?;
 
@@ -3461,12 +3520,12 @@ report("ready");"#,
             ),
         );
         close_center_via_button(cx, &mut session, center).await?;
-        set_query(cx, &mut session, "hello").await?;
+        set_query(cx, &mut session, "123").await?;
         wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
             if session
                 .current_search()
                 .and_then(|search| search.instant.as_ref())
-                .is_some_and(|instant| instant.result.contains("V2:hello"))
+                .is_some_and(|instant| instant.result.contains("V2:123"))
             {
                 Ok(Some(()))
             } else {
@@ -3480,7 +3539,7 @@ report("ready");"#,
             session
                 .current_search()
                 .and_then(|search| search.instant.as_ref())
-                .is_some_and(|instant| instant.result.contains("V2:hello")),
+                .is_some_and(|instant| instant.result.contains("V2:123")),
             format!(
                 "instant={:?}",
                 session
@@ -3520,7 +3579,7 @@ report("ready");"#,
         pump(cx, &mut session, 4).await?;
         let layout_width = cx.update(|app| session.view().read(app).controller().width());
         update_view(cx, settings, |view, _window, cx| {
-            view.set_global_shortcut("Ctrl+Alt+Shift+F10", cx);
+            view.set_global_shortcut(REBOUND_SHORTCUT, cx);
         })
         .map_err(|error| format!("应用快捷键失败：{error}"))?;
         let (_shortcut_notice, _) = wait_settings_idle(cx, &mut session, settings).await?;
@@ -3529,7 +3588,7 @@ report("ready");"#,
         record(
             &mut checks,
             "settings_shortcut_rebound_platform",
-            active_shortcut == "Ctrl+Alt+Shift+F10",
+            active_shortcut == REBOUND_SHORTCUT,
             format!("active_shortcut={active_shortcut:?}"),
         );
         update_view(cx, settings, |view, _window, cx| {
@@ -3585,17 +3644,7 @@ report("ready");"#,
             format!("controller_width={layout_width} window_width={width}"),
         );
         set_query(cx, &mut session, "p17alias").await?;
-        wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
-            if session
-                .current_search()
-                .is_some_and(|search| search.matches.iter().any(|item| item.id == SCRIPT_COMMAND))
-            {
-                Ok(Some(()))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?;
+        wait_named_command(cx, &mut session, "p17alias", SCRIPT_COMMAND).await?;
         record(
             &mut checks,
             "settings_alias_applied_to_live_search",
@@ -3607,7 +3656,10 @@ report("ready");"#,
                     .map(String::as_str)
                     == Some("p17alias")
                 && session.current_search().is_some_and(|search| {
-                    search.matches.iter().any(|item| item.id == SCRIPT_COMMAND)
+                    search
+                        .results
+                        .iter()
+                        .any(|hit| hit.item.id == SCRIPT_COMMAND)
                 }),
             format!(
                 "aliases={:?} notice={alias_notice:?}",
@@ -3843,17 +3895,7 @@ report("ready");"#,
 
         // 从启动器搜索打开 NSH 面板并保留查询/选中，返回后输入焦点恢复。
         set_query(cx, &mut session, "p17panel").await?;
-        wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
-            if session
-                .current_search()
-                .is_some_and(|search| search.matches.iter().any(|item| item.id == PANEL_COMMAND))
-            {
-                Ok(Some(()))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?;
+        wait_named_command(cx, &mut session, "p17panel", PANEL_COMMAND).await?;
         pump(cx, &mut session, 2).await?;
         let (before_query, before_selected) = launcher_query_selected(cx, &session);
         let launcher = session.window().ok_or("启动器窗口未打开")?;
@@ -4254,8 +4296,8 @@ report("ready");"#,
             restart_theme == ThemeKind::Light
                 && (restart_layout_width - 680.0).abs() < 0.5
                 && (restart_window_width - 680.0).abs() < 2.0
-                && restart_shortcut == "Ctrl+Alt+Shift+F10"
-                && restart_show_shortcut == "Ctrl+Alt+Shift+F10",
+                && restart_shortcut == REBOUND_SHORTCUT
+                && restart_show_shortcut == REBOUND_SHORTCUT,
             format!(
                 "theme={restart_theme:?} controller_width={restart_layout_width} window_width={restart_window_width} shortcut={restart_shortcut:?} menu_shortcut={restart_show_shortcut:?}"
             ),

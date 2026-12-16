@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 pub use runba_contracts::{AppId, ApplicationSource};
 
+use crate::windows_settings::WindowsSettingsPage;
+
 /// 当前索引快照格式版本；字段或校验规则变化时递增，旧版本损坏或过新快照
 /// 都会保留原件并触发重建，避免静默误读。
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -88,6 +90,12 @@ pub(crate) enum LaunchTarget {
     },
     WindowsStore {
         app_user_model_id: String,
+    },
+    /// 内置 Windows 系统设置页面：只保存封闭白名单页面枚举，不保存任意
+    /// `ms-settings:` URI；启动目标由枚举固定映射，快照无法注入协议或参数。
+    #[serde(rename = "windows-settings")]
+    WindowsSettings {
+        page: WindowsSettingsPage,
     },
 }
 
@@ -205,7 +213,61 @@ impl AppEntry {
     pub fn target_path(&self) -> Option<&Path> {
         match &self.launch {
             LaunchTarget::Program { path, .. } | LaunchTarget::MacBundle { path } => Some(path),
-            LaunchTarget::WindowsStore { .. } => None,
+            LaunchTarget::WindowsStore { .. } | LaunchTarget::WindowsSettings { .. } => None,
+        }
+    }
+
+    /// 是否为内置 Windows 系统设置页条目；快照校验用它确保关闭系统发现时
+    /// 不会恢复设置入口，搜索与测试也用它区分来源。
+    pub(crate) fn is_windows_settings(&self) -> bool {
+        matches!(self.launch, LaunchTarget::WindowsSettings { .. })
+    }
+
+    /// 判断条目是否属于搜索中可展示的真实应用：新扫描已在发现阶段过滤卸载器与
+    /// 打包应用辅助程序，旧快照可能仍保留它们，搜索层用同一规则兜底，避免升级后
+    /// 在后台刷新完成前短暂出现无关结果。
+    pub fn is_searchable(&self) -> bool {
+        !is_auxiliary_launch(&self.launch, self.source, &self.arguments)
+    }
+
+    /// 计算“同一应用”的展示去重键：真实启动目标、结构化环境与去掉来源说明类
+    /// 参数后的有效参数。保留 profile、独立数据目录等有意义参数，避免合并不同
+    /// 有效入口；不改变稳定 ID，固定、最近与历史仍按各自原始 AppId 恢复。
+    pub fn dedup_key(&self) -> String {
+        let platform = match self.id.as_str().as_bytes().first() {
+            Some(b'm') => IndexPlatform::MacOs,
+            Some(b'l') => IndexPlatform::Linux,
+            _ => IndexPlatform::Windows,
+        };
+        let arguments = meaningful_arguments(&self.arguments);
+        let argument_key = arguments.join("\u{1f}");
+        match &self.launch {
+            LaunchTarget::Program { path, env } => {
+                let env_key = env
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                format!(
+                    "program:{}|env:{}|args:{}",
+                    target_key_path(platform, path),
+                    env_key,
+                    argument_key
+                )
+            }
+            LaunchTarget::MacBundle { path } => format!(
+                "mac-bundle:{}|args:{}",
+                target_key_path(platform, path),
+                argument_key
+            ),
+            LaunchTarget::WindowsStore { app_user_model_id } => format!(
+                "store:{}|args:{}",
+                app_user_model_id.to_ascii_lowercase(),
+                argument_key
+            ),
+            LaunchTarget::WindowsSettings { page } => {
+                format!("windows-settings:{}", page.slug())
+            }
         }
     }
 
@@ -242,6 +304,14 @@ impl AppEntry {
                     && !app_user_model_id.is_empty()
                     && app_user_model_id.len() <= 256
                     && !app_user_model_id.chars().any(char::is_control)
+            }
+            // 系统设置页是封闭枚举目标，只允许内置系统入口来源，禁止携带
+            // 参数或工作目录，避免外部数据经由索引/启动参数注入 explorer 协议命令。
+            LaunchTarget::WindowsSettings { .. } => {
+                platform == IndexPlatform::Windows
+                    && self.source == ApplicationSource::StartMenu
+                    && self.arguments.is_empty()
+                    && self.working_dir.is_none()
             }
         } {
             return false;
@@ -292,6 +362,164 @@ impl Candidate {
     }
 }
 
+/// 判断参数是否只在描述快捷方式/启动入口的来源，而非改变应用行为：例如
+/// `--scene=desktop`、`--source-shortcut-location=start-menu`、`/from=desktop_shortcut`。
+/// 只有键名属于来源/场景类且值明确是菜单、桌面或快捷方式标记时才忽略，避免
+/// 把 profile、数据目录等有效参数误判成噪声。
+fn is_launch_provenance_argument(argument: &str) -> bool {
+    let trimmed = argument.trim();
+    let stripped = trimmed
+        .trim_start_matches("--")
+        .trim_start_matches('/')
+        .trim_start_matches('-');
+    let Some((key, value)) = stripped.split_once('=') else {
+        return false;
+    };
+    let key = key.trim().to_ascii_lowercase().replace('_', "-");
+    if !matches!(
+        key.as_str(),
+        "scene"
+            | "source-shortcut-location"
+            | "shortcut-location"
+            | "launch-source"
+            | "launched-from"
+            | "from"
+    ) {
+        return false;
+    }
+    let value = value.trim().to_ascii_lowercase().replace('_', "-");
+    !value.is_empty()
+        && [
+            "start-menu",
+            "startmenu",
+            "desktop",
+            "taskbar",
+            "shortcut",
+            "explorer",
+            "shell",
+        ]
+        .iter()
+        .any(|token| value.contains(token))
+}
+
+/// 只保留会改变应用入口语义的参数；来源说明类参数仅用于系统自带快捷方式
+/// 记录是从桌面还是开始菜单启动，不构成用户可区分的第二个应用。
+fn meaningful_arguments(arguments: &[String]) -> Vec<&str> {
+    arguments
+        .iter()
+        .map(String::as_str)
+        .filter(|argument| !is_launch_provenance_argument(argument))
+        .collect()
+}
+
+/// 可执行文件名是否明显是卸载器：精确名称、Inno/NSIS 的 `uninsNNN` 或
+/// `*Uninstall`/`*Uninstaller` 后缀。像 `UninstallTool` 这类独立卸载工具不会
+/// 命中后缀规则，避免把用户主动安装的工具一并过滤。
+fn is_uninstaller_executable(stem: &str) -> bool {
+    if matches!(
+        stem,
+        "uninstall" | "uninstaller" | "uninst" | "uninstall64" | "uninstaller64"
+    ) {
+        return true;
+    }
+    if let Some(rest) = stem.strip_prefix("unins")
+        && !rest.is_empty()
+        && rest.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return true;
+    }
+    ["uninstall", "uninstaller", "uninst"]
+        .iter()
+        .any(|suffix| stem.ends_with(suffix))
+}
+
+/// 参数中带有卸载标记（如 `--uninstall`、`--mod=uninstall`、`/uninstall`）
+/// 说明该快捷方式承载的是卸载动作而不是应用主入口。
+fn is_uninstall_argument(argument: &str) -> bool {
+    argument.trim().to_ascii_lowercase().contains("uninstall")
+}
+
+/// 判断 App Paths 中常见但不应作为用户应用展示的辅助程序文件名：更新器、
+/// 帮助进程、崩溃报告、服务/代理、安装器和系统诊断工具。只在 App Paths
+/// 来源使用，避免误伤开始菜单里用户主动保留的同名快捷方式。
+fn looks_like_auxiliary_executable(stem: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "helper",
+        "askpass",
+        "uninstall",
+        "uninst",
+        "unins0",
+        "updater",
+        "update",
+        "crash",
+        "service",
+        "server",
+        "daemon",
+        "proxy",
+        "messagehost",
+        "packaging",
+        "diag",
+        "licensemanager",
+        "make-data-folder",
+        "installer",
+        "agent",
+    ];
+    if MARKERS.iter().any(|marker| stem.contains(marker)) {
+        return true;
+    }
+    matches!(
+        stem,
+        "unopkg" | "setup" | "install" | "tabtip" | "wab" | "wabmig" | "dfshim" | "fsquirt"
+    )
+}
+
+/// 判断程序是否位于由包管理器维护的目录；这些目录里的 App Paths 项多为
+/// Store/打包应用的别名或辅助可执行文件，用户可见入口由 AppsFolder 统一枚举。
+fn is_package_managed_path(path: &Path) -> bool {
+    let lowered = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    lowered.contains("\\windowsapps\\") || lowered.contains("\\windows\\systemapps\\")
+}
+
+/// 统一的发现阶段过滤规则：卸载器、卸载动作参数、MSI 卸载命令以及 App Paths
+/// 中的打包辅助程序都不进入索引；旧快照里的同类条目由 `is_searchable` 兜底。
+fn is_auxiliary_launch(
+    launch: &LaunchTarget,
+    source: ApplicationSource,
+    arguments: &[String],
+) -> bool {
+    let LaunchTarget::Program { path, .. } = launch else {
+        return false;
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if is_uninstaller_executable(&stem) || arguments.iter().any(|arg| is_uninstall_argument(arg)) {
+        return true;
+    }
+    if stem == "msiexec"
+        && arguments.iter().any(|arg| {
+            matches!(
+                arg.trim().to_ascii_lowercase().as_str(),
+                "/x" | "-x" | "/uninstall"
+            )
+        })
+    {
+        return true;
+    }
+    source == ApplicationSource::AppPaths
+        && (is_package_managed_path(path) || looks_like_auxiliary_executable(&stem))
+}
+
+/// 发现候选版本过滤入口，供合并阶段在计算稳定 ID 前跳过污染项并计入 skipped。
+pub(crate) fn candidate_is_auxiliary(candidate: &Candidate) -> bool {
+    is_auxiliary_launch(&candidate.launch, candidate.source, &candidate.arguments)
+}
+
 /// 来源优先级数字越小越优先；同一真实目标被多个来源发现时保留命名最贴近
 /// 用户预期的入口，同时保持不同来源稳定 ID 完全相同。
 fn source_rank(source: ApplicationSource) -> u8 {
@@ -331,6 +559,7 @@ pub(crate) fn target_alive(target: &LaunchTarget) -> bool {
         LaunchTarget::Program { path, .. } => path.is_file(),
         LaunchTarget::MacBundle { path } => path.is_dir(),
         LaunchTarget::WindowsStore { app_user_model_id } => !app_user_model_id.is_empty(),
+        LaunchTarget::WindowsSettings { .. } => true,
     }
 }
 
@@ -361,6 +590,10 @@ pub(crate) fn stable_id(
         LaunchTarget::WindowsStore { app_user_model_id } => {
             material.push_str("windows-store\n");
             material.push_str(&app_user_model_id.to_ascii_lowercase());
+        }
+        LaunchTarget::WindowsSettings { page } => {
+            material.push_str("windows-settings\n");
+            material.push_str(page.slug());
         }
     }
     material.push_str("\nargs\n");
@@ -775,5 +1008,204 @@ mod tests {
             r"%UNKNOWN%\app.exe"
         );
         let _ = lookup_var_ci(&vars, "programfiles");
+    }
+
+    /// 来源说明参数只识别场景/来源键与菜单、桌面、快捷方式取值；
+    /// profile、数据目录等会改变入口语义的参数必须保留为有效参数。
+    #[test]
+    fn launch_provenance_arguments_are_narrowly_classified() {
+        for argument in [
+            "--scene=desktop",
+            "--scene=startmenu",
+            "--source-shortcut-location=start-menu",
+            "--source-shortcut-location=desktop",
+            "/from=desktop_shortcut",
+            "/from=startmenu",
+        ] {
+            assert!(is_launch_provenance_argument(argument), "{argument}");
+        }
+        for argument in [
+            "--profile=work",
+            "--user-data-dir=C:\\data",
+            "--scene=editor",
+            "/from=2026-01-01",
+            "--source-shortcut-location=network-share",
+            "--incognito",
+        ] {
+            assert!(!is_launch_provenance_argument(argument), "{argument}");
+        }
+    }
+
+    /// 同目标、同有效参数但仅来源参数不同的两个入口必须得到相同去重键，
+    /// 稳定 ID 仍保留各自参数；不同 profile 或不同目标不得合并。
+    #[test]
+    fn dedup_key_strips_provenance_but_keeps_meaningful_arguments_and_targets() {
+        let env = crate::test_support::TestEnv::new("p07-dedup-key");
+        let target = env.root().join("weixin.exe");
+        let other = env.root().join("weixin-work.exe");
+        std::fs::write(&target, b"placeholder").expect("写目标占位");
+        std::fs::write(&other, b"placeholder").expect("写第二目标占位");
+        let platform = IndexPlatform::current();
+        let candidate = |title: &str, path: &Path, args: &[&str]| {
+            Candidate {
+                title: title.to_owned(),
+                source: ApplicationSource::StartMenu,
+                launch: program(path.to_string_lossy().as_ref()),
+                arguments: args.iter().map(|value| (*value).to_owned()).collect(),
+                working_dir: None,
+                icon: None,
+            }
+            .into_entry(platform)
+            .expect("有效候选")
+        };
+        let start = candidate("微信", &target, &["--scene=startmenu"]);
+        let desktop = candidate("微信", &target, &["--scene=desktop"]);
+        assert_eq!(start.dedup_key(), desktop.dedup_key());
+        assert_ne!(start.id(), desktop.id(), "稳定 ID 保留各自原始参数");
+        let profile = candidate("微信", &target, &["--profile=work"]);
+        assert_ne!(start.dedup_key(), profile.dedup_key());
+        let other_target = candidate("微信", &other, &["--scene=startmenu"]);
+        assert_ne!(start.dedup_key(), other_target.dedup_key());
+    }
+
+    /// 系统设置页目标只来自封闭白名单枚举：稳定 ID 与去重键按页面唯一，
+    /// 不暴露路径，禁止参数/工作目录，且仅 Windows 平台有效；篡改语义字段
+    /// 后校验必须失败，防止快照绕过启动约束。
+    #[test]
+    fn windows_settings_entries_are_closed_validated_and_parameter_free() {
+        let mut keys = std::collections::BTreeSet::new();
+        for &page in WindowsSettingsPage::ALL {
+            let entry = Candidate {
+                title: page.title().to_owned(),
+                source: ApplicationSource::StartMenu,
+                launch: LaunchTarget::WindowsSettings { page },
+                arguments: Vec::new(),
+                working_dir: None,
+                icon: None,
+            }
+            .into_entry(IndexPlatform::Windows)
+            .expect("白名单设置页应可构造");
+            assert!(entry.target_path().is_none());
+            assert!(entry.launch_action().arguments.is_none());
+            assert!(entry.dedup_key().starts_with("windows-settings:"));
+            assert!(keys.insert(entry.dedup_key()), "不同设置页去重键必须不同");
+            assert!(entry.id().as_str().starts_with("w:"));
+            assert!(entry.validate(IndexPlatform::Windows));
+            assert!(!entry.validate(IndexPlatform::Linux));
+
+            let mut with_args = entry.clone();
+            with_args.arguments = vec!["--evil".to_owned()];
+            with_args.id = stable_id(
+                IndexPlatform::Windows,
+                &with_args.launch,
+                &with_args.arguments,
+            );
+            assert!(!with_args.validate(IndexPlatform::Windows));
+
+            let mut with_dir = entry;
+            with_dir.working_dir = Some(PathBuf::from(r"C:\\Windows"));
+            assert!(!with_dir.validate(IndexPlatform::Windows));
+        }
+        let wifi = Candidate {
+            title: "无线网络".to_owned(),
+            source: ApplicationSource::StartMenu,
+            launch: LaunchTarget::WindowsSettings {
+                page: WindowsSettingsPage::NetworkWifi,
+            },
+            arguments: Vec::new(),
+            working_dir: None,
+            icon: None,
+        }
+        .into_entry(IndexPlatform::Windows)
+        .expect("无线网络条目");
+        assert_eq!(wifi.dedup_key(), "windows-settings:network-wifi");
+    }
+
+    /// 卸载器按可执行文件名、卸载参数和 MSI /x 识别；独立卸载工具与普通应用
+    /// 不被误杀；App Paths 的打包目录与辅助进程被过滤，旧快照可用 is_searchable 兜底。
+    #[test]
+    fn uninstallers_helpers_and_legitimate_tools_are_classified() {
+        for stem in [
+            "uninstall",
+            "uninstaller",
+            "uninst",
+            "unins000",
+            "wemeetuninstall",
+            "sangforcsclientuninstaller",
+        ] {
+            assert!(is_uninstaller_executable(stem), "{stem}");
+        }
+        for stem in ["uninstalltool", "weixin", "code", "notepad"] {
+            assert!(!is_uninstaller_executable(stem), "{stem}");
+        }
+        let env = crate::test_support::TestEnv::new("p07-auxiliary-filter");
+        let target = env.root().join("app.exe");
+        std::fs::write(&target, b"placeholder").expect("写目标占位");
+        let make = |title: &str, path: &Path, args: &[&str], source: ApplicationSource| Candidate {
+            title: title.to_owned(),
+            source,
+            launch: program(path.to_string_lossy().as_ref()),
+            arguments: args.iter().map(|value| (*value).to_owned()).collect(),
+            working_dir: None,
+            icon: None,
+        };
+        let uninstaller_path = env.root().join("Uninstall.exe");
+        std::fs::write(&uninstaller_path, b"placeholder").expect("写卸载器占位");
+        let uninstaller = make(
+            "卸载微信",
+            &uninstaller_path,
+            &[],
+            ApplicationSource::StartMenu,
+        );
+        assert!(candidate_is_auxiliary(&uninstaller));
+        let uninstall_arg = make(
+            "卸载向日葵远程控制",
+            &target,
+            &["--mod=uninstall"],
+            ApplicationSource::StartMenu,
+        );
+        assert!(candidate_is_auxiliary(&uninstall_arg));
+        let uninstall_tool = make(
+            "Uninstall Tool",
+            &env.root().join("UninstallTool.exe"),
+            &[],
+            ApplicationSource::StartMenu,
+        );
+        assert!(!candidate_is_auxiliary(&uninstall_tool));
+        let helper = make(
+            "iCloudPasswordsExtensionHelper",
+            &env.root().join("iCloudPasswordsExtensionHelper.exe"),
+            &[],
+            ApplicationSource::AppPaths,
+        );
+        assert!(candidate_is_auxiliary(&helper));
+        let packaged = make(
+            "claude-ssh-askpass",
+            &PathBuf::from(r"C:\Program Files\WindowsApps\Claude\claude-ssh-askpass.exe"),
+            &[],
+            ApplicationSource::AppPaths,
+        );
+        assert!(candidate_is_auxiliary(&packaged));
+        let real_app_path = make(
+            "Magpie",
+            &env.root().join("magpie.exe"),
+            &[],
+            ApplicationSource::AppPaths,
+        );
+        assert!(!candidate_is_auxiliary(&real_app_path));
+        let entry = uninstaller
+            .clone()
+            .into_entry(IndexPlatform::current())
+            .expect("条目可构造，供旧快照兜底判断");
+        assert!(!entry.is_searchable());
+        let real = make(
+            "微信",
+            &target,
+            &["--scene=startmenu"],
+            ApplicationSource::StartMenu,
+        )
+        .into_entry(IndexPlatform::current())
+        .expect("真实应用");
+        assert!(real.is_searchable());
     }
 }

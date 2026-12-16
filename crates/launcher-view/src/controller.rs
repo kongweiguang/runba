@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use crate::model::{
     ActionFeedback, BrandMenuAction, FeedbackAction, ItemKind, ItemMenuAction, ItemSource,
     LaunchError, LauncherContext, LauncherData, LauncherEvent, LauncherItem, SearchOutcome,
-    TextHighlight, UpdateCheckState, normalize_alias_input,
+    TextHighlight, UpdateCheckState, is_ephemeral_match_action_id, normalize_alias_input,
 };
 use crate::theme::{
     CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, EMPTY_STATE_HEIGHT,
@@ -330,6 +330,8 @@ const BRAND_MENU_ITEM_H: f32 = 34.0;
 const BRAND_MENU_SEP_H: f32 = 11.0;
 const BRAND_MENU_TOP: f32 = 60.0;
 const BRAND_MENU_RIGHT: f32 = 16.0;
+/// 即时结果行在分组与选中键中的固定键；迟到到达时未被用户导航则提升为首项。
+const INSTANT_RESULT_KEY: &str = "instant:instant";
 
 /// 内联别名编辑浮层尺寸；紧凑单行输入不遮挡整页，也不新建独立设置窗口。
 pub const ALIAS_EDITOR_WIDTH: f32 = 360.0;
@@ -394,10 +396,8 @@ pub struct PinnedDragPayload {
 /// 选中保持策略：不同触发源对“原目标消失”的处理不同，集中在一处避免误启动。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReconcileMode {
-    /// 数据变化、展开/收起、固定：尽量保留原键或同 ID，最后回落首项。
+    /// 数据和搜索回包共享手动选择保护，未导航的搜索默认选排名首项。
     Keep,
-    /// 同一查询的迟到结果：用户已主动导航且目标消失时清空选择，防止回车误启动。
-    LateUpdate,
     /// 列数变化：原格不可达时回落到同组最后一个仍可见的格子。
     ColumnChange,
     /// 清空查询回首页：优先恢复离开首页前记住的选择。
@@ -773,9 +773,11 @@ impl LauncherController {
         self.text.set_caret(byte, extend)
     }
 
-    /// 宿主数据更新：保留已有搜索回复（新数据未带搜索时），并按稳定 ID 保持选择。
+    /// 更新宿主数据时保留搜索与稳定选择；即时行换了执行目标时先清空，避免相同 UI 键指向另一插件。
     pub fn set_data(&mut self, mut data: LauncherData) {
-        if data.search.is_none() {
+        if data.search.is_some() {
+            self.invalidate_changed_instant_target(data.search.as_ref());
+        } else {
             data.search = self.data.search.take();
         }
         self.data = data;
@@ -784,11 +786,23 @@ impl LauncherController {
         self.reconcile(key, id, ReconcileMode::Keep);
     }
 
-    /// 收敛视图本地固定列表：按稳定 ID 去重并裁到 24 项，避免脏宿主数据造成重复格。
+    /// 收敛视图本地持久化可见副本：过滤临时匹配动作，按稳定 ID 去重并裁到 24 项。
+    ///
+    /// 旧版本曾允许把内置“插件中心搜一搜”固定或设别名；即使宿主回传了脏历史数据，
+    /// 视图也不得在首页已固定/最近或别名显示中复活该临时入口，同时保留其它条目。
     fn normalize_local_pinned(&mut self) {
+        self.data
+            .recent
+            .retain(|item| !is_ephemeral_match_action_id(&item.id));
+        self.data
+            .aliases
+            .retain(|item_id, _| !is_ephemeral_match_action_id(item_id));
         let mut seen = HashSet::new();
         let mut unique = Vec::with_capacity(self.data.pinned.len().min(24));
         for item in std::mem::take(&mut self.data.pinned) {
+            if is_ephemeral_match_action_id(&item.id) {
+                continue;
+            }
             if seen.insert(item.id.clone()) {
                 unique.push(item);
                 if unique.len() >= 24 {
@@ -911,7 +925,11 @@ impl LauncherController {
     ///
     /// 编辑器使用独立 TextField，不修改查询、搜索回包、选中与上下文，也不触碰
     /// 粘贴请求令牌；用户可 Ctrl+K 菜单或“全部”管理栏进入，输入法与焦点仍留在启动器窗口。
+    /// 临时匹配动作不属于目录条目，禁止为其建立别名。
     pub fn open_alias_editor(&mut self, item_id: &str) -> bool {
+        if is_ephemeral_match_action_id(item_id) {
+            return false;
+        }
         let groups = self.build_groups();
         let found = groups
             .iter()
@@ -988,6 +1006,10 @@ impl LauncherController {
             return false;
         };
         let item_id = editor.item_id.clone();
+        if is_ephemeral_match_action_id(&item_id) {
+            self.alias_editor = None;
+            return false;
+        }
         let raw = editor.input.text().to_owned();
         let normalized = match normalize_alias_input(&raw) {
             Ok(value) => value,
@@ -1385,7 +1407,7 @@ impl LauncherController {
                 return groups;
             };
             if let Some(instant) = &outcome.instant {
-                let key = format!("{}:instant", GroupKind::Instant.key());
+                let key = INSTANT_RESULT_KEY.to_owned();
                 groups.push(GroupRender {
                     kind: GroupKind::Instant,
                     key: GroupKind::Instant.key(),
@@ -1705,7 +1727,7 @@ impl LauncherController {
         (key, id)
     }
 
-    /// 按策略重建分组并恢复/清空选择；首页模式下同步记住首页选择。
+    /// 未手动导航的搜索跟随最新排名；手动选择失效后保持空态，直到新查询或再次导航。
     fn reconcile(
         &mut self,
         prev_key: Option<String>,
@@ -1717,48 +1739,35 @@ impl LauncherController {
             .iter()
             .flat_map(|group| group.items.iter().map(|item| item.key.clone()))
             .collect();
-        let chosen = match mode {
-            ReconcileMode::Keep | ReconcileMode::LateUpdate => {
-                if let Some(key) = prev_key.as_ref().filter(|key| keys.contains(key)) {
-                    Some(key.clone())
-                } else if let Some(id) = prev_id.as_ref()
-                    && let Some(key) = keys
-                        .iter()
-                        .find(|key| key_item_id(key).is_some_and(|candidate| candidate == id))
-                {
-                    Some(key.clone())
-                } else if mode == ReconcileMode::LateUpdate && self.user_navigated {
-                    None
-                } else {
-                    keys.first().cloned()
-                }
-            }
-            ReconcileMode::ColumnChange => {
-                if let Some(key) = prev_key.as_ref().filter(|key| keys.contains(key)) {
-                    Some(key.clone())
-                } else if let Some(prefix) = prev_key
-                    .as_ref()
-                    .and_then(|key| key.split_once(':').map(|(prefix, _)| prefix))
-                {
-                    let prefix_colon = format!("{prefix}:");
-                    keys.iter()
-                        .rev()
-                        .find(|key| key.starts_with(&prefix_colon))
-                        .cloned()
-                        .or_else(|| keys.first().cloned())
-                } else {
-                    keys.first().cloned()
-                }
-            }
-            ReconcileMode::RestoreHome => {
-                if let Some(home) = self.home_selected.as_ref().filter(|key| keys.contains(key)) {
-                    Some(home.clone())
-                } else {
-                    keys.first().cloned()
-                }
-            }
-        };
-        self.selected = chosen;
+        let retained = prev_key
+            .as_ref()
+            .filter(|key| keys.contains(key))
+            .or_else(|| {
+                let id = prev_id.as_deref()?;
+                keys.iter().find(|key| key_item_id(key) == Some(id))
+            });
+        self.selected = match mode {
+            ReconcileMode::RestoreHome => self
+                .home_selected
+                .as_ref()
+                .filter(|key| keys.contains(key))
+                .or_else(|| keys.first()),
+            // 手动选中后只能保留同一目标；若已失效，后续刷新也不能自动填补空选择。
+            _ if self.user_navigated => retained,
+            // 即时行、直接命中和匹配动作按显示顺序排列，未导航时始终跟随首项。
+            _ if !self.is_home_mode() => keys.first(),
+            ReconcileMode::ColumnChange => retained
+                .or_else(|| {
+                    let (prefix, _) = prev_key.as_ref()?.split_once(':')?;
+                    keys.iter().rev().find(|key| {
+                        key.split_once(':')
+                            .is_some_and(|(group, _)| group == prefix)
+                    })
+                })
+                .or_else(|| keys.first()),
+            ReconcileMode::Keep => retained.or_else(|| keys.first()),
+        }
+        .cloned();
         if self.is_home_mode() {
             self.home_selected = self.selected.clone();
         }
@@ -1774,7 +1783,7 @@ impl LauncherController {
         self.ensure_visible(selected.as_deref());
     }
 
-    /// 选中指定键；不存在时返回 false。首页模式下同步更新记住的首页选择。
+    /// 右键菜单和显式选择均需登记导航意图，失效时才能保留空选择。
     pub fn select_key(&mut self, key: &str) -> bool {
         let groups = self.build_groups();
         let exists = groups
@@ -1784,6 +1793,7 @@ impl LauncherController {
             return false;
         }
         self.selected = Some(key.to_owned());
+        self.user_navigated = true;
         if self.is_home_mode() {
             self.home_selected = self.selected.clone();
         }
@@ -1812,14 +1822,10 @@ impl LauncherController {
             return false;
         }
         let Some(current_key) = self.selected.as_deref() else {
-            self.select_key(&items[0].key);
-            self.user_navigated = true;
-            return true;
+            return self.select_key(&items[0].key);
         };
         let Some(current) = layout.item_rect(current_key) else {
-            self.select_key(&items[0].key);
-            self.user_navigated = true;
-            return true;
+            return self.select_key(&items[0].key);
         };
         let current_x = current.center_x();
         let current_y = current.center_y();
@@ -2146,18 +2152,40 @@ impl LauncherController {
     // 搜索、上下文与展开
     // ---------------------------------------------------------------------
 
+    /// 共用即时行固定键时必须比较真实打开目标，失效后保持空选择直到用户重新导航。
+    fn invalidate_changed_instant_target(&mut self, next: Option<&SearchOutcome>) {
+        if self.selected.as_deref() != Some(INSTANT_RESULT_KEY) {
+            return;
+        }
+        let previous = self
+            .data
+            .search
+            .as_ref()
+            .and_then(|value| value.instant.as_ref());
+        let upcoming = next.and_then(|value| value.instant.as_ref());
+        if previous.map(|value| value.open.id.as_str())
+            != upcoming.map(|value| value.open.id.as_str())
+        {
+            self.selected = None;
+            self.user_navigated = true;
+        }
+    }
+
     /// 回填宿主搜索结果；查询不匹配（旧查询迟到回复）直接丢弃并返回 false。
     ///
     /// 同一查询的结果更新按稳定 ID 保持选中；用户已主动导航且原目标消失时清空选择，
     /// 防止迟到重排导致回车误启动。不会抢走输入焦点或改动输入文本。
+    /// 即时结果可能晚于普通搜索回包到达：若用户尚未手动导航，新的即时结果行应提升
+    /// 为首选，保证输入编码等内容后直接回车执行即时命令而不是下组首个普通动作。
     pub fn set_search_outcome(&mut self, outcome: SearchOutcome) -> bool {
         let query = self.text.text().trim();
         if query.is_empty() || outcome.query != query {
             return false;
         }
+        self.invalidate_changed_instant_target(Some(&outcome));
         self.data.search = Some(outcome);
         let (key, id) = self.selected_snapshot();
-        self.reconcile(key, id, ReconcileMode::LateUpdate);
+        self.reconcile(key, id, ReconcileMode::Keep);
         true
     }
 
@@ -2305,7 +2333,7 @@ impl LauncherController {
         }
     }
 
-    /// 点击错误卡“重新扫描”：乐观清除提示并通知宿主清理失效入口。
+    /// 重扫只清除错误并请求刷新，保留手动导航标记，防止失效项被移除后回车误启动其他应用。
     pub fn rescan_after_failure(&mut self) {
         if let Some(error) = self.launch_error.take() {
             self.outbox.push(LauncherEvent::RescanRequested {
@@ -2640,6 +2668,9 @@ impl LauncherController {
         let in_recent = self.data.recent.iter().any(|recent| recent.id == item.id);
         let is_plugin_like = item.source == ItemSource::Plugin || item.kind == ItemKind::Command;
         let has_reveal = item.target.is_some() && !is_plugin_like;
+        // 查询匹配组中的临时内置入口不能固定、设别名或绑定独立快捷键；菜单项保持
+        // 原位但禁用，避免直接键盘快捷键或脏状态绕过约束写入持久化目录。
+        let persistent = !is_ephemeral_match_action_id(&item.id);
         vec![
             MenuEntryView {
                 action: ItemMenuAction::Open,
@@ -2677,7 +2708,7 @@ impl LauncherController {
                 danger: false,
                 dot: false,
                 separator_before: false,
-                enabled: true,
+                enabled: persistent,
             },
             MenuEntryView {
                 action: ItemMenuAction::SetAlias,
@@ -2687,7 +2718,7 @@ impl LauncherController {
                 danger: false,
                 dot: false,
                 separator_before: false,
-                enabled: true,
+                enabled: persistent,
             },
             MenuEntryView {
                 action: ItemMenuAction::SetShortcut,
@@ -2697,7 +2728,7 @@ impl LauncherController {
                 danger: false,
                 dot: false,
                 separator_before: false,
-                enabled: true,
+                enabled: persistent,
             },
             MenuEntryView {
                 action: ItemMenuAction::Reveal,
@@ -2827,12 +2858,19 @@ impl LauncherController {
                 });
             }
             ItemMenuAction::TogglePin => {
-                self.toggle_pinned(&item);
+                if !self.toggle_pinned(&item) {
+                    return false;
+                }
             }
             ItemMenuAction::SetAlias => {
-                let _ = self.open_alias_editor(&item.id);
+                if !self.open_alias_editor(&item.id) {
+                    return false;
+                }
             }
             ItemMenuAction::SetShortcut => {
+                if is_ephemeral_match_action_id(&item.id) {
+                    return false;
+                }
                 self.last_shortcut_request = Some(item.id.clone());
                 self.outbox.push(LauncherEvent::ShortcutRequested {
                     item_id: item.id.clone(),
@@ -2872,6 +2910,9 @@ impl LauncherController {
     /// 新固定项追加到末尾并裁剪到 24 项上限，与原型 `togglePinned` 一致；
     /// 固定项副本清除搜索命中高亮，避免首页复用条目时带出橙色染色。
     pub fn toggle_pinned_item(&mut self, item: &LauncherItem) -> bool {
+        if is_ephemeral_match_action_id(&item.id) {
+            return false;
+        }
         self.normalize_local_pinned();
         let pinned = self.data.pinned.iter().any(|entry| entry.id == item.id);
         if pinned {
@@ -3167,12 +3208,7 @@ impl LauncherController {
     /// 点击与键盘导航共用同一选中键与滚动可见逻辑，后续回车/点击都执行当前选中项；
     /// 标记 `user_navigated` 让迟到结果在原目标消失时清空选择，而不是回车误启动。
     pub fn click_select(&mut self, key: &str) -> bool {
-        if self.select_key(key) {
-            self.user_navigated = true;
-            true
-        } else {
-            false
-        }
+        self.select_key(key)
     }
 
     /// 发送“打开插件中心”意图（空态按钮与搜索入口共用）；不自行打开外部窗口。
@@ -3324,7 +3360,23 @@ impl LauncherController {
                 self.execute_selected();
                 true
             }
-            "up" | "down" | "left" | "right" => self.handle_arrow(&key, chord.shift),
+            "up" | "down" | "left" | "right" => {
+                let plain = !chord.ctrl && !chord.alt && !chord.shift && !chord.platform;
+                if plain && !self.build_groups().is_empty() {
+                    // 有结果时未修饰四方向键始终进入二维网格导航，不改输入光标；
+                    // 输入框保持焦点，后续字符仍按当前光标插入并触发搜索更新。
+                    let direction = match key.as_str() {
+                        "up" => MoveDirection::Up,
+                        "down" => MoveDirection::Down,
+                        "left" => MoveDirection::Left,
+                        _ => MoveDirection::Right,
+                    };
+                    self.move_selection(direction);
+                    true
+                } else {
+                    self.handle_arrow(&key, chord.shift)
+                }
+            }
             "home" => {
                 self.text.move_home(chord.shift);
                 true
@@ -3452,7 +3504,8 @@ impl LauncherController {
         self.outbox.push(LauncherEvent::HideRequested);
     }
 
-    /// 左右键先服务文本编辑与网格导航；上下键始终在网格间移动。
+    /// 无结果或带修饰键时保留原方向键语义：Shift 左右选择文本、无结果时左右移动光标，
+    /// 上下键仍尝试网格导航；有结果的未修饰四方向键已由 `handle_key` 直接导航。
     fn handle_arrow(&mut self, key: &str, shift: bool) -> bool {
         match key {
             "up" => {

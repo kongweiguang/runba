@@ -179,12 +179,12 @@ fn no_monitor(width: u32, height: u32, reason: String) -> WindowPlacement {
     }
 }
 
-/// 在给定显示器列表上计算上缘居中的窗口位置并夹取到工作区内部。
+/// 在给定显示器列表上计算水平、垂直居中的窗口位置并夹取到工作区内部。
 ///
-/// 有光标位置时优先使用光标所在显示器，否则使用主显示器或首个显示器；窗口宽度
-/// 超过工作区时收窄到工作区宽度，顶部留白按工作区高度 8% 且不小于 12、不超过
-/// 剩余高度，与共享 `placement::compute_placement` 的上缘策略一致，避免小屏或
-/// 高缩放时窗口越出可见范围。传入宽高按平台窗口坐标单位处理，`scale` 仅作参考。
+/// 有光标位置时优先使用光标所在显示器，否则使用主显示器或首个显示器；窗口宽高
+/// 超过工作区时收窄到对应边界，随后按实际尺寸在工作区内双向居中，与共享
+/// `placement::compute_placement` 的策略一致，避免小屏或高缩放时窗口越出可见范围。
+/// 传入宽高按平台窗口坐标单位处理，`scale` 仅作参考。
 fn place_window(
     width: u32,
     height: u32,
@@ -222,13 +222,10 @@ fn place_window(
     let placed_width = width.min(area_width).max(1);
     let placed_height = height.min(area_height).max(1);
     let centered_x = area_x as i64 + (i64::from(area_width) - i64::from(placed_width)) / 2;
-    let available_below_top = area_height.saturating_sub(placed_height);
-    let preferred_top = ((f64::from(area_height) * 0.08).round() as u32).max(12);
-    let top_gap = preferred_top.min(available_below_top);
-    let placed_y = area_y as i64 + i64::from(top_gap);
+    let centered_y = area_y as i64 + (i64::from(area_height) - i64::from(placed_height)) / 2;
     WindowPlacement {
-        x: centered_x as i32,
-        y: placed_y as i32,
+        x: centered_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        y: centered_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         width: placed_width,
         height: placed_height,
         monitor: Some(target.clone()),
@@ -1067,7 +1064,7 @@ mod tests {
         }
     }
 
-    /// 上缘居中定位在多屏、负坐标和小屏下都要夹取到工作区内部。
+    /// 双向居中定位在多屏、负坐标和小屏下都要夹取到工作区内部。
     #[test]
     fn placement_uses_cursor_monitor_and_clamps() {
         let monitors = vec![
@@ -1077,13 +1074,13 @@ mod tests {
         let primary = place_window(800, 480, &monitors, Some((100, 100)), None);
         assert_eq!(primary.monitor.as_ref().expect("有屏幕").name, "primary");
         assert_eq!(primary.x, 560);
-        assert_eq!(primary.y, (1080.0 * 0.08_f64).round() as i32);
+        assert_eq!(primary.y, (1080 - 480) / 2);
         assert_eq!((primary.width, primary.height), (800, 480));
 
         let left = place_window(800, 480, &monitors, Some((-100, 100)), None);
         assert_eq!(left.monitor.as_ref().expect("有屏幕").name, "left");
         assert_eq!(left.x, -1280 + (1280 - 800) / 2);
-        assert_eq!(left.y, (1024.0 * 0.08_f64).round() as i32);
+        assert_eq!(left.y, (1024 - 480) / 2);
 
         let tiny = place_window(
             1600,

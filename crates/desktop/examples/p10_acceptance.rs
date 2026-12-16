@@ -830,7 +830,7 @@ struct InProcessOutcome {
     screenshots: Vec<ScreenshotInfo>,
 }
 
-/// 在真实窗口里执行启动器主链路检查与暗亮截图；返回可写入报告的检查列表。
+/// 主链路需在真实窗口验证。视图等待失败标明对应操作，避免多个异步步骤共用同一超时报错。
 #[cfg(windows)]
 async fn run_in_process(
     cx: &mut AsyncApp,
@@ -1282,7 +1282,8 @@ async fn run_in_process(
             .alias_editor()
             .is_some()
     })
-    .await?;
+    .await
+    .map_err(|error| format!("Later 应用菜单打开别名编辑器：{error}"))?;
     type_text(cx, &session, "later").await?;
     pump(cx, &mut session, 2).await?;
     dispatch_key(cx, &session, "enter", None, false, false, false)?;
@@ -1334,7 +1335,8 @@ async fn run_in_process(
             && controller.selected_pinned_item_id() == Some(item_id.as_str())
             && controller.pinned_manage_buttons().len() == 7
     })
-    .await?;
+    .await
+    .map_err(|error| format!("展开全部固定项并选中首项，显示七个管理操作：{error}"))?;
     let (expanded_order, _) = pinned_view_snapshot(cx, &session);
     record(
         &mut checks,
@@ -1371,7 +1373,8 @@ async fn run_in_process(
             .alias_editor()
             .is_some_and(|editor| editor.original_alias.as_deref() == Some("demo"))
     })
-    .await?;
+    .await
+    .map_err(|error| format!("管理栏打开原别名 demo：{error}"))?;
     type_text(cx, &session, "later").await?;
     pump(cx, &mut session, 2).await?;
     dispatch_key(cx, &session, "enter", None, false, false, false)?;
@@ -1428,7 +1431,8 @@ async fn run_in_process(
             .alias_editor()
             .is_none()
     })
-    .await?;
+    .await
+    .map_err(|error| format!("保存新别名后关闭编辑器：{error}"))?;
     let recovered_alias = cx.update(|app| {
         let controller = session.view().read(app).controller();
         (
@@ -1457,7 +1461,8 @@ async fn run_in_process(
             .alias_editor()
             .is_some_and(|editor| editor.original_alias.as_deref() == Some("demo2"))
     })
-    .await?;
+    .await
+    .map_err(|error| format!("管理栏再次打开原别名 demo2：{error}"))?;
     type_text(cx, &session, "demo").await?;
     pump(cx, &mut session, 2).await?;
     dispatch_key(cx, &session, "enter", None, false, false, false)?;
@@ -1474,7 +1479,8 @@ async fn run_in_process(
             .alias_editor()
             .is_none()
     })
-    .await?;
+    .await
+    .map_err(|error| format!("还原别名后关闭编辑器：{error}"))?;
     record(
         &mut checks,
         "alias_conflict_recovery_persists",
@@ -1803,13 +1809,15 @@ async fn run_in_process(
     settle(cx, &mut session).await?;
     let reopened_query = cx.update(|app| session.view().read(app).controller().query().to_owned());
     let reopened_selected = selected_key(cx, &session);
+    let reopened_range = cx.update(|app| session.view().read(app).controller().text_selection());
     record(
         &mut checks,
         "reopen_restores_query_selection_and_history",
         reopened_query == "demo"
+            && reopened_range == (0..reopened_query.len())
             && reopened_selected.as_deref() == selected_after_search.as_deref()
             && session.state().recent_ids.first().map(String::as_str) == Some(item_id.as_str()),
-        format!("query={reopened_query:?} selected={reopened_selected:?}"),
+        format!("query={reopened_query:?} range={reopened_range:?} selected={reopened_selected:?}"),
     );
 
     // 启动失败：移除目标后回车，保留窗口与错误卡；点击重新扫描清理失效入口。
@@ -2179,7 +2187,7 @@ async fn type_text(cx: &mut AsyncApp, session: &LauncherRuntime, text: &str) -> 
     Ok(())
 }
 
-/// 派发真实鼠标点击事件，走 GPUI 命中测试与输入区鼠标按下处理器。
+/// GPUI 鼠标按上一帧命中，弹层关闭不一定改变窗口尺寸。先绘制当前帧，防止旧遮罩吞掉点击。
 #[cfg(windows)]
 async fn dispatch_mouse_click(
     cx: &mut AsyncApp,
@@ -2191,6 +2199,7 @@ async fn dispatch_mouse_click(
     let window = session.window().ok_or("窗口未打开，无法派发鼠标")?;
     let position = point(px(x), px(y));
     with_window(cx, window, |window, cx| {
+        window.draw(cx).clear(cx);
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
                 button,
@@ -2237,7 +2246,7 @@ fn dispatch_mouse_move(
     Ok(())
 }
 
-/// 用真实鼠标按下→拖动→抬起触发固定项内部拖拽重排（不访问系统拖放或剪贴板）。
+/// 与单击共用最新绘制帧的命中区域，拖动前必须先让刚关闭的编辑遮罩退出事件树。
 #[cfg(windows)]
 async fn dispatch_mouse_drag(
     cx: &mut AsyncApp,
@@ -2246,6 +2255,7 @@ async fn dispatch_mouse_drag(
     to: (f32, f32),
 ) -> Result<(), String> {
     let window = session.window().ok_or("窗口未打开，无法拖拽")?;
+    with_window(cx, window, |window, cx| window.draw(cx).clear(cx))?;
     dispatch_mouse_move(cx, session, from.0, from.1, None)?;
     with_window(cx, window, |window, cx| {
         window.dispatch_event(
@@ -2446,7 +2456,7 @@ async fn capture_if(
     }))
 }
 
-/// 子进程验收入口：先验真实 runba 进程，再在 GPUI 中验真实窗口链路与截图。
+/// 先验真实进程再验窗口。全局热键跨桌面共享，使用少见的 F23/F24 避开在用组合。
 #[cfg(windows)]
 fn run_child_acceptance(args: &Args) -> Result<Report, String> {
     let desktop_name =
@@ -2470,8 +2480,8 @@ fn run_child_acceptance(args: &Args) -> Result<Report, String> {
         &runba_exe,
         &root_text,
         &process_profile,
-        "Ctrl+Alt+Shift+F10",
-        "Ctrl+Alt+Shift+F9",
+        "Ctrl+Alt+Shift+F24",
+        "Ctrl+Alt+Shift+F23",
     )?;
 
     let outcome: Arc<Mutex<Option<Result<InProcessOutcome, String>>>> = Arc::new(Mutex::new(None));

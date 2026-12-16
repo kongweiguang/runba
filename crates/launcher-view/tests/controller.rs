@@ -16,7 +16,7 @@ use runba_launcher_view::sample::{
     BROKEN_ITEM_ID, BROKEN_REASON, sample_context_matches, sample_data, sample_first_run_data,
     sample_item, sample_search,
 };
-use runba_launcher_view::theme::ThemeKind;
+use runba_launcher_view::theme::{MIN_WINDOW_HEIGHT, NOTICE_GAP, ThemeKind};
 
 /// 800 宽暗色日常首页控制器。
 fn home(width: f32) -> LauncherController {
@@ -58,7 +58,7 @@ fn ctrl(key: &str) -> KeyChord {
     KeyChord::plain(key).ctrl()
 }
 
-/// 800 宽八列首页与 680 宽六列的截断、分组动作与列数变化回落规则。
+/// 八列缩为六列后，手动选择失去可见目标时保持空态，避免回退到另一个应用。
 #[test]
 fn width_change_reflows_groups_and_reconciles_selection() {
     let mut controller = home(800.0);
@@ -78,8 +78,7 @@ fn width_change_reflows_groups_and_reconciles_selection() {
     );
     assert_eq!(controller.selected_key(), Some("recent:app:zed"));
 
-    // 选中 8 列收起时可见的最后一项（第 16 项开发者设置），缩到 6 列后该格不可见，应回落到
-    // 同组最后仍可见的格子（第 12 项 v2rayN）而不是首项或悬空。
+    // 手动选中八列的第 16 项；缩到六列后目标不可见，必须清空而不是自动选中另一应用。
     for _ in 0..7 {
         assert!(controller.move_selection(MoveDirection::Right));
     }
@@ -94,17 +93,29 @@ fn width_change_reflows_groups_and_reconciles_selection() {
         Some("展开（26）")
     );
     assert_eq!(groups[1].items.len(), 6);
-    assert_eq!(controller.selected_key(), Some("recent:app:v2rayn"));
+    assert_eq!(controller.selected_key(), None);
+    assert!(
+        !controller.execute_selected(),
+        "目标消失后回车不得启动其他应用"
+    );
 
-    // 展开后 26 项在 6 列下 5 行，全部可见；收起时选中项仍在可见区。
+    // 展开后目标重现也不能自动恢复；用户再次导航才能重新选中。
+    let collapsed = controller.layout();
     controller.toggle_group(GroupKind::Recent);
     assert_eq!(keys(&controller, 0).len(), 26);
+    assert_eq!(controller.selected_key(), None);
+    assert!(controller.move_selection(MoveDirection::Down));
+    assert_eq!(controller.selected_key(), Some("recent:app:zed"));
+    // 内容超过可用视口时窗口按最大高度封顶并只滚动内容区。
     let layout = controller.layout();
+    let max_window_height = LauncherOptions::default().max_window_height;
     assert_eq!(layout.columns, 6);
-    assert_eq!(layout.content_height, 650.0);
-    assert_eq!(layout.viewport_height, 574.0);
-    assert_eq!(layout.height, 640.0);
-    assert!(layout.scroll_top <= 76.0 + 0.01);
+    assert!(layout.content_height > collapsed.content_height);
+    assert!(layout.content_height > layout.viewport_height + 1.0);
+    assert!((layout.height - max_window_height).abs() < 0.5);
+    assert!((layout.viewport_height - (max_window_height - layout.viewport_y)).abs() < 0.5);
+    let max_scroll = layout.content_height - layout.viewport_height;
+    assert!(layout.scroll_top <= max_scroll + 0.01);
 
     // 宽度回到 800：8 列、最近两行 16 项容量恢复。
     assert!(controller.set_width(800.0));
@@ -195,7 +206,7 @@ fn keyboard_navigation_across_groups_and_partial_last_row() {
     assert_eq!(compact.selected_key(), Some("recent:builtin:projects"));
 }
 
-/// 搜索未回填时为等待态；同一查询迟到结果按稳定 ID 保持，主动导航后目标消失清空选择不误启动。
+/// 同一查询的默认选择跟随最新排名，手动导航后的选择才绑定目标，失效时不得误启动。
 #[test]
 fn search_pending_late_results_and_stale_query() {
     let mut controller = home(800.0);
@@ -226,7 +237,7 @@ fn search_pending_late_results_and_stale_query() {
         .expect("控制面板应在 k 结果中");
     assert_eq!(control.highlights, vec![TextHighlight::new(0, 1)]);
 
-    // 未主动导航时迟到重排：原键仍在可见范围内则按 ID 保持；选中项消失则自动落到新首项。
+    // 原首项仍可见，但用户没有导航，迟到结果应提升新的首项。
     let mut reordered = sample_search("k");
     if let Some(position) = reordered
         .results
@@ -238,7 +249,8 @@ fn search_pending_late_results_and_stale_query() {
     }
     assert_eq!(reordered.results[2].item.id, "app:kerminal");
     assert!(controller.set_search_outcome(reordered.clone()));
-    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    assert!(!controller.has_user_navigated());
+    assert_eq!(controller.selected_key(), Some("results:app:krita"));
     reordered
         .results
         .retain(|hit| hit.item.id != "app:kerminal");
@@ -286,9 +298,14 @@ fn no_result_and_home_selection_restore() {
             .any(|event| matches!(event, LauncherEvent::QueryChanged { query } if query == "zzzz"))
     );
     assert!(controller.build_groups().is_empty());
-    assert_eq!(controller.layout().empty_kind, Some(EmptyKind::NoResults));
+    let layout = controller.layout();
+    assert_eq!(layout.empty_kind, Some(EmptyKind::NoResults));
     assert_eq!(controller.selected_key(), None);
-    assert_eq!(controller.layout().height, 370.0);
+    assert!(layout.content_height <= layout.viewport_height + 0.01);
+    assert!(
+        (layout.height - (layout.viewport_y + layout.viewport_height).max(MIN_WINDOW_HEIGHT)).abs()
+            < 0.01
+    );
 
     // Esc 清空查询：回到首页、恢复 vscode、搜索展开重置，但首页的最近展开状态保留。
     assert!(controller.handle_key(&key("escape")));
@@ -525,23 +542,42 @@ fn unicode_text_field_boundaries_and_selection() {
     assert!(controller.ime_replace_text(None, "ok"));
     let _ = controller.take_events();
     assert_eq!(controller.query(), "ok");
-    // 光标在中间：Left 优先移动光标，不改选中项。
+    // 结果存在时未修饰四方向键始终二维导航，不移动输入光标。
     controller.clear_input();
     let _ = controller.take_events();
     controller.set_query_text("k");
     let _ = controller.take_events();
     controller.set_search_outcome(sample_search("k"));
     assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    assert_eq!(controller.text_caret(), 1);
     assert!(controller.handle_key(&key("left")));
     assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
-    // 再左移已在开头 → 网格左移（首列无可移动目标，保持）。
-    assert!(controller.handle_key(&key("left")));
-    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
-    // 两次右移：第一次移动光标，第二次在末尾触发网格右移到 krita。
-    assert!(controller.handle_key(&key("right")));
-    assert_eq!(controller.selected_key(), Some("results:app:kerminal"));
+    assert_eq!(controller.text_caret(), 1);
     assert!(controller.handle_key(&key("right")));
     assert_eq!(controller.selected_key(), Some("results:app:krita"));
+    assert_eq!(controller.text_caret(), 1);
+    assert_eq!(controller.query(), "k");
+    // 上下跨行导航同样不改光标；Home 仍只移动输入光标。
+    assert!(controller.handle_key(&key("down")));
+    assert_ne!(controller.selected_key(), Some("results:app:krita"));
+    assert_eq!(controller.text_caret(), 1);
+    assert!(controller.handle_key(&key("home")));
+    assert_eq!(controller.text_caret(), 0);
+    let selected_after_home = controller.selected_key().map(str::to_owned);
+    // 光标在中间时未修饰 Right 仍导航网格，光标保持 0。
+    assert!(controller.handle_key(&key("right")));
+    assert_ne!(controller.selected_key(), selected_after_home.as_deref());
+    assert_eq!(controller.text_caret(), 0);
+    // Shift+Right 保留文本选区编辑，不改网格选中。
+    let selected_before_shift = controller.selected_key().map(str::to_owned);
+    assert!(controller.handle_key(&key("right").shift()));
+    assert_eq!(controller.selected_key(), selected_before_shift.as_deref());
+    assert_eq!(controller.text_selection(), 0..1);
+    // End 回末尾；继续输入直接更新查询，输入框焦点与光标位置保留。
+    assert!(controller.handle_key(&key("end")));
+    assert!(controller.ime_replace_text(None, "x"));
+    let _ = controller.take_events();
+    assert_eq!(controller.query(), "kx");
     // 全选替换会重置查询并重新等待搜索。
     assert!(controller.handle_key(&ctrl("a")));
     assert!(controller.ime_replace_text(None, "控制台"));
@@ -939,7 +975,7 @@ fn item_menu_placement_is_clamped_within_window() {
     assert!(menu.placement.left >= 12.0);
     assert!(menu.placement.top >= 12.0);
     assert!(menu.placement.left + menu.placement.width <= 800.0 - 12.0 + 0.01);
-    assert!(menu.placement.top + menu.placement.height <= 440.0 - 12.0 + 0.01);
+    assert!(menu.placement.top + menu.placement.height <= controller.layout().height - 12.0 + 0.01);
     assert_eq!(menu.placement.width, 248.0);
     assert_eq!(menu.placement.height, 6.0 * 2.0 + 24.0 + 7.0 * 33.0);
     controller.close_item_menu();
@@ -961,12 +997,14 @@ fn scroll_clamps_and_keeps_selection_visible() {
     let mut controller = home(680.0);
     controller.toggle_group(GroupKind::Recent);
     let layout = controller.layout();
-    assert_eq!(layout.content_height, 650.0);
-    assert_eq!(layout.viewport_height, 574.0);
+    let max_window_height = LauncherOptions::default().max_window_height;
+    assert!(layout.content_height > layout.viewport_height + 1.0);
+    assert!((layout.height - max_window_height).abs() < 0.5);
+    let max_scroll = layout.content_height - layout.viewport_height;
     assert!(!controller.scroll_by(-10.0));
     assert_eq!(controller.scroll_top(), 0.0);
     assert!(controller.scroll_by(500.0));
-    assert_eq!(controller.scroll_top(), 76.0);
+    assert!((controller.scroll_top() - max_scroll).abs() < 0.01);
     assert!(!controller.scroll_by(50.0));
     assert!(controller.scroll_by(-500.0));
     assert_eq!(controller.scroll_top(), 0.0);
@@ -985,7 +1023,46 @@ fn scroll_clamps_and_keeps_selection_visible() {
     let rect = layout.item_rect("recent:app:zed").expect("zed 可见");
     assert!(rect.y >= layout.scroll_top - 0.1);
     assert!(rect.bottom() <= layout.scroll_top + layout.viewport_height + 0.1);
-    assert!(layout.scroll_top < 76.0);
+    assert!(layout.scroll_top < max_scroll);
+}
+
+/// 重扫仅处理失败项，不能代替用户选择其他应用。连续回填和回车都应保留空选择。
+#[test]
+fn rescan_and_background_removal_require_fresh_navigation() {
+    let mut background = home(800.0);
+    assert!(background.select_key("recent:app:v2rayn"));
+    let mut data = background.data().clone();
+    data.recent.retain(|item| item.id != BROKEN_ITEM_ID);
+    background.set_data(data.clone());
+    assert_eq!(background.selected_key(), None);
+    assert!(!background.execute_selected());
+
+    let mut rescan = home(800.0);
+    for direction in ["down", "right", "right", "right"] {
+        assert!(rescan.handle_key(&key(direction)));
+    }
+    assert_eq!(rescan.selected_key(), Some("recent:app:v2rayn"));
+    rescan.show_launch_error(BROKEN_ITEM_ID, BROKEN_REASON);
+    rescan.rescan_after_failure();
+    assert!(rescan.has_user_navigated());
+    assert!(matches!(
+        rescan.take_events().as_slice(),
+        [LauncherEvent::RescanRequested { failed_item_id: Some(id) }] if id == BROKEN_ITEM_ID
+    ));
+    for _ in 0..2 {
+        rescan.set_data(data.clone());
+        assert_eq!(rescan.selected_key(), None);
+        assert!(rescan.handle_key(&key("enter")));
+        assert!(rescan.take_events().is_empty());
+        assert_eq!(rescan.selected_key(), None);
+    }
+    assert!(rescan.handle_key(&key("right")));
+    assert_eq!(rescan.selected_key(), Some("recent:app:zed"));
+    assert!(rescan.handle_key(&key("enter")));
+    assert!(matches!(
+        rescan.take_events().as_slice(),
+        [LauncherEvent::Execute { item }] if item.id == "app:zed"
+    ));
 }
 
 /// 启动失败提示高度、重试/重新扫描/诊断事件与清除后的布局恢复。
@@ -995,9 +1072,9 @@ fn launch_error_notice_and_recovery_events() {
     let base_height = controller.layout().height;
     controller.show_launch_error(BROKEN_ITEM_ID, BROKEN_REASON);
     let layout = controller.layout();
-    assert_eq!(layout.height, base_height + 74.0);
-    assert!(layout.notice.is_some());
-    assert_eq!(layout.notice.unwrap().height, 62.0);
+    let notice = layout.notice.expect("错误提示卡存在");
+    assert!(notice.height > 0.0);
+    assert_eq!(layout.height, base_height + notice.height + NOTICE_GAP);
     assert_eq!(
         controller.launch_error().map(|error| error.title.as_str()),
         Some("v2rayN.exe - 快捷方式")

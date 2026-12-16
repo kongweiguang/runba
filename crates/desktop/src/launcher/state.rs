@@ -11,7 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use runba_app_index::{AppEntry, AppIndex};
-use runba_contracts::{ItemId, ResultItem, ResultKind};
+use runba_contracts::{ItemId, ResultItem};
+use runba_launcher_view::model::is_ephemeral_match_action_id;
 use runba_launcher_view::{
     IconSpec, ItemKind, ItemSource, LauncherData, LauncherItem, SearchHit as ViewSearchHit,
     SearchOutcome as ViewSearchOutcome, normalize_alias_input,
@@ -34,6 +35,13 @@ pub const MAX_HISTORY_EVENTS: usize = 512;
 pub const MAX_SUGGESTED_APPS: usize = 16;
 /// 与 P21 设置页一致的别名条数上限，防止导入或损坏数据把别名映射无限放大。
 pub const MAX_ALIAS_ENTRIES: usize = 256;
+
+/// 插件和自定义动作的查询可能包含正文、命令参数或私密网址。
+/// 仅保留其全局使用记录，实时学习、快照读写与重启重放均遵循同一条规则。
+pub(super) fn should_persist_history_query(item_id: &str) -> bool {
+    let id = item_id.trim();
+    !id.starts_with("plugin:") && !id.starts_with("user:")
+}
 
 /// 单次应用使用记录，用来在重启后按时间顺序重放 P08 的全局/查询历史加分。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,8 +94,8 @@ impl Default for LauncherPersistedState {
 impl LauncherPersistedState {
     /// 把反序列化得到的不可信状态收敛到稳定上限与合法键值。
     ///
-    /// 去重时保留第一次出现的顺序（最近使用/固定项顺序即用户可见顺序），
-    /// 拒绝空 ID、控制字符和控制字符别名；损坏条目跳过而不是让整个启动失败。
+    /// 去重时保留原顺序，拒绝非法 ID/别名，并剥离旧插件及自定义动作的输入正文；
+    /// 调用前必须验证状态版本，避免未来版本的未知字段被降级丢弃。
     pub fn sanitized(mut self) -> Self {
         self.version = PERSISTED_STATE_VERSION;
         // 别名先归一化再按 ASCII 小写去重，重复冲突只保留排序靠前的稳定 ID，
@@ -95,7 +103,7 @@ impl LauncherPersistedState {
         let mut aliases = BTreeMap::new();
         let mut seen_aliases = BTreeSet::new();
         for (id, alias) in std::mem::take(&mut self.aliases) {
-            if !valid_item_id(&id) {
+            if !valid_item_id(&id) || is_ephemeral_match_action_id(&id) {
                 continue;
             }
             let Ok(Some(alias)) = normalize_alias_input(&alias) else {
@@ -114,11 +122,12 @@ impl LauncherPersistedState {
         self.recent_ids = sanitize_ids(std::mem::take(&mut self.recent_ids), MAX_RECENT_ITEMS);
         let mut history = Vec::with_capacity(self.history.len().min(MAX_HISTORY_EVENTS));
         for event in std::mem::take(&mut self.history) {
-            if !valid_item_id(&event.id) {
+            if !valid_item_id(&event.id) || is_ephemeral_match_action_id(&event.id) {
                 continue;
             }
             let query = event
                 .query
+                .filter(|_| should_persist_history_query(&event.id))
                 .map(|query| query.trim().to_owned())
                 .filter(|query| !query.is_empty() && query.chars().count() <= 128);
             history.push(LauncherHistoryEvent {
@@ -139,18 +148,28 @@ impl LauncherPersistedState {
         self.recent_ids.is_empty() && self.pinned_ids.is_empty() && self.history.is_empty()
     }
 
-    /// 把持久化的别名与历史重放到 P08 引擎，保证重启后的别名优先级和排序加分延续。
+    /// 旧快照可能未经清理，重放时再次隔离插件正文与自定义参数，只为这些条目恢复使用频次。
     ///
     /// 非法别名在 `sanitized` 已过滤；这里仍忽略设置错误，因为单个坏别名不应
     /// 阻断启动器加载其余索引与历史。历史按最旧到最新顺序重放，P08 的单调序号
     /// 因此能还原最近使用顺序。
     pub fn apply_to_engine(&self, engine: &mut SearchEngine) {
         for (id, alias) in &self.aliases {
+            if is_ephemeral_match_action_id(id) {
+                continue;
+            }
             let _ = engine.set_alias(&ItemId(id.clone()), alias);
         }
         for event in &self.history {
+            if is_ephemeral_match_action_id(&event.id) {
+                continue;
+            }
             let id = ItemId(event.id.clone());
-            match event.query.as_deref() {
+            match event
+                .query
+                .as_deref()
+                .filter(|_| should_persist_history_query(&event.id))
+            {
                 Some(query) if !query.trim().is_empty() => engine.record_selection(&id, query),
                 _ => engine.record_use(&id),
             }
@@ -159,11 +178,10 @@ impl LauncherPersistedState {
 
     /// 记录一次成功启动：移动最近使用到首位、追加历史并裁剪到固定上限。
     ///
-    /// 只在真实启动成功后调用，失败启动不进入历史；查询为空白时视为首页直接
-    /// 启动，只更新全局频率。ID 与查询均来自已展示/当前输入，按稳定 ID 存储。
+    /// 仅记录成功启动。对插件和自定义动作保留最近使用与历史次数，避免把输入正文写入快照。
     pub fn record_launch(&mut self, item_id: &str, query: Option<&str>) {
         let item_id = item_id.trim();
-        if !valid_item_id(item_id) {
+        if !valid_item_id(item_id) || is_ephemeral_match_action_id(item_id) {
             return;
         }
         self.recent_ids.retain(|existing| existing != item_id);
@@ -172,6 +190,7 @@ impl LauncherPersistedState {
             self.recent_ids.truncate(MAX_RECENT_ITEMS);
         }
         let query = query
+            .filter(|_| should_persist_history_query(item_id))
             .map(str::trim)
             .filter(|query| !query.is_empty())
             .map(str::to_owned);
@@ -196,6 +215,9 @@ impl LauncherPersistedState {
     ) -> Result<bool, String> {
         if !valid_item_id(item_id) {
             return Err("条目 ID 无效".to_owned());
+        }
+        if is_ephemeral_match_action_id(item_id) {
+            return Err("临时入口不支持设置别名".to_owned());
         }
         let normalized = normalize_alias_input(alias.unwrap_or(""))?;
         let Some(alias) = normalized else {
@@ -239,6 +261,9 @@ impl LauncherPersistedState {
             if !valid_item_id(&item_id) {
                 return Err("条目 ID 无效".to_owned());
             }
+            if is_ephemeral_match_action_id(&item_id) {
+                return Err("临时入口不支持设置别名".to_owned());
+            }
             let Some(alias) = normalize_alias_input(&alias)? else {
                 return Err("别名不能为空".to_owned());
             };
@@ -256,7 +281,7 @@ impl LauncherPersistedState {
 
     /// 更新固定项顺序；新固定项追加在末尾并裁掉最早项，与 P09 控制器行为一致。
     pub fn set_pinned(&mut self, item_id: &str, pinned: bool) -> bool {
-        if !valid_item_id(item_id) {
+        if !valid_item_id(item_id) || is_ephemeral_match_action_id(item_id) {
             return false;
         }
         let existed = self.pinned_ids.iter().any(|id| id == item_id);
@@ -287,6 +312,7 @@ impl LauncherPersistedState {
         let mut seen = HashSet::new();
         for id in ordered_ids {
             if !valid_item_id(id)
+                || is_ephemeral_match_action_id(id)
                 || !self.pinned_ids.iter().any(|existing| existing == id)
                 || !seen.insert(id.as_str())
             {
@@ -353,7 +379,10 @@ fn valid_item_id(id: &str) -> bool {
 fn sanitize_ids(ids: Vec<String>, cap: usize) -> Vec<String> {
     let mut result = Vec::new();
     for id in ids {
-        if !valid_item_id(&id) || result.iter().any(|existing| existing == &id) {
+        if !valid_item_id(&id)
+            || is_ephemeral_match_action_id(&id)
+            || result.iter().any(|existing| existing == &id)
+        {
             continue;
         }
         result.push(id);
@@ -444,22 +473,21 @@ pub fn build_launcher_data(
     }
 }
 
-/// 把 P08 契约结果转换为 P09 视图结果；应用条目补上真实路径与已加载图标，
-/// 应用进入“搜索结果”，命令/自定义入口进入“匹配结果”等待后续插件接线。
+/// 把 P08 契约结果与宿主计算的动作转换为 P09 视图结果。
+///
+/// 所有直接命中（应用、插件命令、自定义入口）都进入上组“搜索结果”，由网格按
+/// 稳定 ID 去重；下组“匹配结果”只接收调用方按当前查询独立计算的可执行动作，
+/// 因此存在名称搜索结果时仍能展示可用动作，也不会把名称命中误当成内容处理能力。
 pub fn convert_search_outcome(
     outcome: &runba_search::SearchOutcome,
     catalog: &HashMap<String, LauncherItem>,
+    matches: Vec<LauncherItem>,
 ) -> ViewSearchOutcome {
-    let mut results = Vec::new();
-    let mut matches = Vec::new();
-    for hit in &outcome.hits {
-        let item = launcher_item_from_result(&hit.item, catalog);
-        if hit.item.kind == ResultKind::Application {
-            results.push(ViewSearchHit::new(item));
-        } else {
-            matches.push(item);
-        }
-    }
+    let results = outcome
+        .hits
+        .iter()
+        .map(|hit| ViewSearchHit::new(launcher_item_from_result(&hit.item, catalog)))
+        .collect();
     ViewSearchOutcome {
         query: outcome.query.clone(),
         results,
@@ -485,6 +513,10 @@ fn launcher_item_from_result(
 }
 
 /// 图标异步回调后同步更新已展示搜索结果的图标，避免下次查询前仍显示占位图标。
+///
+/// 上组现在同时包含应用与命令：只有应用需要用宿主目录覆盖启动目标，命令保留契约
+/// 生成的动作目标，但仍同步真实图标与 accepts 元数据；下组内置插件中心动作不在
+/// 目录中，补丁不会改写它。
 pub fn patch_search_icons(
     outcome: &mut ViewSearchOutcome,
     catalog: &HashMap<String, LauncherItem>,
@@ -492,7 +524,10 @@ pub fn patch_search_icons(
     for hit in &mut outcome.results {
         if let Some(host_item) = catalog.get(&hit.item.id) {
             hit.item.icon = host_item.icon.clone();
-            hit.item.target = host_item.target.clone();
+            hit.item.accepts = host_item.accepts.clone();
+            if hit.item.kind == ItemKind::Application {
+                hit.item.target = host_item.target.clone();
+            }
         }
         hit.highlights = hit.item.highlights.clone();
     }
@@ -507,6 +542,105 @@ pub fn patch_search_icons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 临时内置匹配动作不得进入固定/最近/别名/历史，旧状态载入时直接清理。
+    #[test]
+    fn ephemeral_match_action_is_purged_and_rejected() {
+        let builtin = runba_launcher_view::model::PLUGIN_CENTER_SEARCH_ACTION_ID;
+        let state = LauncherPersistedState {
+            aliases: [
+                (builtin.to_owned(), "bad".to_owned()),
+                ("app:a".to_owned(), "chat".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            pinned_ids: vec![builtin.to_owned(), "app:a".to_owned()],
+            recent_ids: vec![builtin.to_owned(), "app:a".to_owned()],
+            history: vec![
+                LauncherHistoryEvent {
+                    id: builtin.to_owned(),
+                    query: Some("wx".to_owned()),
+                },
+                LauncherHistoryEvent {
+                    id: "app:a".to_owned(),
+                    query: Some("chat".to_owned()),
+                },
+            ],
+            window_pinned: true,
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(!state.aliases.contains_key(builtin));
+        assert!(state.aliases.contains_key("app:a"));
+        assert_eq!(state.pinned_ids, vec!["app:a"]);
+        assert_eq!(state.recent_ids, vec!["app:a"]);
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history[0].id, "app:a");
+        assert!(state.window_pinned);
+
+        let mut state = LauncherPersistedState::default();
+        assert!(!state.set_pinned(builtin, true));
+        assert!(state.aliases.is_empty());
+        assert!(state.set_alias_checked(builtin, Some("bad")).is_err());
+        state.record_launch(builtin, Some("wx"));
+        assert!(state.recent_ids.is_empty());
+        assert!(state.history.is_empty());
+        let mut dirty = BTreeMap::new();
+        dirty.insert(builtin.to_owned(), "bad".to_owned());
+        assert!(state.replace_aliases_checked(dirty).is_err());
+    }
+
+    /// 插件执行及旧快照的正文均不进入持久化历史；普通应用查询学习仍可用。
+    #[test]
+    fn plugin_history_omits_sensitive_input_and_sanitizes_legacy() {
+        let mut state = LauncherPersistedState::default();
+        state.record_launch(
+            "plugin:qr:generate",
+            Some("https://example.test/?token=secret"),
+        );
+        state.record_launch("app:editor", Some("edit"));
+        assert_eq!(state.history[0].query, None);
+        assert_eq!(state.history[1].query.as_deref(), Some("edit"));
+        state.history[0].query = Some("{\"password\":\"secret\"}".into());
+        assert_eq!(state.sanitized().history[0].query, None);
+    }
+
+    /// 旧版的自定义动作参数既不能随原快照重放，也不能在清理后再次落盘。
+    /// 单独保留应用的查询学习作对照，避免误关全部历史。
+    #[test]
+    fn custom_history_is_usage_only_before_and_after_sanitizing() {
+        let legacy: LauncherPersistedState = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "recentIds": ["user:custom:2", "user:custom:1"],
+            "history": [
+                {"id":"user:custom:1", "query":"cmd private-argument"},
+                {"id":"user:custom:2", "query":"web private-search"},
+                {"id":"user:custom:1", "query":"cmd private-again"},
+                {"id":"plugin:demo:run", "query":"private-plugin"}
+            ]
+        }))
+        .unwrap();
+        let clean = legacy.clone().sanitized();
+        for state in [&legacy, &clean] {
+            let mut engine = SearchEngine::new();
+            state.apply_to_engine(&mut engine);
+            assert_eq!(engine.history_len(), 3);
+            assert_eq!(engine.query_history_len(), 0, "仅重放全局使用频率");
+        }
+        assert_eq!(clean.recent_ids, legacy.recent_ids);
+        assert_eq!(clean.history.len(), legacy.history.len());
+        assert!(clean.history.iter().all(|event| event.query.is_none()));
+        assert!(!serde_json::to_string(&clean).unwrap().contains("private-"));
+        let mut fresh = LauncherPersistedState::default();
+        fresh.record_launch("user:custom:3", Some("note private-template"));
+        fresh.record_launch("app:editor", Some("edit"));
+        assert_eq!(fresh.history[0].query, None);
+        assert_eq!(fresh.history[1].query.as_deref(), Some("edit"));
+        let mut engine = SearchEngine::new();
+        fresh.apply_to_engine(&mut engine);
+        assert_eq!(engine.history_len(), 2);
+        assert_eq!(engine.query_history_len(), 1);
+    }
 
     /// 持久化状态需要裁剪超限列表、过滤非法项并保留最近/固定顺序。
     #[test]

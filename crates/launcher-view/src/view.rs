@@ -16,10 +16,10 @@ use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, ClickEvent, ClipboardItem,
     Context, DragMoveEvent, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle,
     HoverListenerMode, Hsla, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, Render, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, img,
-    linear_color_stop, linear_gradient, point, px, rgba, size, svg,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, StyledText, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, rgba, size, svg,
 };
 
 use crate::controller::{
@@ -32,13 +32,15 @@ use crate::controller::{
 use crate::icons::{
     BRAND_LOGO_SVG, cached_empty_art, cached_icon_image, custom_png_image, mono_svg,
 };
+use crate::layout;
 use crate::model::{
     ActionFeedback, BrandMenuAction, FeedbackAction, FeedbackKind, ItemMenuAction, LauncherContext,
     LauncherData, LauncherEvent, LauncherItem, PanelCompositionProbe, PanelState, SearchOutcome,
 };
+use crate::platform_glass::{self, SurfaceMode, SurfacePlan};
 use crate::theme::{
-    CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, FIRST_NOTE_HEIGHT, GROUP_GAP,
-    GROUP_HEAD_HEIGHT, ICON_BOX, ICON_VISIBLE, INSTANT_ROW_HEIGHT, LanguageKind, NOTICE_GAP,
+    CELL_HEIGHT, CHIPS_HEIGHT, CONTENT_PAD_BOTTOM, CONTENT_PAD_X, GROUP_GAP, GROUP_HEAD_HEIGHT,
+    ICON_BOX, ICON_VISIBLE, INSTANT_ROW_HEIGHT, LanguageKind, LauncherSurface, NOTICE_GAP,
     NOTICE_HEIGHT, RADIUS_TILE, RADIUS_WINDOW, TOPBAR_HEIGHT, ThemeKind, ThemePalette,
     display_font, mono_font, ui_font,
 };
@@ -123,14 +125,14 @@ enum PanelTopbarButton {
 }
 
 impl PanelTopbarButton {
-    /// 返回固定的双语提示文案；不随语言设置隐藏英文，便于跨语言核对。
+    /// 返回简洁中文提示；去掉双语斜杠小字，降低悬停时的视觉干扰。
     fn label(self, pinned: bool) -> &'static str {
         match self {
-            Self::Back => "返回 / Back",
-            Self::Detach => "独立打开 / Open in window",
-            Self::Pin if pinned => "取消固定 / Unpin",
-            Self::Pin => "固定 / Pin",
-            Self::Close => "关闭 / Close",
+            Self::Back => "返回",
+            Self::Detach => "独立打开",
+            Self::Pin if pinned => "取消固定",
+            Self::Pin => "固定",
+            Self::Close => "关闭",
         }
     }
 }
@@ -142,6 +144,17 @@ const PANEL_DETACH_BUTTON_WIDTH: f32 = 148.0;
 const PANEL_DETACH_BUTTON_HEIGHT: f32 = 34.0;
 const PANEL_DETACH_CARD_PAD: f32 = 18.0;
 const PANEL_DETACH_BUTTON_GAP: f32 = 10.0;
+
+/// 空白区域按住拖动时的状态：记录按下位置、抓取客户区坐标与是否已越过阈值。
+///
+/// 每次移动只施加当前客户区位置相对抓取点的差值，由平台按外矩形平移窗口，
+/// 因此不依赖 GPUI 缓存的窗口原点，也不会在多步拖动中丢失边框偏移或累积漂移。
+#[derive(Clone, Copy, Debug)]
+struct WindowDragState {
+    start_client: Point<Pixels>,
+    grab_client: Point<Pixels>,
+    active: bool,
+}
 
 /// 启动器视图实体；宿主通过公开方法喂入真实数据，并订阅 `LauncherEvent` 执行动作。
 pub struct LauncherView {
@@ -157,6 +170,9 @@ pub struct LauncherView {
     frame_observer: Option<FrameObserver>,
     _activation_subscription: Option<gpui_kit::Subscription>,
     _focus_redirect_subscription: Option<gpui_kit::Subscription>,
+    surface_plan: SurfacePlan,
+    surface_applied_theme: Option<ThemeKind>,
+    window_drag: Option<WindowDragState>,
 }
 
 impl EventEmitter<LauncherEvent> for LauncherView {}
@@ -177,6 +193,13 @@ impl LauncherView {
             frame_observer: None,
             _activation_subscription: None,
             _focus_redirect_subscription: None,
+            surface_plan: SurfacePlan {
+                mode: SurfaceMode::Solid,
+                rounded: false,
+                reason: "uninitialized",
+            },
+            surface_applied_theme: None,
+            window_drag: None,
         }
     }
 
@@ -196,6 +219,10 @@ impl LauncherView {
     /// 该句柄收到焦点时立即通过面板恢复回调转交真实 AppView，并在重新激活/重新显示时
     /// 只恢复当前输入目标。菜单高亮仍由状态绘制，不创建独立焦点句柄。
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 重新附着/重建窗口时重置表面与拖动状态，确保新 HWND 重新套用 DWM 属性，
+        // 并重新读取系统透明开关；旧窗口的拖动候选不能延续到新窗口。
+        self.surface_applied_theme = None;
+        self.window_drag = None;
         let _ = self.focus_active_target(window, cx);
         self.window_was_active = window.is_window_active();
         self._activation_subscription =
@@ -203,11 +230,15 @@ impl LauncherView {
                 let active = window.is_window_active();
                 if active {
                     this.window_was_active = true;
+                    // 系统透明效果可能在应用运行期间被切换，重新激活时重查一次；
+                    // 渲染阶段会按新的降级策略重绘根背景，不改变前景透明度。
+                    this.surface_applied_theme = None;
                     let _ = this.focus_active_target(window, cx);
                     cx.notify();
                 } else {
                     // 只在真实 active→inactive 转折且无浮层/固定态时发一次失焦事件，
                     // 避免隐藏窗口、程序化移除窗口或弹层期间反复触发自动隐藏。
+                    this.window_drag = None;
                     let was_active = this.window_was_active;
                     this.window_was_active = false;
                     if was_active && !this.window_focus_loss_suppressed() {
@@ -226,6 +257,109 @@ impl LauncherView {
                 }
             }));
         cx.notify();
+    }
+
+    /// 按当前主题同步窗口表面策略；只在窗口重新附着、主题变化或重新激活时执行。
+    ///
+    /// 应用策略会查询系统透明开关并写入 DWM 圆角/背景类型；实际背景色板在当帧
+    /// 渲染时按返回的 `surface_plan` 选择，因此降级切换不会残留半透明画面。
+    fn sync_window_surface(&mut self, window: &mut Window) {
+        let theme = self.controller.theme();
+        if self.surface_applied_theme == Some(theme) {
+            return;
+        }
+        self.surface_plan = platform_glass::apply_surface(window, theme);
+        self.surface_applied_theme = Some(theme);
+    }
+
+    /// 在非交互区域按下鼠标左键时登记窗口拖动候选。
+    ///
+    /// 只在位移超过阈值后才移动窗口，所以普通点击仍能聚焦输入框或关闭浮层；
+    /// macOS/Linux 直接交给合成器原生移动，Windows 由全局鼠标移动监听驱动窗口平移。
+    fn begin_window_drag(&mut self, event: &MouseDownEvent, window: &mut Window) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        if !platform_glass::uses_app_owned_drag() {
+            window.start_window_move();
+            return;
+        }
+        self.window_drag = Some(WindowDragState {
+            start_client: event.position,
+            grab_client: event.position,
+            active: false,
+        });
+    }
+
+    /// 输入栏按下时判断是否落在可拖动空白区。
+    ///
+    /// 查询为空时整栏视为空白，点击仍会聚焦并在抬起前不移动窗口；有正文时按
+    /// 实际排版宽度测出正文右边界，只放开右侧空白并避开清除按钮，保证文本定位
+    /// 与选择不被拖动抢占。
+    fn input_click_allows_window_drag(&self, position: Point<Pixels>, window: &mut Window) -> bool {
+        let query = self.controller.query();
+        let width = self.controller.width();
+        let input_left = CONTENT_PAD_X;
+        let input_right = input_left + layout::topbar_input_width(width);
+        let query_empty = query.is_empty();
+        let text_width = if query_empty {
+            0.0
+        } else {
+            let run = TextRun {
+                len: query.len(),
+                font: display_font(460.0),
+                color: rgba(0x00000000).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(
+                SharedString::from(query.to_owned()),
+                px(23.0 * self.controller.font_scale()),
+                std::slice::from_ref(&run),
+                None,
+            );
+            line.width().as_f32()
+        };
+        let has_clear = !query_empty || self.controller.context().is_some();
+        layout::is_blank_input_drag(
+            query_empty,
+            position.x.as_f32(),
+            input_left,
+            input_right,
+            text_width,
+            has_clear,
+        )
+    }
+
+    /// 全局鼠标移动回调：达到阈值后按抓取点平移真实窗口。
+    ///
+    /// 每次事件相对抓取客户区坐标的差就是本次需要施加的窗口位移；窗口移动后
+    /// 客户区坐标随之回落，仍能把指针固定在按下位置，连续多步拖动也不会累积漂移。
+    fn handle_window_drag_move(&mut self, event: &MouseMoveEvent, window: &mut Window) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.window_drag = None;
+            return;
+        }
+        let Some(state) = self.window_drag.as_mut() else {
+            return;
+        };
+        if !state.active {
+            let dx = (event.position.x - state.start_client.x).as_f32();
+            let dy = (event.position.y - state.start_client.y).as_f32();
+            if dx.hypot(dy) < layout::WINDOW_DRAG_THRESHOLD {
+                return;
+            }
+            state.active = true;
+        }
+        let dx = (event.position.x - state.grab_client.x).as_f32();
+        let dy = (event.position.y - state.grab_client.y).as_f32();
+        let _ = platform_glass::move_window_by(window, dx, dy);
+    }
+
+    /// 鼠标抬起时结束窗口拖动状态，避免旧的候选影响后续点击与文本选择。
+    fn finish_window_drag(&mut self, _event: &MouseUpEvent) {
+        self.window_drag = None;
     }
 
     /// 为当前嵌入式面板绑定真实焦点恢复回调。
@@ -511,6 +645,8 @@ impl LauncherView {
         view: AnyView,
         cx: &mut Context<Self>,
     ) {
+        // 切页/新建面板时清掉旧标题栏的拖动候选，避免旧抓取坐标在新页面里生效。
+        self.window_drag = None;
         self.panel = Some(PanelState {
             title: title.into(),
             subtitle,
@@ -536,7 +672,11 @@ impl LauncherView {
     }
 
     /// 关闭嵌入式面板，回到启动器原有查询/选中/展开/滚动状态。
+    ///
+    /// 返回主窗口前必须清掉面板标题栏可能留下的拖动状态；否则随后在搜索正文里
+    /// 按下并移动时，会沿用旧面板的抓取坐标让窗口突然跳动。
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        self.window_drag = None;
         self.panel_focus_restorer = None;
         self.hovered_panel_button = None;
         if self.panel.take().is_some() {
@@ -570,6 +710,8 @@ impl LauncherView {
 
     /// 等价于点击面板顶栏返回按钮：发出返回意图，由宿主关闭面板并恢复焦点。
     pub fn request_panel_back(&mut self, cx: &mut Context<Self>) {
+        // 返回意图发出即结束拖动，宿主异步关闭面板期间也不会残留候选坐标。
+        self.window_drag = None;
         if self.panel.is_some() {
             cx.emit(LauncherEvent::PanelBackRequested);
         }
@@ -792,7 +934,8 @@ impl LauncherView {
         if !self.panel_escape_requested(event, window, cx) {
             return;
         }
-        // 分离确认弹层属于宿主对话框：Esc 先取消弹层并保留面板，不关闭整个面板。
+        // Esc 返回或取消弹层时同样清理拖动候选，避免键盘切页后残留鼠标抓取状态。
+        self.window_drag = None;
         if self
             .panel
             .as_ref()
@@ -1105,10 +1248,12 @@ impl Render for LauncherView {
     /// 下一帧按 `LauncherLayout` 的目标尺寸校正后再由本函数稳定收敛；连续不匹配时只挂一次
     /// next-frame 回调，避免每帧重复调度。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_window_surface(window);
         let viewport = window.viewport_size();
         let groups = self.controller.build_groups();
         let layout = self.controller.layout_for(&groups);
         let theme = ThemePalette::for_kind(self.controller.theme());
+        let surface = theme.launcher_surface(self.surface_plan.is_glass());
         let target_height = self.desired_window_height();
         let width_mismatch = (viewport.width.as_f32() - layout.width).abs() > 0.5;
         let height_mismatch = (viewport.height.as_f32() - target_height).abs() > 0.5;
@@ -1151,7 +1296,7 @@ impl Render for LauncherView {
         if self.panel.is_some() {
             self.build_panel_root(theme, frame_info, cx)
         } else {
-            self.build_root(layout, groups, theme, frame_info, cx)
+            self.build_root(layout, groups, theme, surface, frame_info, cx)
         }
     }
 }
@@ -1167,12 +1312,16 @@ impl LauncherView {
         layout: LauncherLayout,
         groups: Vec<GroupRender>,
         theme: ThemePalette,
+        surface: LauncherSurface,
         frame_info: Option<FrameInfo>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut children: Vec<AnyElement> = Vec::new();
+        // 0. 非交互区域拖动底板：绘制在最底层，交互控件用 occlude 阻断命中后，
+        // 顶栏留白、分组间隙与底部留白都通过同一个拖动入口响应。
+        children.push(self.build_window_drag_surface(cx));
 
-        // 1. 顶部输入区：固定 66 高，查询画布 + 清除按钮 + 品牌入口。
+        // 1. 顶部输入区：固定高度，查询画布 + 清除按钮 + 品牌入口。
         children.push(self.build_topbar(&layout, theme, cx));
 
         // 2. 上下文标签行（仅在拖入/粘贴后出现）。
@@ -1255,6 +1404,8 @@ impl LauncherView {
         if let (Some(observer), Some(info)) = (&self.frame_observer, frame_info) {
             children.push(self.build_frame_probe(observer.clone(), info));
         }
+        // 拖动监听画布只注册全局鼠标监听，不拦截任何命中；放在最后不影响视觉顺序。
+        children.push(self.build_window_drag_listeners(cx));
 
         div()
             .id("runba-launcher-root")
@@ -1265,11 +1416,11 @@ impl LauncherView {
             .overflow_hidden()
             .rounded(px(RADIUS_WINDOW))
             .border_1()
-            .border_color(theme.border)
+            .border_color(surface.border)
             .bg(linear_gradient(
                 180.0,
-                linear_color_stop(theme.win_top, 0.0),
-                linear_color_stop(theme.win_bottom, 1.0),
+                linear_color_stop(surface.top, 0.0),
+                linear_color_stop(surface.bottom, 1.0),
             ))
             .font(ui_font(450.0))
             .text_color(theme.text)
@@ -1295,6 +1446,65 @@ impl LauncherView {
                 },
             ))
             .children(children)
+            .into_any_element()
+    }
+
+    /// 构建底层窗口拖动底板：无视觉、绝对覆盖整窗，被上层交互控件阻挡后才失效。
+    ///
+    /// 底板本身不绘制任何元素，不会影响透明/玻璃观感；只有上层没有 occlude 的
+    /// 空白区域才会命中它并开始记录拖动候选。
+    fn build_window_drag_surface(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("runba-window-drag-surface")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, _cx| {
+                    this.begin_window_drag(event, window);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 注册全局鼠标移动/抬起监听，处理窗口拖动并覆盖指针移出客户区后的持续拖动。
+    ///
+    /// 监听在绘制阶段登记、下一帧重建；使用实体弱引用更新视图状态，不创建额外
+    /// 焦点或命中元素，避免影响键盘与输入法路径。
+    fn build_window_drag_listeners(&self, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity();
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .child(canvas(
+                |_bounds, _window, _cx| {},
+                move |_bounds, _state, window, _cx| {
+                    let move_entity = entity.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
+                        if phase == gpui_kit::DispatchPhase::Bubble
+                            && move_entity.read_with(app, |view, _| view.window_drag.is_some())
+                        {
+                            move_entity.update(app, |view, _cx| {
+                                view.handle_window_drag_move(event, window);
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, app| {
+                        if phase == gpui_kit::DispatchPhase::Bubble
+                            && entity.read_with(app, |view, _| view.window_drag.is_some())
+                        {
+                            entity.update(app, |view, _cx| {
+                                view.finish_window_drag(event);
+                            });
+                        }
+                    });
+                },
+            ))
             .into_any_element()
     }
 
@@ -1331,7 +1541,6 @@ impl LauncherView {
         };
         let pinned = panel.pinned;
         let title = panel.title.clone();
-        let subtitle = panel.subtitle.clone();
         let detach_prompt = panel.detach_prompt.clone();
         let has_detach_prompt = detach_prompt.is_some();
         let panel_view = panel.view.clone();
@@ -1430,29 +1639,31 @@ impl LauncherView {
                 this.request_panel_back(cx);
             }))
             .child(mono_icon("close", 13.0, theme.muted));
-        let mut title_block = div().min_w(px(0.0)).flex_1().flex().flex_col();
-        title_block = title_block.child(
-            div()
-                .font(ui_font(600.0))
-                .text_size(px(13.0))
-                .text_color(theme.text)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(title),
-        );
-        if let Some(subtitle) = subtitle {
-            title_block = title_block.child(
+        // 面板顶栏只保留插件/命令标题；重复的插件名或功能说明副标题不再绘制，
+        // 标题区域铺满顶栏高度，整条空白标题栏都可按住拖动，不与右侧按钮冲突。
+        let title_block = div()
+            .min_w(px(0.0))
+            .flex_1()
+            .h(px(PANEL_TOPBAR_HEIGHT))
+            .flex()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, _cx| {
+                    this.begin_window_drag(event, window);
+                }),
+            )
+            .child(
                 div()
-                    .font(ui_font(450.0))
-                    .text_size(px(10.5))
-                    .text_color(theme.muted)
+                    .min_w(px(0.0))
+                    .font(ui_font(600.0))
+                    .text_size(px(13.0))
+                    .text_color(theme.text)
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(subtitle),
+                    .child(title),
             );
-        }
         let mut root = div()
             .id("runba-panel-root")
             .size_full()
@@ -1462,7 +1673,7 @@ impl LauncherView {
             .overflow_hidden()
             .rounded(px(RADIUS_WINDOW))
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.solid_border)
             .bg(theme.win_bottom)
             .font(ui_font(450.0))
             .text_color(theme.text)
@@ -1482,7 +1693,6 @@ impl LauncherView {
                     .px(px(12.0))
                     .border_b_1()
                     .border_color(theme.line)
-                    .bg(theme.card)
                     .child(back_button)
                     .child(title_block)
                     .child(detach_button)
@@ -1528,7 +1738,7 @@ impl LauncherView {
                         .font(ui_font(600.0))
                         .text_size(px(13.0))
                         .text_color(theme.text)
-                        .child("无法安全分离面板 / Cannot detach safely"),
+                        .child("无法分离面板"),
                 )
                 .child(div().mt(px(8.0)).child(reason));
             let prompt_buttons = div()
@@ -1554,7 +1764,7 @@ impl LauncherView {
                         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                             this.choose_panel_detach(false, cx);
                         }))
-                        .child("取消 / Cancel"),
+                        .child("取消"),
                 )
                 .child(
                     div()
@@ -1572,7 +1782,7 @@ impl LauncherView {
                         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                             this.choose_panel_detach(true, cx);
                         }))
-                        .child("重新打开 / Reopen"),
+                        .child("重新打开"),
                 );
             root = root
                 .child(
@@ -1609,6 +1819,9 @@ impl LauncherView {
         if let (Some(observer), Some(info)) = (&self.frame_observer, frame_info) {
             root = root.child(self.build_frame_probe(observer.clone(), info));
         }
+        // 面板帧同样注册全局鼠标移动/抬起监听：标题栏拖动在 Windows 上由
+        // SetWindowPos 驱动，松开鼠标必须结束候选，不能把状态带回主窗口。
+        root = root.child(self.build_window_drag_listeners(cx));
         root.into_any_element()
     }
 
@@ -1624,11 +1837,12 @@ impl LauncherView {
         let clear_button = show_clear.then(|| {
             div()
                 .id("runba-clear")
+                .block_mouse_except_scroll()
                 .absolute()
-                .right(px(2.0))
-                .top(px(10.0))
-                .size(px(24.0))
-                .rounded(px(12.0))
+                .right(px(layout::CLEAR_BUTTON_RIGHT))
+                .top(px(layout::CLEAR_BUTTON_TOP))
+                .size(px(layout::CLEAR_BUTTON_SIZE))
+                .rounded(px(layout::CLEAR_BUTTON_SIZE / 2.0))
                 .bg(theme.card)
                 .flex()
                 .items_center()
@@ -1649,23 +1863,26 @@ impl LauncherView {
             .h(px(TOPBAR_HEIGHT))
             .w_full()
             .flex()
-            .items_center()
-            .gap(px(12.0))
-            .pt(px(10.0))
-            .pb(px(6.0))
+            .items_start()
+            .gap(px(layout::TOPBAR_GAP))
+            .pt(px(layout::TOPBAR_PAD_TOP))
             .pl(px(CONTENT_PAD_X))
-            .pr(px(16.0))
+            .pr(px(layout::TOPBAR_PAD_RIGHT))
             .child(
                 div()
+                    .id("runba-input")
+                    .block_mouse_except_scroll()
                     .relative()
                     .flex_1()
-                    .h(px(44.0))
+                    .h(px(layout::INPUT_HEIGHT))
                     .flex()
                     .items_center()
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            let blank_drag =
+                                this.input_click_allows_window_drag(event.position, window);
                             window.focus(&this.focus_handle, cx);
                             let extend = event.modifiers.shift;
                             if let Some(byte) =
@@ -1674,6 +1891,9 @@ impl LauncherView {
                             {
                                 window.invalidate_character_coordinates();
                                 this.finish(cx);
+                            }
+                            if blank_drag {
+                                this.begin_window_drag(event, window);
                             }
                         }),
                     )
@@ -1763,7 +1983,8 @@ impl LauncherView {
                 let focused = focus.is_focused(window);
                 let font_size = px(23.0 * scale);
                 let line_height = px(30.0 * scale);
-                let available = (bounds.size.width.as_f32() - 34.0).max(24.0);
+                let available =
+                    (bounds.size.width.as_f32() - layout::QUERY_TRAILING_INSET).max(24.0);
                 let text_top = ((bounds.size.height.as_f32() - 30.0) / 2.0).max(0.0);
                 if text.is_empty() {
                     let runs = [TextRun {
@@ -1893,10 +2114,12 @@ impl LauncherView {
     fn build_brand_button(&self, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let mut button = div()
             .id("runba-brand")
+            .block_mouse_except_scroll()
             .relative()
             .flex_none()
-            .size(px(38.0))
-            .rounded(px(19.0))
+            .mt(px(layout::BRAND_TOP_EXTRA))
+            .size(px(layout::BRAND_SIZE))
+            .rounded(px(layout::BRAND_SIZE / 2.0))
             .border_1()
             .border_color(theme.brand_border)
             .bg(linear_gradient(
@@ -1933,7 +2156,7 @@ impl LauncherView {
                     .rounded(px(3.5))
                     .bg(theme.match_color)
                     .border_1()
-                    .border_color(theme.win_top),
+                    .border_color(theme.glass_border),
             );
         }
         button.into_any_element()
@@ -1948,7 +2171,6 @@ impl LauncherView {
     ) -> AnyElement {
         let scale = self.controller.font_scale();
         let label = context.label.clone();
-        let kind_label = context.kind.label();
         let icon = context.icon;
         div()
             .flex_none()
@@ -1976,7 +2198,7 @@ impl LauncherView {
                     .child(mono_icon(icon, 14.0, theme.accent))
                     .child(
                         div()
-                            .max_w(px(380.0))
+                            .max_w(px(460.0))
                             .min_w(px(0.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -1985,14 +2207,8 @@ impl LauncherView {
                     )
                     .child(
                         div()
-                            .flex_none()
-                            .text_size(px(10.0 * scale))
-                            .text_color(theme.faint)
-                            .child(kind_label),
-                    )
-                    .child(
-                        div()
                             .id("runba-context-remove")
+                            .block_mouse_except_scroll()
                             .size(px(20.0))
                             .rounded(px(5.0))
                             .flex()
@@ -2025,48 +2241,6 @@ impl LauncherView {
         if let Some(error) = self.controller.launch_error() {
             content.push(self.build_notice(error, theme, cx));
         }
-        if layout.first_note {
-            content.push(
-                div()
-                    .h(px(FIRST_NOTE_HEIGHT))
-                    .pb(px(7.0))
-                    .px(px(2.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(11.0 * scale))
-                    .text_color(theme.faint)
-                    .child(mono_icon("sparkle", 15.0, theme.match_color))
-                    .child(
-                        div().flex().items_center().gap(px(4.0)).child(
-                            StyledText::new(
-                                "全新安装 · 输入应用名或拼音首字母开始搜索；插件可从市场按需安装。",
-                            )
-                            .with_runs(vec![
-                                TextRun {
-                                    len: "全新安装".len(),
-                                    font: ui_font(550.0),
-                                    color: theme.text2,
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                },
-                                TextRun {
-                                    len:
-                                        " · 输入应用名或拼音首字母开始搜索；插件可从市场按需安装。"
-                                            .len(),
-                                    font: ui_font(450.0),
-                                    color: theme.faint,
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                },
-                            ]),
-                        ),
-                    )
-                    .into_any_element(),
-            );
-        }
         if let Some(kind) = layout.empty_kind {
             content.push(self.build_empty_state(kind, theme, cx));
         }
@@ -2076,36 +2250,24 @@ impl LauncherView {
                 content.push(div().flex_none().h(px(GROUP_GAP)).into_any_element());
             }
             let laid_out = layout.groups.get(index);
-            // 分组头：标题、副标题与展开/收起/全部动作。
+            // 分组头只保留标题与动作入口；去掉两侧额外偏移，使标题文字起点与
+            // 搜索输入正文、网格首格左沿都落在同一 CONTENT_PAD_X 上。
             let head = div()
                 .flex_none()
                 .h(px(GROUP_HEAD_HEIGHT))
-                .pt(px(3.0))
-                .pb(px(5.0))
-                .px(px(2.0))
+                .pt(px(layout::GROUP_HEAD_PAD_Y))
+                .pb(px(layout::GROUP_HEAD_PAD_Y))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .font(ui_font(610.0))
-                                .text_size(px(13.0 * scale))
-                                .text_color(theme.text)
-                                .child(group.title),
-                        )
-                        .children(group.subtitle.map(|subtitle| {
-                            div()
-                                .font(ui_font(400.0))
-                                .text_size(px(11.0 * scale))
-                                .text_color(theme.faint)
-                                .child(subtitle)
-                                .into_any_element()
-                        })),
+                    div().flex().items_center().child(
+                        div()
+                            .font(ui_font(610.0))
+                            .text_size(px(13.0 * scale))
+                            .text_color(theme.text)
+                            .child(group.title),
+                    ),
                 );
             let pinned_manage =
                 if group.kind == GroupKind::Pinned && self.controller.expanded_pinned() {
@@ -2120,8 +2282,9 @@ impl LauncherView {
                 let label = action.label.clone();
                 let mut el = div()
                     .id(SharedString::from(format!("group-action-{}", kind.key())))
+                    .block_mouse_except_scroll()
                     .flex_none()
-                    .h(px(24.0))
+                    .h(px(GROUP_HEAD_HEIGHT))
                     .rounded(px(6.0))
                     .flex()
                     .items_center()
@@ -2291,15 +2454,16 @@ impl LauncherView {
         let icon_el = render_item_icon(&rendered.item.icon);
         let mut cell = div()
             .id(SharedString::from(format!("cell-{}", rendered.key)))
+            .block_mouse_except_scroll()
             .flex()
             .flex_col()
             .items_center()
             .flex_none()
             .w(px(rect.width))
             .h(px(rect.height))
-            .pt(px(8.0))
-            .pb(px(6.0))
-            .px(px(4.0))
+            .pt(px(layout::CELL_PAD_TOP))
+            .pb(px(layout::CELL_PAD_BOTTOM))
+            .px(px(layout::CELL_PAD_X))
             .rounded(px(RADIUS_TILE))
             .border_1()
             .border_color(if drag_target {
@@ -2424,6 +2588,7 @@ impl LauncherView {
         let key_right = rendered.key.clone();
         let mut row = div()
             .id(SharedString::from(format!("instant-{}", rendered.key)))
+            .block_mouse_except_scroll()
             .flex()
             .flex_none()
             .items_center()
@@ -2461,14 +2626,6 @@ impl LauncherView {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(expression),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .font(ui_font(450.0))
-                            .text_size(px(10.5 * scale))
-                            .text_color(theme.faint)
-                            .child("即时结果"),
                     ),
             )
             .child(
@@ -2567,7 +2724,7 @@ impl LauncherView {
                     .spread_radius(px(-10.0)),
             ])
             .child(mono_icon(icon, 16.0, accent));
-        let mut body = div()
+        let body = div()
             .min_w(px(0.0))
             .flex_1()
             .flex()
@@ -2583,23 +2740,8 @@ impl LauncherView {
                     .text_ellipsis()
                     .child(feedback.title.clone()),
             );
-        if let Some(detail) = feedback
-            .detail
-            .as_deref()
-            .map(str::trim)
-            .filter(|detail| !detail.is_empty())
-        {
-            body = body.child(
-                div()
-                    .font(ui_font(430.0))
-                    .text_size(px(11.0 * scale))
-                    .text_color(theme.muted)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(detail.to_owned()),
-            );
-        }
+        // 反馈浮层只保留结果标题、操作与关闭入口；不再重复显示长说明小字，
+        // 避免成功提示或隐私/失败原因在窗口底部形成第二行干扰。
         card = card.child(body);
         if let Some(label) = action_label {
             card = card.child(
@@ -2705,8 +2847,8 @@ impl LauncherView {
                     .child(
                         div()
                             .font(ui_font(450.0))
-                            .text_size(px(11.5 * scale))
-                            .text_color(theme.muted)
+                            .text_size(px(12.0 * scale))
+                            .text_color(theme.text2)
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -2722,6 +2864,7 @@ impl LauncherView {
                     .child(
                         div()
                             .id("notice-retry")
+                            .block_mouse_except_scroll()
                             .h(px(24.0))
                             .px(px(8.0))
                             .rounded(px(6.0))
@@ -2744,6 +2887,7 @@ impl LauncherView {
                     .child(
                         div()
                             .id("notice-rescan")
+                            .block_mouse_except_scroll()
                             .h(px(24.0))
                             .px(px(8.0))
                             .rounded(px(6.0))
@@ -2763,6 +2907,7 @@ impl LauncherView {
                     .child(
                         div()
                             .id("notice-diagnose")
+                            .block_mouse_except_scroll()
                             .size(px(24.0))
                             .rounded(px(6.0))
                             .flex()
@@ -2780,7 +2925,7 @@ impl LauncherView {
             .into_any_element()
     }
 
-    /// 空态与搜索中状态：保留查询词、明确下一步操作与 Esc 提示，不把通用插件冒充结果。
+    /// 空态与搜索中状态：只保留插画、简洁标题和主次操作，不再堆放说明段与小字提示。
     fn build_empty_state(
         &self,
         kind: crate::controller::EmptyKind,
@@ -2802,37 +2947,29 @@ impl LauncherView {
                 .items_center()
                 .justify_center()
                 .font(ui_font(450.0))
-                .text_size(px(12.0 * scale))
-                .text_color(theme.faint)
-                .child("正在搜索…")
+                .text_size(px(12.5 * scale))
+                .text_color(theme.muted)
+                .child("搜索中…")
                 .into_any_element();
         }
         let query = self.controller.query().trim().to_owned();
-        let (title, description, primary, secondary) = match kind {
+        let (title, primary, secondary) = match kind {
             EmptyKind::NoResults => (
                 format!("没有找到“{query}”"),
-                "换个关键词，或到插件中心寻找能处理它的工具。".to_owned(),
                 (EmptyAction::SearchMarket(query), "在插件中心搜索"),
                 Some((EmptyAction::ClearQuery, "清除搜索")),
             ),
             EmptyKind::NoContextMatch => (
-                "还没有能处理这段内容的插件".to_owned(),
-                "到插件中心看看，或先移除当前内容回到搜索。".to_owned(),
+                "没有可用的处理工具".to_owned(),
                 (EmptyAction::OpenCenter, "打开插件中心"),
                 Some((EmptyAction::RemoveContext, "移除内容")),
             ),
             EmptyKind::HomeEmpty => (
-                "首页现在是空的".to_owned(),
-                "最近使用和固定项都为空。可以在设置中重新显示，或安装一个插件开始使用。".to_owned(),
+                "还没有内容".to_owned(),
                 (EmptyAction::OpenSettings, "打开设置"),
                 Some((EmptyAction::OpenCenter, "插件中心")),
             ),
             EmptyKind::SearchPending => unreachable!(),
-        };
-        let hint = match kind {
-            EmptyKind::NoResults => "Esc 清空搜索",
-            EmptyKind::NoContextMatch => "Esc 移除内容",
-            _ => "Esc 隐藏窗口",
         };
         div()
             .flex_none()
@@ -2842,18 +2979,17 @@ impl LauncherView {
             .flex_col()
             .items_center()
             .justify_center()
-            .pt(px(8.0))
             .child(
                 img(ImageSource::Image(cached_empty_art(
                     theme.kind == ThemeKind::Dark,
                 )))
                 .w(px(118.0))
                 .h(px(92.0))
-                .mb(px(2.0)),
+                .mb(px(4.0)),
             )
             .child(
                 div()
-                    .mt(px(6.0))
+                    .mt(px(4.0))
                     .font(ui_font(600.0))
                     .text_size(px(15.0 * scale))
                     .text_color(theme.text)
@@ -2861,18 +2997,7 @@ impl LauncherView {
             )
             .child(
                 div()
-                    .mt(px(5.0))
-                    .max_w(px(360.0))
-                    .text_align(TextAlign::Center)
-                    .font(ui_font(450.0))
-                    .text_size(px(12.0 * scale))
-                    .line_height(px(19.0 * scale))
-                    .text_color(theme.muted)
-                    .child(description),
-            )
-            .child(
-                div()
-                    .mt(px(15.0))
+                    .mt(px(18.0))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -2881,33 +3006,6 @@ impl LauncherView {
                         empty_action_button((action, label), false, theme, cx)
                     })),
             )
-            .child(
-                div()
-                    .mt(px(13.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(theme.line)
-                            .bg(theme.kbd_bg)
-                            .font(mono_font(450.0))
-                            .text_size(px(9.5 * scale))
-                            .text_color(theme.muted)
-                            .child("Esc"),
-                    )
-                    .child(
-                        div()
-                            .font(ui_font(450.0))
-                            .text_size(px(11.0 * scale))
-                            .text_color(theme.faint)
-                            .child(hint),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -2915,6 +3013,7 @@ impl LauncherView {
     fn build_menu_backdrop(&self, _theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("runba-menu-backdrop")
+            .block_mouse_except_scroll()
             .absolute()
             .top(px(0.0))
             .left(px(0.0))
@@ -3194,6 +3293,7 @@ impl LauncherView {
             .child(button.label);
         if enabled {
             el = el
+                .block_mouse_except_scroll()
                 .cursor_pointer()
                 .hover(move |style| style.bg(theme.hover).text_color(theme.text))
                 .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
@@ -3211,6 +3311,7 @@ impl LauncherView {
     fn build_alias_backdrop(&self, _theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("runba-alias-backdrop")
+            .block_mouse_except_scroll()
             .absolute()
             .top(px(0.0))
             .left(px(0.0))
@@ -3227,7 +3328,10 @@ impl LauncherView {
             .into_any_element()
     }
 
-    /// 内联别名编辑浮层：标题、单行输入、就地错误/提示与保存/取消入口。
+    /// 内联别名编辑浮层：标题、单行输入、必要的就地错误与保存/取消入口。
+    ///
+    /// 正常态不再显示“回车保存 · Esc 取消 · 留空清除”等常驻小字；只有真实校验错误
+    /// 才在输入框下方出现一行可读的错误提示，保持低干扰。
     fn build_alias_editor(
         &self,
         editor: &AliasEditorState,
@@ -3237,14 +3341,8 @@ impl LauncherView {
         let scale = self.controller.font_scale();
         let placement = editor.placement;
         let title = format!("设置别名 · {}", editor.item_title);
-        let hint = if let Some(error) = editor.error.clone() {
-            error
-        } else if let Some(original) = editor.original_alias.clone() {
-            format!("原别名：{original} · 回车保存 · Esc 取消")
-        } else {
-            "回车保存 · Esc 取消 · 留空清除".to_owned()
-        };
-        let is_error = editor.error.is_some();
+        let error_message = editor.error.clone();
+        let is_error = error_message.is_some();
         let save_button = div()
             .id("alias-editor-save")
             .h(px(22.0))
@@ -3304,7 +3402,8 @@ impl LauncherView {
             ])
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .justify_center()
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
@@ -3348,26 +3447,22 @@ impl LauncherView {
                     .px(px(10.0))
                     .child(self.build_alias_input_canvas(editor, theme, cx)),
             )
-            .child(
+            .children(error_message.map(|message| {
                 div()
-                    .flex_1()
-                    .min_h(px(0.0))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .font(ui_font(450.0))
                     .text_size(px(10.5 * scale))
-                    .text_color(if is_error { theme.danger } else { theme.faint })
+                    .text_color(theme.danger)
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(if is_error {
-                        mono_icon("warning", 13.0, theme.danger)
-                    } else {
-                        mono_icon("tag", 13.0, theme.muted)
-                    })
-                    .child(hint),
-            )
+                    .child(mono_icon("warning", 13.0, theme.danger))
+                    .child(message)
+                    .into_any_element()
+            }))
             .into_any_element()
     }
 
@@ -3399,7 +3494,7 @@ impl LauncherView {
                 let available = bounds.size.width.as_f32().max(24.0);
                 let text_top = ((bounds.size.height.as_f32() - 18.0) / 2.0).max(0.0);
                 if text.is_empty() {
-                    let placeholder = "输入别名，留空清除…";
+                    let placeholder = "输入别名…";
                     let runs = [TextRun {
                         len: placeholder.len(),
                         font: ui_font(450.0),
@@ -3542,6 +3637,7 @@ fn empty_action_button(
     let label = label.to_owned();
     let button = div()
         .id(SharedString::from(format!("empty-action-{label}")))
+        .block_mouse_except_scroll()
         .h(px(36.0))
         .px(px(16.0))
         .rounded(px(9.0))

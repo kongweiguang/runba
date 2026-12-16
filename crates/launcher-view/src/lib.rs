@@ -13,13 +13,16 @@
 //! - [`sample`]：只在演示和测试使用的原型样例与 P03 v1 契约 `k` 搜索样本；
 //! - [`adapter`]：P05 `LauncherUi` 非阻塞桥接与 GPUI 窗口驱动。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod adapter;
 pub mod controller;
 pub mod host_ui;
 pub mod icons;
+pub mod layout;
 pub mod model;
+#[allow(unsafe_code)]
+pub mod platform_glass;
 pub mod sample;
 pub mod theme;
 pub mod view;

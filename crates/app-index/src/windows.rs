@@ -24,12 +24,18 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::{GUID, HRESULT, PWSTR};
 
 use crate::model::{
-    Candidate, IconSource, IndexPlatform, LaunchTarget, expand_windows_env, normalize_absolute_path,
+    Candidate, IconSource, IndexPlatform, LaunchTarget, expand_windows_env, lookup_var_ci,
+    normalize_absolute_path,
 };
 
 const APP_PATHS_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
 /// Store 包注册表：只读获取 PackageRootFolder 以定位 AppxManifest 与图标资源。
 const APP_MODEL_PACKAGES_SUBKEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+/// 系统“设置”打包应用的 AUMID：系统设置页复用它的真实包图标，不伪造资源。
+const SETTINGS_PACKAGE_AUMID: &str =
+    "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+/// Settings 页面注册二进制大小上限，避免异常系统文件导致整次刷新读入过大内存。
+const MAX_SETTINGS_CATALOG_BYTES: u64 = 32 * 1024 * 1024;
 const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
 const IID_IENUM_SHELL_ITEMS: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_0db78006e6d7);
 
@@ -704,9 +710,22 @@ unsafe fn release_com(object: *mut c_void) {
     }
 }
 
+/// 判断 AppsFolder 的 AUMID 是否是 Windows 自带命名空间入口（如控制面板、
+/// 运行、文件资源管理器）：这类项不含 `!`，但解析名是稳定的 `Microsoft.Windows.*`
+/// 标识且不含路径分隔符；桌面应用或自动生成的快捷方式镜像不满足前缀规则，
+/// 继续跳过以避免与开始菜单重复。
+fn is_windows_shell_namespace_aumid(aumid: &str) -> bool {
+    aumid.starts_with("Microsoft.Windows.")
+        && !aumid.contains('!')
+        && !aumid.contains('\\')
+        && !aumid.contains('/')
+        && aumid.len() <= 256
+        && !aumid.chars().any(char::is_control)
+}
+
 /// 通过 Shell `AppsFolder` 只读枚举 Store/打包应用：保留带 `!` 的包应用
-/// 模型 ID（AUMID），跳过桌面程序以避免与开始菜单/App Paths 重复；显示名和
-/// AUMID 都来自 Shell 自身，不读取用户包数据目录。
+/// 模型 ID（AUMID）与少量真实 Windows 命名空间入口（控制面板等），跳过桌面
+/// 程序与自动生成的重复项；显示名和 AUMID 都来自 Shell 自身，不读取用户包数据目录。
 fn enumerate_store_apps() -> (Vec<Candidate>, usize) {
     let mut candidates = Vec::new();
     let mut skipped = 0usize;
@@ -774,7 +793,7 @@ fn enumerate_store_apps() -> (Vec<Candidate>, usize) {
                         .strip_prefix("shell:AppsFolder\\")
                         .unwrap_or(&parsing_name);
                     if title.trim().is_empty()
-                        || !aumid.contains('!')
+                        || !(aumid.contains('!') || is_windows_shell_namespace_aumid(aumid))
                         || aumid.len() > 256
                         || aumid.contains('\\')
                         || aumid.chars().any(char::is_control)
@@ -809,6 +828,74 @@ fn enumerate_store_apps() -> (Vec<Candidate>, usize) {
 /// 不阻塞开始菜单/App Paths 等基础来源工作。
 pub(crate) fn scan_store_apps() -> (Vec<Candidate>, usize) {
     enumerate_store_apps()
+}
+
+/// 将 Settings 安装二进制按 UTF-16LE 解码为只读文本，供白名单 URI 精确核对；
+/// 二进制内字符串是 UTF-16LE 编码，奇数尾字节按不可用处理，不构造可执行数据。
+fn decode_settings_catalog(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// 从本机 `%SystemRoot%\ImmersiveControlPanel\SystemSettings.dll` 读取页面
+/// 注册文本；文件缺失、越界或不可读时返回 `None`，调用方不加入任何设置入口。
+fn settings_catalog_from_vars(vars: &BTreeMap<String, String>) -> Option<String> {
+    let root = lookup_var_ci(vars, "SYSTEMROOT").or_else(|| lookup_var_ci(vars, "WINDIR"))?;
+    let path = PathBuf::from(root)
+        .join("ImmersiveControlPanel")
+        .join("SystemSettings.dll");
+    let metadata = fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_SETTINGS_CATALOG_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    Some(decode_settings_catalog(&bytes))
+}
+
+/// 只读确认 `ms-settings` 协议确实注册到本机 Settings 应用 AUMID；注册表
+/// 缺失、值不匹配或无法访问时按未注册处理，不生成可启动但会失败的入口。
+fn is_settings_protocol_registered() -> bool {
+    let subkey = wide_null(r"Software\Classes\ms-settings\Application");
+    let mut key: HKEY = ptr::null_mut();
+    // SAFETY: subkey 以 NUL 结尾；key 仅在成功打开后读取一次并立即关闭。
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    if status != ERROR_SUCCESS || key.is_null() {
+        return false;
+    }
+    // SAFETY: key 是本函数打开的有效注册表句柄。
+    let aumid = unsafe { read_registry_string(key, Some("AppUserModelId")) };
+    // SAFETY: key 不再使用，立即关闭。
+    unsafe {
+        RegCloseKey(key);
+    }
+    aumid.is_some_and(|value| value.eq_ignore_ascii_case(SETTINGS_PACKAGE_AUMID))
+}
+
+/// 只读生成本机已注册的 Windows 设置页候选：协议必须注册到 Settings 应用，
+/// 白名单 URI 必须在本机 Settings 注册二进制中完整出现；所有页面复用
+/// Settings 包的真实图标。本函数只读文件和注册表，不启动任何设置界面。
+pub(crate) fn scan_settings_pages(vars: &BTreeMap<String, String>) -> (Vec<Candidate>, usize) {
+    if !is_settings_protocol_registered() {
+        return (
+            Vec::new(),
+            crate::windows_settings::WindowsSettingsPage::ALL.len(),
+        );
+    }
+    let Some(catalog) = settings_catalog_from_vars(vars) else {
+        return (
+            Vec::new(),
+            crate::windows_settings::WindowsSettingsPage::ALL.len(),
+        );
+    };
+    let package_roots = package_roots_by_family();
+    let icon = resolve_store_icon(SETTINGS_PACKAGE_AUMID, &package_roots);
+    crate::windows_settings::candidates_for_catalog(&catalog, icon)
 }
 
 #[cfg(test)]
@@ -895,13 +982,114 @@ mod tests {
         assert!(resolve_store_logo_variant(root, "..\\escape.png").is_none());
     }
 
+    /// Windows 命名空间入口只接受 `Microsoft.Windows.*` 且不含 `!` 或路径分隔符；
+    /// 自动生成的快捷方式镜像、文件路径和普通 AppID 都不得被误收为 Store 条目。
+    #[test]
+    fn recognizes_windows_shell_namespace_aumids() {
+        assert!(is_windows_shell_namespace_aumid(
+            "Microsoft.Windows.ControlPanel"
+        ));
+        assert!(is_windows_shell_namespace_aumid(
+            "Microsoft.Windows.Shell.RunDialog"
+        ));
+        assert!(!is_windows_shell_namespace_aumid(
+            "Microsoft.AutoGenerated.{5FD21F2E-64C7-8F20-F9FB-2514D0A0A64B}"
+        ));
+        assert!(!is_windows_shell_namespace_aumid(
+            "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe"
+        ));
+        assert!(!is_windows_shell_namespace_aumid(
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        ));
+        assert!(!is_windows_shell_namespace_aumid(
+            "electron.app.Antigravity"
+        ));
+    }
+
+    /// UTF-16LE 页面注册字节解码后能被白名单精确识别；奇数尾字节与损坏
+    /// 文本不会 panic，也不会伪造出未出现的页面。
+    #[test]
+    fn decodes_utf16_settings_catalog_and_matches_whitelist() {
+        let text = "SettingsPageNetworkWiFi\0ms-settings:network-wifi\0";
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.push(0x7f);
+        let catalog = decode_settings_catalog(&bytes);
+        assert!(crate::windows_settings::contains_registered_uri(
+            &catalog,
+            "ms-settings:network-wifi"
+        ));
+        assert!(!crate::windows_settings::contains_registered_uri(
+            &catalog,
+            "ms-settings:network-ethernet"
+        ));
+    }
+
+    /// 只读探测本机 Settings 页面白名单与真实图标复用；不启动设置界面，
+    /// 不输出绝对路径。手动 --ignored 执行。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "只读探测真实 Windows 系统设置页面与图标；手动 --ignored 运行"]
+    fn windows_real_settings_pages_probe() {
+        let mut vars = BTreeMap::new();
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            vars.insert("SYSTEMROOT".to_owned(), root.to_string_lossy().into_owned());
+        }
+        let (items, unregistered) = scan_settings_pages(&vars);
+        let titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
+        println!(
+            "settings_pages={} unregistered={} titles={titles:?}",
+            items.len(),
+            unregistered
+        );
+        for expected in [
+            "无线网络",
+            "网线网络",
+            "开机启动",
+            "可选功能",
+            "开发者设置",
+            "开始菜单设置",
+            "麦克风权限",
+        ] {
+            assert!(titles.contains(&expected), "缺少本机已注册页面：{expected}");
+        }
+        let roots = package_roots_by_family();
+        let settings_icon = resolve_store_icon(SETTINGS_PACKAGE_AUMID, &roots);
+        assert!(
+            matches!(&settings_icon, Some(IconSource::File { path, .. }) if path.is_file()),
+            "系统设置包应解析到真实 Logo 文件"
+        );
+        for item in &items {
+            assert_eq!(item.icon, settings_icon, "所有设置页复用系统设置真实图标");
+            assert_eq!(item.source, ApplicationSource::StartMenu);
+            assert!(item.arguments.is_empty());
+            assert!(item.working_dir.is_none());
+            assert!(matches!(item.launch, LaunchTarget::WindowsSettings { .. }));
+        }
+        // 不在本机注册二进制中的页面不得出现（例如旧版 assist 页面）。
+        assert!(!titles.contains(&"快捷助手"));
+    }
+
     /// 只读探测当前机器 Store 条目图标解析率，不输出任何应用名或路径；
-    /// 手动 --ignored 执行，用于确认真实 AppsFolder 与清单映射可用。
+    /// 手动 --ignored 执行，用于确认真实 AppsFolder 与清单映射可用。带 `!` 的
+    /// 打包应用必须全部解析到自身图标；命名空间入口没有包清单图标来源，允许为空。
     #[cfg(windows)]
     #[test]
     #[ignore = "只读探测真实 Windows Store 应用图标解析；手动 --ignored 运行"]
     fn windows_real_store_icons_probe() {
         let (items, _) = scan_store_apps();
+        let packaged = items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    &item.launch,
+                    LaunchTarget::WindowsStore { app_user_model_id }
+                        if app_user_model_id.contains('!')
+                )
+            })
+            .count();
         let resolved = items
             .iter()
             .filter(|item| {
@@ -909,15 +1097,17 @@ mod tests {
             })
             .count();
         println!(
-            "store_total={} store_icon_resolved={}",
+            "store_total={} packaged={} store_icon_resolved={}",
             items.len(),
+            packaged,
             resolved
         );
         assert!(!items.is_empty());
+        assert!(packaged > 0, "真实机器应存在带包清单的 Store 应用");
         assert_eq!(
-            resolved,
-            items.len(),
-            "所有真实 Store 条目都应解析到自身图标文件"
+            resolved, packaged,
+            "所有带 `!` 的真实 Store 条目都应解析到自身图标文件"
         );
+        assert!(items.len() >= packaged);
     }
 }

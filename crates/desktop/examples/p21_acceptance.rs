@@ -2956,7 +2956,49 @@ mod acceptance {
         Ok(staged_before_restore)
     }
 
-    /// 私有桌面内真实桌面闭环验收主流程。
+    /// 自定义关键词带参数时也必须直接命中上组首项，实际选中后才派发回车。
+    /// 同时检查下组没有同名伪动作，防止把匹配动作误当成自定义命令执行。
+    async fn execute_custom_query(
+        cx: &mut AsyncApp,
+        session: &mut LauncherRuntime,
+        query: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        set_query(cx, session, query).await?;
+        let selected = format!("results:{id}");
+        wait_for(cx, session, Duration::from_secs(10), |cx, session| {
+            let found = session.current_search().is_some_and(|search| {
+                search.query == query
+                    && search.results.first().is_some_and(|hit| hit.item.id == id)
+                    && !search.matches.iter().any(|item| item.id == id)
+            });
+            let ready = found
+                && cx.update(|app| {
+                    session.view().read(app).controller().selected_key() == Some(selected.as_str())
+                });
+            Ok(ready.then_some(()))
+        })
+        .await
+        .map_err(|error| format!("等待自定义命令 {id} 选中：{error}"))?;
+        let launcher = session.window().ok_or("启动器窗口未打开")?;
+        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        Ok(())
+    }
+
+    /// 自定义动作只按稳定 ID 累计使用频次，检查全部同 ID 记录，避免旧的空查询掩盖新泄露。
+    fn custom_usage_recorded(session: &LauncherRuntime, id: &str) -> bool {
+        let state = session.state();
+        state.recent_ids.iter().any(|recent| recent == id)
+            && state.history.iter().any(|event| event.id == id)
+            && state
+                .history
+                .iter()
+                .filter(|event| event.id == id)
+                .all(|event| event.query.is_none())
+    }
+
+    /// 私有桌面闭环覆盖自定义命令、网址、模板及恢复后的同一条键盘执行路径。
+    /// 分别核对执行端的完整参数与历史中的无正文记录，防止靠丢弃参数通过隐私检查。
     pub async fn run_in_process(
         cx: &mut AsyncApp,
         root: &Path,
@@ -3747,25 +3789,7 @@ mod acceptance {
         .await?;
         // 9. 自定义命令真实执行（命令/网址/模板）与独立快捷键真实 WM_HOTKEY 触发。
         mark("execute-custom-command");
-        set_query(cx, &mut session, "p21cmd alpha beta").await?;
-        wait_for(
-            cx,
-            &mut session,
-            Duration::from_secs(10),
-            |_cx, _session| {
-                if _session.current_search().is_some_and(|search| {
-                    search.matches.iter().any(|item| item.id == "user:custom:1")
-                }) {
-                    Ok(Some(()))
-                } else {
-                    Ok(None)
-                }
-            },
-        )
-        .await?;
-        pump(cx, &mut session, 2).await?;
-        let launcher = session.window().ok_or("启动器窗口未打开")?;
-        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        execute_custom_query(cx, &mut session, "p21cmd alpha beta", "user:custom:1").await?;
         let command_action = wait_action(cx, &mut session, |action| {
             matches!(
                 action,
@@ -3775,7 +3799,8 @@ mod acceptance {
         })
         .await?;
         wait_until(cx, &mut session, Duration::from_secs(10), |session| {
-            !session.status().visible
+            session.window().is_none()
+                && !session.status().visible
                 && session
                     .state()
                     .recent_ids
@@ -3783,17 +3808,23 @@ mod acceptance {
                     .any(|id| id == "user:custom:1")
         })
         .await?;
+        // 即使参数被误写到其他条目的 ID 或查询中，也必须让本次验收失败。
+        let args_absent = session.state().history.iter().all(|event| {
+            !event.id.contains("alpha beta")
+                && event
+                    .query
+                    .as_deref()
+                    .is_none_or(|query| !query.contains("alpha beta"))
+        });
+        let usage_recorded = custom_usage_recorded(&session, "user:custom:1");
         record(
             &mut checks,
             "custom_command_executes_structured_args",
             matches!(command_action, SystemAction::RunCommand { .. })
-                && session.state().history.iter().any(|event| {
-                    event.id == "user:custom:1"
-                        && event.query.as_deref() == Some("p21cmd alpha beta")
-                }),
+                && usage_recorded
+                && args_absent,
             format!(
-                "action={command_action:?} recent={:?} history_len={}",
-                session.state().recent_ids,
+                "usage_recorded={usage_recorded} args_absent={args_absent} history_len={}",
                 session.state().history.len()
             ),
         );
@@ -3830,6 +3861,7 @@ mod acceptance {
             &mut checks,
             "independent_shortcut_hotkey_executes_item",
             matches!(shortcut_action, SystemAction::RunCommand { .. })
+                && custom_usage_recorded(&session, "user:custom:1")
                 && session
                     .state()
                     .history
@@ -3844,21 +3876,7 @@ mod acceptance {
         );
         reopen_launcher(cx, &mut session, runba_exe, &profile).await?;
         pump(cx, &mut session, 4).await?;
-        set_query(cx, &mut session, "p21web hello world").await?;
-        wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
-            if session
-                .current_search()
-                .is_some_and(|search| search.matches.iter().any(|item| item.id == "user:custom:2"))
-            {
-                Ok(Some(()))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?;
-        pump(cx, &mut session, 2).await?;
-        let launcher = session.window().ok_or("启动器窗口未打开")?;
-        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        execute_custom_query(cx, &mut session, "p21web hello world", "user:custom:2").await?;
         let web_action = wait_action(cx, &mut session, |action| {
             matches!(
                 action,
@@ -3872,21 +3890,7 @@ mod acceptance {
         .await?;
         reopen_launcher(cx, &mut session, runba_exe, &profile).await?;
         pump(cx, &mut session, 4).await?;
-        set_query(cx, &mut session, "p21txt hi").await?;
-        wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
-            if session
-                .current_search()
-                .is_some_and(|search| search.matches.iter().any(|item| item.id == "user:custom:3"))
-            {
-                Ok(Some(()))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?;
-        pump(cx, &mut session, 2).await?;
-        let launcher = session.window().ok_or("启动器窗口未打开")?;
-        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        execute_custom_query(cx, &mut session, "p21txt hi", "user:custom:3").await?;
         let template_action = wait_action(
             cx,
             &mut session,
@@ -3901,7 +3905,9 @@ mod acceptance {
             &mut checks,
             "custom_web_and_text_actions_execute",
             matches!(web_action, SystemAction::OpenUrl(_))
-                && matches!(template_action, SystemAction::WriteClipboard(_)),
+                && matches!(template_action, SystemAction::WriteClipboard(_))
+                && custom_usage_recorded(&session, "user:custom:2")
+                && custom_usage_recorded(&session, "user:custom:3"),
             format!("web={web_action:?} template={template_action:?}"),
         );
         reopen_launcher(cx, &mut session, runba_exe, &profile).await?;
@@ -4324,21 +4330,7 @@ mod acceptance {
         .await?;
         pump(cx, &mut session, 6).await?;
         let before_actions = system.recorded_actions().len();
-        set_query(cx, &mut session, "p21cmd after-restore").await?;
-        wait_for(cx, &mut session, Duration::from_secs(10), |_cx, session| {
-            if session
-                .current_search()
-                .is_some_and(|search| search.matches.iter().any(|item| item.id == "user:custom:1"))
-            {
-                Ok(Some(()))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?;
-        pump(cx, &mut session, 2).await?;
-        let launcher = session.window().ok_or("启动器窗口未打开")?;
-        dispatch_key(cx, launcher, "enter", None, false, false, false)?;
+        execute_custom_query(cx, &mut session, "p21cmd after-restore", "user:custom:1").await?;
         wait_for(
             cx,
             &mut session,

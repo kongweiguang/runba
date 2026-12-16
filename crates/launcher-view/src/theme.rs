@@ -44,26 +44,27 @@ pub const MAX_WINDOW_HEIGHT: f32 = 640.0;
 /// 窗口最小逻辑高度，避免空态或错误态把窗口压到不可操作。
 pub const MIN_WINDOW_HEIGHT: f32 = 200.0;
 
-/// 原型 `--radius-win`：窗口圆角。
-pub const RADIUS_WINDOW: f32 = 16.0;
-/// 单元格圆角，对应原型 `--radius-tile`。
-pub const RADIUS_TILE: f32 = 12.0;
-/// 顶部输入区高度（原型 `.topbar` 66px）。
-pub const TOPBAR_HEIGHT: f32 = 66.0;
-/// 内容区左右内距（原型 `.scroll` 左右 20px）。
-pub const CONTENT_PAD_X: f32 = 20.0;
-/// 内容区底部内距（原型 `.scroll` 底部 18px）。
-pub const CONTENT_PAD_BOTTOM: f32 = 18.0;
-/// 分组头占位：原型 `margin: 3px 0 5px` + `min-height: 24px`。
-pub const GROUP_HEAD_HEIGHT: f32 = 32.0;
-/// 分组之间间距（原型 `.group + .group { margin-top: 16px }`）。
-pub const GROUP_GAP: f32 = 16.0;
+/// 窗口圆角：与 DWM 标准 8 逻辑像素对齐，150% 缩放下约 12 物理像素。
+pub const RADIUS_WINDOW: f32 = crate::layout::WINDOW_RADIUS;
+/// 单元格圆角，较旧版 12px 收紧，选中态仍是完整圆角底色。
+pub const RADIUS_TILE: f32 = 10.0;
+/// 顶部输入区高度；由 66 收紧到 60，输入框与品牌按钮中心保持既有命中位置。
+pub const TOPBAR_HEIGHT: f32 = crate::layout::TOPBAR_HEIGHT;
+/// 内容区与顶栏共享的左右内距；输入文字、分组标题与网格首格左沿统一从此处起笔。
+/// 取 16px 兼顾参考图约 12–13px 的紧凑留白与 8/6 列下整数单元格宽度（96/108px）。
+pub const CONTENT_PAD_X: f32 = 16.0;
+/// 内容区底部内距；去掉说明小字后保留适当的底部呼吸空间。
+pub const CONTENT_PAD_BOTTOM: f32 = 16.0;
+/// 分组头占位；去掉冗余副标题后由 32 收紧到 24。
+pub const GROUP_HEAD_HEIGHT: f32 = 24.0;
+/// 分组之间间距；略收紧但保留可识别的分组呼吸。
+pub const GROUP_GAP: f32 = 14.0;
 /// 用户要求的图标可见尺寸约 36–40px，取 38px；图片含 4px 外阴影留白共 46px。
 pub const ICON_VISIBLE: f32 = 38.0;
 /// 图标图片逻辑边长（可见 38px 加四周各 4px 柔光阴影）。
 pub const ICON_BOX: f32 = 46.0;
-/// 网格单元格高度：8px 上内距 + 46px 图标 + 32px 两行标题 + 6px 下内距。
-pub const CELL_HEIGHT: f32 = 92.0;
+/// 网格单元格高度：5px 上内距 + 46px 图标 + 32px 两行标题 + 5px 下内距。
+pub const CELL_HEIGHT: f32 = 88.0;
 /// 即时结果行高（原型 `.instant { min-height: 58px }`）。
 pub const INSTANT_ROW_HEIGHT: f32 = 58.0;
 /// 上下文标签行总高：标签 30px + 底部 8px 留白。
@@ -72,10 +73,10 @@ pub const CHIPS_HEIGHT: f32 = 38.0;
 pub const NOTICE_HEIGHT: f32 = 62.0;
 /// 启动失败提示卡片与后续内容间距。
 pub const NOTICE_GAP: f32 = 12.0;
-/// 首次启动说明行高度（含底部 7px 间距）。
-pub const FIRST_NOTE_HEIGHT: f32 = 29.0;
-/// 空态最小高度（插画 + 文案 + 操作按钮 + Esc 提示）。
-pub const EMPTY_STATE_HEIGHT: f32 = 286.0;
+/// 首次启动说明行高度：低干扰界面不再绘制长说明条，仅保留控制器字段兼容。
+pub const FIRST_NOTE_HEIGHT: f32 = 0.0;
+/// 空态高度：插画、简洁标题与主次操作按钮，不再附带说明段与 Esc 提示小字。
+pub const EMPTY_STATE_HEIGHT: f32 = 204.0;
 
 /// 解析后的双主题颜色集合；字段名与原型 CSS 变量一一对应，便于回查。
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +84,14 @@ pub struct ThemePalette {
     pub kind: ThemeKind,
     pub win_top: Hsla,
     pub win_bottom: Hsla,
+    /// 玻璃启用时的半透明顶部底色；仅叠加在系统模糊层上，不改变前景 alpha。
+    pub glass_top: Hsla,
+    /// 玻璃启用时的半透明底部底色。
+    pub glass_bottom: Hsla,
+    /// 玻璃启用时的窗口细描边，使用不透明混合色避免透明边缘产生亮边。
+    pub glass_border: Hsla,
+    /// 系统禁用透明或模糊不可用时的实色圆角细描边。
+    pub solid_border: Hsla,
     pub border: Hsla,
     pub border_strong: Hsla,
     pub text: Hsla,
@@ -134,18 +143,22 @@ impl ThemePalette {
             kind: ThemeKind::Dark,
             win_top: rgb(0x18191E).into(),
             win_bottom: rgb(0x121317).into(),
+            glass_top: rgba(0x1C1D22C0).into(),
+            glass_bottom: rgba(0x15161BC8).into(),
+            glass_border: rgb(0x3B3D46).into(),
+            solid_border: rgb(0x33353C).into(),
             border: rgba(0xFFFFFF13).into(),
             border_strong: rgba(0xFFFFFF1F).into(),
             text: rgb(0xF3F4F7).into(),
-            text2: rgb(0xD2D4DA).into(),
-            muted: rgb(0x8D909A).into(),
-            faint: rgb(0x6B6E78).into(),
-            placeholder: rgb(0x6A6D76).into(),
+            text2: rgb(0xD7D9DF).into(),
+            muted: rgb(0x9DA1AB).into(),
+            faint: rgb(0x828691).into(),
+            placeholder: rgb(0x878B96).into(),
             line: rgba(0xFFFFFF13).into(),
             line_strong: rgba(0xFFFFFF1F).into(),
-            sel: rgba(0xFFFFFF1C).into(),
-            sel_border: rgba(0xFFFFFF12).into(),
-            hover: rgba(0xFFFFFF0B).into(),
+            sel: rgba(0xFFFFFF22).into(),
+            sel_border: rgba(0xFFFFFF1C).into(),
+            hover: rgba(0xFFFFFF0F).into(),
             card: rgba(0xFFFFFF0A).into(),
             card_strong: rgba(0xFFFFFF0F).into(),
             accent: rgb(0x6E7DFF).into(),
@@ -177,18 +190,22 @@ impl ThemePalette {
             kind: ThemeKind::Light,
             win_top: rgb(0xFFFFFF).into(),
             win_bottom: rgb(0xF6F7F9).into(),
+            glass_top: rgba(0xFFFFFFC0).into(),
+            glass_bottom: rgba(0xF3F5F9CA).into(),
+            glass_border: rgb(0xD0D3DA).into(),
+            solid_border: rgb(0xD4D7DE).into(),
             border: rgba(0x11152116).into(),
             border_strong: rgba(0x11152124).into(),
             text: rgb(0x1B1D23).into(),
-            text2: rgb(0x40444D).into(),
-            muted: rgb(0x767B86).into(),
-            faint: rgb(0x9A9EA8).into(),
-            placeholder: rgb(0xA2A6AF).into(),
+            text2: rgb(0x3C4049).into(),
+            muted: rgb(0x666B77).into(),
+            faint: rgb(0x848995).into(),
+            placeholder: rgb(0x858A95).into(),
             line: rgba(0x11152116).into(),
             line_strong: rgba(0x11152124).into(),
-            sel: rgba(0x151A2817).into(),
-            sel_border: rgba(0x151A2812).into(),
-            hover: rgba(0x151A280B).into(),
+            sel: rgba(0x151A281F).into(),
+            sel_border: rgba(0x151A2818).into(),
+            hover: rgba(0x151A280F).into(),
             card: rgba(0x151A2809).into(),
             card_strong: rgba(0x151A280E).into(),
             accent: rgb(0x526DFF).into(),
@@ -211,6 +228,35 @@ impl ThemePalette {
             white: rgb(0xFFFFFF).into(),
             kbd_bg: rgba(0x151A2809).into(),
             toast_bg: rgb(0xFFFFFF).into(),
+        }
+    }
+}
+
+/// 启动器根视图的最终底色与描边：玻璃模式使用半透明渐变，实色降级使用原不透明色板。
+///
+/// 描边始终取不透明度 100% 的混合色，避免在透明/半透明边缘叠出亮边；返回值的
+/// 前景颜色不在此处调整，文字与图标继续使用完整 alpha 的 token。
+pub struct LauncherSurface {
+    pub top: Hsla,
+    pub bottom: Hsla,
+    pub border: Hsla,
+}
+
+impl ThemePalette {
+    /// 按当前表面模式选择根视图背景与细描边。
+    pub fn launcher_surface(&self, glass: bool) -> LauncherSurface {
+        if glass {
+            LauncherSurface {
+                top: self.glass_top,
+                bottom: self.glass_bottom,
+                border: self.glass_border,
+            }
+        } else {
+            LauncherSurface {
+                top: self.win_top,
+                bottom: self.win_bottom,
+                border: self.solid_border,
+            }
         }
     }
 }
@@ -310,5 +356,22 @@ mod tests {
         assert_eq!(dark.accent, rgb(0x6E7DFF).into());
         assert_eq!(light.accent, rgb(0x526DFF).into());
         assert_eq!(ThemeKind::Dark.toggled(), ThemeKind::Light);
+    }
+
+    /// 玻璃底色必须半透明且前景保持不透明，实色降级与描边必须完全不透明。
+    #[test]
+    fn glass_surface_is_translucent_with_opaque_foreground_and_border() {
+        for kind in [ThemeKind::Dark, ThemeKind::Light] {
+            let palette = ThemePalette::for_kind(kind);
+            let glass = palette.launcher_surface(true);
+            let solid = palette.launcher_surface(false);
+            assert!(glass.top.a < 1.0 && glass.bottom.a < 1.0);
+            assert_eq!(glass.border.a, 1.0);
+            assert_eq!(solid.top.a, 1.0);
+            assert_eq!(solid.bottom.a, 1.0);
+            assert_eq!(solid.border.a, 1.0);
+            assert_eq!(palette.text.a, 1.0);
+            assert_eq!(palette.text2.a, 1.0);
+        }
     }
 }

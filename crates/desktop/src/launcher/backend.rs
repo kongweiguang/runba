@@ -23,6 +23,9 @@ use runba_infrastructure::{
     DiagnosticField, DiagnosticLevel, LogConfig, SqliteConfig, StorageError, StoragePaths,
     StorageService,
 };
+use runba_launcher_view::model::{
+    PLUGIN_CENTER_SEARCH_ACTION_ID, is_ephemeral_match_action_id, plugin_center_search_action,
+};
 use runba_launcher_view::{
     IconSpec, InstantResult, ItemKind, ItemSource, LauncherContext, LauncherData, LauncherEvent,
     LauncherItem, SearchOutcome, normalize_alias_input,
@@ -37,10 +40,14 @@ use runba_settings_view::{
 };
 use tokio::runtime::Handle;
 
-use super::integration::{PluginCallResult, PluginCommand, PluginIntegration};
+use super::integration::{
+    InstantInput, PluginCallResult, PluginCommand, PluginIntegration, query_accepts_command,
+    query_input_kind,
+};
 use super::state::{
-    LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, LauncherPersistedState, build_catalog,
-    build_launcher_data, convert_search_outcome, patch_search_icons,
+    LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, LauncherPersistedState,
+    PERSISTED_STATE_VERSION, build_catalog, build_launcher_data, convert_search_outcome,
+    patch_search_icons, should_persist_history_query,
 };
 use super::system::{DesktopSystemPort, TestSystemPort};
 
@@ -794,10 +801,63 @@ async fn sync_settings_aliases(
     Ok(readback.custom.aliases)
 }
 
+/// 按 v1 规则清理临时入口、插件和自定义动作历史正文；不处理未来版本，避免丢失未知字段。
+/// 迁移在插件与设置服务初始化前执行，损坏状态仍交给既有恢复流程。
+async fn purge_ephemeral_persisted_state(storage: &StorageService) -> Result<(), StorageError> {
+    if let Some(value) = storage
+        .settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY)
+        .await?
+        && !is_future_launcher_state(&value)
+        && let Ok(parsed) = serde_json::from_value::<LauncherPersistedState>(value)
+    {
+        let cleaned = parsed.clone().sanitized();
+        if cleaned != parsed
+            && let Ok(value) = serde_json::to_value(&cleaned)
+        {
+            storage
+                .settings_set(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY, value)
+                .await?;
+        }
+    }
+    if let Some(value) = storage
+        .settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY)
+        .await?
+        && let Ok(mut settings) = serde_json::from_value::<SettingsState>(value)
+    {
+        let before_aliases = settings.custom.aliases.len();
+        let before_shortcuts = settings.shortcut.item_shortcuts.len();
+        settings
+            .custom
+            .aliases
+            .retain(|binding| !is_ephemeral_match_action_id(&binding.item_id));
+        settings
+            .shortcut
+            .item_shortcuts
+            .retain(|shortcut| !is_ephemeral_match_action_id(&shortcut.item_id));
+        if (settings.custom.aliases.len() != before_aliases
+            || settings.shortcut.item_shortcuts.len() != before_shortcuts)
+            && let Ok(value) = serde_json::to_value(&settings)
+        {
+            storage
+                .settings_set(SETTINGS_NAMESPACE, SETTINGS_KEY, value)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// 未知新版本必须保持原样；反序列化会忽略未来字段，不能把它当 v1 清理或写回。
+fn is_future_launcher_state(value: &serde_json::Value) -> bool {
+    value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| version > u64::from(PERSISTED_STATE_VERSION))
+}
+
 /// 在共享 Tokio 执行器上打开 P06 存储、读取持久化状态并打开 P07 真实索引。
 ///
-/// 全部阻塞 I/O 使用 `spawn_blocking`；失败时返回可分类的组件名和可重试原因，
-/// 不删除损坏原件或自行重建空库，恢复动作由上层错误卡引导。
+/// 全部阻塞 I/O 使用 `spawn_blocking`；未知未来版本在迁移和服务初始化前拒绝，
+/// 原始数据保持不变并通过错误卡引导升级，避免旧版后续写入覆盖新字段。
 async fn initialize_services(
     handle: Handle,
     paths: StoragePaths,
@@ -812,6 +872,19 @@ async fn initialize_services(
     )
     .await
     .map_err(|error| ("storage", storage_error_text(&error)))?;
+    let raw_state = storage
+        .settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY)
+        .await
+        .map_err(|error| ("storage", storage_error_text(&error)))?;
+    if raw_state.as_ref().is_some_and(is_future_launcher_state) {
+        return Err((
+            "storage",
+            "启动器数据由更新版本创建，请使用更新版本打开；原数据未修改".to_owned(),
+        ));
+    }
+    purge_ephemeral_persisted_state(&storage)
+        .await
+        .map_err(|error| ("storage", storage_error_text(&error)))?;
     let mut parse_warning = false;
     let state = match storage
         .settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY)
@@ -899,6 +972,8 @@ pub(super) struct LauncherBackend {
     context_matches: Vec<LauncherItem>,
     current_context: Option<LauncherContext>,
     plugin_commands: HashMap<String, PluginCommand>,
+    /// 活动插件命令的稳定顺序（来自集成层清单顺序），用于查询匹配动作的确定性排序。
+    plugin_command_order: Vec<String>,
     custom_entries: Vec<CustomEntry>,
     custom_items: HashMap<String, CustomEntry>,
     ignore_patterns: Vec<String>,
@@ -981,6 +1056,7 @@ impl LauncherBackend {
             context_matches: Vec::new(),
             current_context: None,
             plugin_commands: HashMap::new(),
+            plugin_command_order: Vec::new(),
             query_session: QuerySession::new(),
             current_query: String::new(),
             current_search: None,
@@ -1464,6 +1540,7 @@ impl LauncherBackend {
         self.context_matches.clear();
         self.current_context = None;
         self.plugin_commands.clear();
+        self.plugin_command_order.clear();
         self.custom_entries.clear();
         self.custom_items.clear();
         self.ignore_patterns.clear();
@@ -1565,6 +1642,10 @@ impl LauncherBackend {
                 entry.clone(),
             ));
         }
+        let plugin_command_order: Vec<String> = plugin_commands
+            .iter()
+            .map(|command| command.item.id.clone())
+            .collect();
         let new_ids: HashSet<String> = plugin_commands
             .iter()
             .map(|cmd| cmd.item.id.clone())
@@ -1609,6 +1690,7 @@ impl LauncherBackend {
             .into_iter()
             .map(|command| (command.item.id.clone(), command))
             .collect();
+        self.plugin_command_order = plugin_command_order;
         self.custom_items = custom_commands
             .into_iter()
             .map(|(command, entry)| (command.item.id.clone(), entry))
@@ -1628,9 +1710,59 @@ impl LauncherBackend {
             self.integration.cancel_instant();
         } else {
             let query = self.current_query.clone();
+            // 插件安装/禁用/卸载后立即同步当前搜索的下组动作，清掉已被移除的命令，
+            // 不等后台重新搜索完成；旧查询代次已在前述 replace_commands 后由 start_search 推进，
+            // 更早的迟到响应会被 QuerySession 拒绝，不能把已禁用动作重新写回。
+            let actions = self.query_match_actions(&query);
+            if let Some(search) = self.current_search.as_mut()
+                && search.query == query
+            {
+                let removed_ids: HashSet<&str> = removed.iter().map(String::as_str).collect();
+                search
+                    .results
+                    .retain(|hit| !removed_ids.contains(hit.item.id.as_str()));
+                search.matches = actions;
+                // 清单变更使旧即时结果的产生者可能失效；先撤销旧行，再启动新代次。
+                search.instant = None;
+                let updated = search.clone();
+                self.push_update(ViewUpdate::Search(updated));
+            }
             self.start_search(&query);
         }
         Ok(())
+    }
+
+    /// 计算当前查询的可执行动作组：只读活动插件元数据与本机查询文本。
+    ///
+    /// 每轮只做一次类型校验，逐条核对 accepts，排除不消费输入的 empty 命令与已经由
+    /// 即时结果行承担的 instant 命令，避免展示选中后只隐藏窗口却没有产出的假动作；
+    /// 按集成层稳定顺序输出，并在末尾始终追加真实的“插件中心搜一搜”内置动作。
+    /// 本函数只做内存匹配，不调用插件执行、不读剪贴板、不联网、不广播查询文本。
+    fn query_match_actions(&self, query: &str) -> Vec<LauncherItem> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        let kind = query_input_kind(trimmed);
+        let mut seen = HashSet::new();
+        for id in &self.plugin_command_order {
+            let Some(command) = self.plugin_commands.get(id) else {
+                continue;
+            };
+            if command.mode == runba_contracts::CommandMode::Instant
+                || !seen.insert(command.item.id.clone())
+            {
+                continue;
+            }
+            if kind.is_some_and(|kind| {
+                query_accepts_command(&command.accepts, &command.search.keywords, trimmed, kind)
+            }) {
+                actions.push(command.item.clone().without_highlights());
+            }
+        }
+        actions.push(plugin_center_search_action());
+        actions
     }
 
     /// 应用 P21 自定义条目快照；校验失败时恢复上一份条目并重建索引，不把失败呈现为成功。
@@ -1954,7 +2086,7 @@ impl LauncherBackend {
 
     /// 提交一次 P08 查询并把结果带回主线程；新查询会取消旧令牌并推进代次。
     ///
-    /// 同时推进即时计算代次并取消上一轮后台命令，迟到结果不会覆盖当前查询。
+    /// 每次都取消上一轮。预筛与实际分发共用类型和清单判定，此处只判断有无候选，不选接收方。
     fn start_search(&mut self, query: &str) {
         let trimmed = query.trim();
         self.current_query = trimmed.to_owned();
@@ -1984,6 +2116,20 @@ impl LauncherBackend {
             };
             send_message(&queue, UiMessage::SearchFinished { outcome });
         });
+        let Some(input) = InstantInput::classify(trimmed) else {
+            return;
+        };
+        if !self.plugin_commands.values().any(|command| {
+            input
+                .match_priority(
+                    command.mode,
+                    command.accepts.iter().map(String::as_str),
+                    &command.search.keywords,
+                )
+                .is_some()
+        }) {
+            return;
+        }
         let query_owned = trimmed.to_owned();
         let queue = self.queue.clone();
         self.integration.start_instant(
@@ -2002,18 +2148,11 @@ impl LauncherBackend {
         );
     }
 
-    /// 处理视图转发来的用户事件；所有外部动作都通过共享执行器和平台外壳完成。
+    /// 处理视图事件并在主线程核对即时结果的当前目标；异步更新后的旧回车不能执行新插件。
     pub(super) fn handle_event(&mut self, event: LauncherEvent, shell: &mut dyn HostShell) {
         match event {
             LauncherEvent::QueryChanged { query } => {
-                let trimmed = query.trim().to_owned();
-                self.current_query = trimmed.clone();
-                if trimmed.is_empty() {
-                    self.query_session.cancel_current();
-                    self.current_search = None;
-                } else {
-                    self.start_search(&trimmed);
-                }
+                self.start_search(&query);
             }
             LauncherEvent::ContextChanged { context } => match context {
                 Some(context) => {
@@ -2048,7 +2187,21 @@ impl LauncherBackend {
                 result,
                 open,
             } => {
-                if self.launch_inflight {
+                // 事件可能在查询变更或插件禁用前排队，重新核对当前权威结果，避免旧正文或旧目标被执行。
+                let current = self
+                    .current_search
+                    .as_ref()
+                    .filter(|search| search.query == self.current_query.trim())
+                    .and_then(|search| search.instant.as_ref());
+                if self.launch_inflight
+                    || !current.is_some_and(|instant| {
+                        instant.expression == expression
+                            && instant.result == result
+                            && instant.open.id == open.id
+                    })
+                    || (open.id.starts_with("plugin:")
+                        && !self.plugin_commands.contains_key(&open.id))
+                {
                     return;
                 }
                 self.launch_inflight = true;
@@ -2072,6 +2225,11 @@ impl LauncherBackend {
                 self.integration.copy_text(&text, &label);
             }
             LauncherEvent::PinChanged { item, pinned } => {
+                // 临时匹配动作不得写入目录或固定状态；收到旧视图/伪造事件时回推权威数据。
+                if is_ephemeral_match_action_id(&item.id) {
+                    self.rebuild_and_push_data();
+                    return;
+                }
                 self.catalog
                     .entry(item.id.clone())
                     .or_insert_with(|| item.clone());
@@ -2102,7 +2260,9 @@ impl LauncherBackend {
             }
             LauncherEvent::Reveal { item_id } => self.reveal_item(&item_id),
             LauncherEvent::ShortcutRequested { item_id } => {
-                self.integration.request_shortcut(&item_id);
+                if !is_ephemeral_match_action_id(&item_id) {
+                    self.integration.request_shortcut(&item_id);
+                }
             }
             LauncherEvent::RetryLaunch { item_id } => self.retry_launch(&item_id, shell),
             LauncherEvent::RescanRequested { failed_item_id } => {
@@ -2155,8 +2315,17 @@ impl LauncherBackend {
         }
     }
 
-    /// 执行应用或插件条目；应用启动在共享阻塞池调用 P07，成功后记录历史并隐藏。
+    /// 执行应用、插件或内置动作条目；应用启动在共享阻塞池调用 P07，成功后记录历史并隐藏。
+    ///
+    /// “插件中心搜一搜”是宿主内置动作而不是预装插件：仅当用户明确选中它时才把
+    /// 当前查询词交给插件中心打开流程，不写入应用历史/最近，也不提前联网或广播。
     fn execute_item(&mut self, item: &LauncherItem, _shell: &mut dyn HostShell) {
+        if item.id == PLUGIN_CENTER_SEARCH_ACTION_ID {
+            let query = self.current_query.trim().to_owned();
+            self.integration
+                .open_plugin_center((!query.is_empty()).then_some(query.as_str()));
+            return;
+        }
         if self.launch_inflight {
             return;
         }
@@ -2244,6 +2413,10 @@ impl LauncherBackend {
             });
             return;
         }
+        // 禁用或卸载可能先于旧视图事件到达，旧动作不得再接收当前查询或上下文。
+        if item.id.starts_with("plugin:") && !self.plugin_commands.contains_key(&item.id) {
+            return;
+        }
         let context = self.current_context.clone();
         let query = self.current_query.clone();
         self.start_plugin_execute(item, context, &query);
@@ -2265,7 +2438,7 @@ impl LauncherBackend {
         }
     }
 
-    /// 成功启动后的统一收尾：记录学习、重排当前查询、持久化并让启动器无焦点恢复地隐藏。
+    /// 先统一过滤动作参数再更新快照和搜索学习，避免只清理磁盘却让 P08 记住输入。
     ///
     /// `hide_for_launch=false` 用于嵌入式插件面板：面板已经显示在同一窗口，不能把
     /// 窗口隐藏，但仍要记录历史/最近与刷新搜索排序。
@@ -2277,7 +2450,8 @@ impl LauncherBackend {
         hide_for_launch: bool,
     ) {
         let query_trimmed = query.trim();
-        let query_option = (!query_trimmed.is_empty()).then_some(query_trimmed);
+        let query_option = (should_persist_history_query(item_id) && !query_trimmed.is_empty())
+            .then_some(query_trimmed);
         if self.history_enabled {
             self.state.record_launch(item_id, query_option);
             if let Some(engine) = &self.engine {
@@ -2345,6 +2519,11 @@ impl LauncherBackend {
         desired: BTreeMap<String, String>,
         force_refresh: bool,
     ) -> bool {
+        // 即使设置页或旧快照夹带内置临时动作别名，也不写入搜索、状态或持久化。
+        let desired: BTreeMap<String, String> = desired
+            .into_iter()
+            .filter(|(item_id, _)| !is_ephemeral_match_action_id(item_id))
+            .collect();
         let old_ids: Vec<String> = self.state.aliases.keys().cloned().collect();
         let mut next_state = self.state.clone();
         let changed = match next_state.replace_aliases_checked(desired.clone()) {
@@ -2392,6 +2571,7 @@ impl LauncherBackend {
             .and_then(|live| live.settings_service());
         let candidate: BTreeMap<String, String> = aliases
             .iter()
+            .filter(|binding| !is_ephemeral_match_action_id(&binding.item_id))
             .map(|binding| {
                 (
                     self.resolve_settings_item_id(&binding.item_id),
@@ -2774,7 +2954,10 @@ impl LauncherBackend {
                 if let Ok(outcome) = outcome
                     && let Ok(accepted) = self.query_session.accept(outcome)
                 {
-                    let mut converted = convert_search_outcome(&accepted, &self.catalog);
+                    // 上组来自名称/别名/拼音命中（含命令），下组独立按当前查询计算
+                    // 可处理动作并始终包含主动插件中心入口；两者互不替代。
+                    let matches = self.query_match_actions(&accepted.query);
+                    let mut converted = convert_search_outcome(&accepted, &self.catalog, matches);
                     if let Some((generation, cached_query, instant)) = &self.pending_instant
                         && *generation == self.instant_generation
                         && cached_query == &converted.query
@@ -3149,6 +3332,9 @@ impl LauncherBackend {
 
     /// 设置或清除别名：先按设置页同规则校验冲突，再同步搜索、启动器状态与 settings.v1。
     pub(super) fn set_alias(&mut self, item_id: &str, alias: Option<&str>) -> Result<(), String> {
+        if is_ephemeral_match_action_id(item_id) {
+            return Err("临时入口不支持设置别名".to_owned());
+        }
         if !self.ready {
             return Err("应用索引尚未就绪".to_owned());
         }
@@ -3265,6 +3451,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
+    use crate::launcher::{InstantCallback, LauncherHistoryEvent, PluginCallCallback};
+    use runba_contracts::{CommandId, CommandMode, PluginId, PluginRef};
     use runba_infrastructure::{IsolatedWorkspace, StorageEnvironment};
     use runba_platform::{HotkeyState, HotkeyStatus, TrayStatus};
 
@@ -5716,6 +5904,7 @@ mod tests {
             context_matches: Vec::new(),
             current_context: None,
             plugin_commands: HashMap::new(),
+            plugin_command_order: Vec::new(),
             query_session: QuerySession::new(),
             current_query: String::new(),
             current_search: None,
@@ -5766,5 +5955,1329 @@ mod tests {
                 .iter()
                 .any(|update| matches!(update, ViewUpdate::ClearError))
         );
+    }
+
+    /// 可按测试步骤替换活动命令的插件集成替身；记录所有交互以确认查询阶段不广播。
+    #[derive(Default)]
+    struct FakePluginIntegration {
+        system: Arc<TestSystemPort>,
+        commands: Mutex<Vec<PluginCommand>>,
+        executed: Mutex<Vec<(String, Option<LauncherContext>, String)>>,
+        instant_queries: Mutex<Vec<String>>,
+        instant_result: Mutex<Option<InstantResult>>,
+        instant_executions: Mutex<Vec<(String, String, String)>>,
+        opened_centers: Mutex<Vec<Option<String>>>,
+        shortcut_requests: Mutex<Vec<String>>,
+        context_match_calls: std::sync::atomic::AtomicUsize,
+        clipboard_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PluginIntegration for FakePluginIntegration {
+        /// 复用同一隔离端口，以便核验执行参数而不启动外部程序或访问剪贴板。
+        fn system_port(&self) -> Option<Arc<dyn DesktopSystemPort>> {
+            Some(self.system.clone())
+        }
+
+        /// 返回当前模拟的活动命令快照，模拟 P11 只暴露已安装且启用命令。
+        fn commands(&self) -> Vec<PluginCommand> {
+            self.commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        /// 记录上下文匹配调用次数；查询匹配动作不得走上下文内容通道。
+        fn context_matches(&self, _context: &LauncherContext) -> Vec<LauncherItem> {
+            self.context_match_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        }
+
+        /// 记录用户选中后的真实命令执行参数，并立即回调完成。
+        fn start_execute(
+            &self,
+            item: &LauncherItem,
+            context: Option<&LauncherContext>,
+            query: &str,
+            done: PluginCallCallback,
+        ) {
+            self.executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((item.id.clone(), context.cloned(), query.to_owned()));
+            done(PluginCallResult::Completed {
+                hide_for_launch: true,
+            });
+        }
+
+        /// 记录即时计算通道调用；查询阶段只允许这一受控通道，不得触发其他命令。
+        fn start_instant(&self, query: &str, generation: u64, done: InstantCallback) {
+            self.instant_queries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(query.to_owned());
+            let result = self
+                .instant_result
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .filter(|instant| instant.expression == query.trim());
+            done(generation, result);
+        }
+
+        /// 记录用户选定即时结果后的真实执行路由，确认不误走普通动作通道。
+        fn execute_instant(
+            &self,
+            expression: &str,
+            result: &str,
+            open: &LauncherItem,
+            done: PluginCallCallback,
+        ) {
+            self.instant_executions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((expression.to_owned(), result.to_owned(), open.id.clone()));
+            done(PluginCallResult::Completed {
+                hide_for_launch: true,
+            });
+        }
+
+        /// 记录主动选择内置入口后传入插件中心的查询词。
+        fn open_plugin_center(&self, query: Option<&str>) {
+            self.opened_centers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(query.map(str::to_owned));
+        }
+
+        /// 记录独立快捷键请求，验证临时内置入口不会触发设置窗口动作。
+        fn request_shortcut(&self, item_id: &str) {
+            self.shortcut_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(item_id.to_owned());
+        }
+
+        /// 记录任何受控剪贴板请求，测试要求查询与展示阶段保持为零。
+        fn copy_text(&self, _text: &str, _label: &str) {
+            self.clipboard_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// 记录任何显式粘贴请求，测试要求查询动作不读取系统剪贴板。
+        fn paste_requested(&self, _token: u64) {
+            self.clipboard_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// 构造与 LivePlugins 元数据一致的真实命令条目，用于隔离后端匹配/执行回归。
+    fn fake_plugin_command(
+        plugin_id: &str,
+        command_id: &str,
+        title: &str,
+        accepts: &[&str],
+        mode: CommandMode,
+        keywords: &[&str],
+        icon: &str,
+    ) -> PluginCommand {
+        let plugin_ref = PluginRef {
+            plugin_id: PluginId(plugin_id.to_owned()),
+            command_id: CommandId(command_id.to_owned()),
+        };
+        let action = Action {
+            kind: ActionKind::InvokeCommand,
+            app_id: None,
+            arguments: None,
+            command_id: Some(CommandId(command_id.to_owned())),
+            path: None,
+            plugin_id: Some(PluginId(plugin_id.to_owned())),
+            sensitive: None,
+            text: None,
+            url: None,
+        };
+        let search = CommandItem::plugin(plugin_ref, title, action)
+            .with_keywords(keywords.iter().map(|value| (*value).to_owned()))
+            .with_icon(Icon {
+                kind: IconKind::Builtin,
+                app_id: None,
+                handle: None,
+                name: Some(IconName(icon.to_owned())),
+            });
+        let accepts: Vec<String> = accepts.iter().map(|value| (*value).to_owned()).collect();
+        let item = LauncherItem {
+            id: format!("plugin:{plugin_id}:{command_id}"),
+            title: title.to_owned(),
+            subtitle: None,
+            icon: IconSpec::Named(icon.to_owned()),
+            kind: ItemKind::Command,
+            source: ItemSource::Plugin,
+            target: Some(plugin_id.to_owned()),
+            accepts: accepts.clone(),
+            highlights: Vec::new(),
+        };
+        PluginCommand {
+            search,
+            item,
+            accepts,
+            mode,
+            plugin_id: plugin_id.to_owned(),
+            command_id: command_id.to_owned(),
+        }
+    }
+
+    /// 用指定插件集成替身打开隔离后端；其余路径与正式后端初始化保持一致。
+    fn start_backend_with_integration(
+        host: &DesktopHost,
+        paths: StoragePaths,
+        apps: PathBuf,
+        integration: Arc<dyn PluginIntegration>,
+    ) -> LauncherBackend {
+        let handle = host.runtime_handle().expect("共享运行时句柄");
+        LauncherBackend::new(
+            handle,
+            paths,
+            IndexConfig::only_directories([apps]),
+            Duration::from_secs(60),
+            true,
+            integration,
+        )
+    }
+
+    /// 让真实执行队列和 SQLite 写入器走完三种带参动作，系统操作留在内存端口。
+    /// 核对参数送达用户选择的动作，最近及频次保留，查询绑定和持久化快照均无正文。
+    #[test]
+    fn custom_action_arguments_reach_only_the_selected_action() {
+        use crate::launcher::SystemAction;
+
+        let root = TestRoot::new("match7-custom-history");
+        let paths = StoragePaths::under_root(StorageEnvironment::Test, &root.root).unwrap();
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        let host = DesktopHost::boot(BootOptions::default()).unwrap();
+        let fake = Arc::new(FakePluginIntegration::default());
+        let mut backend = start_backend_with_integration(&host, paths, apps, fake.clone());
+        let mut shell = FakeShell::new();
+        let timeout = Duration::from_secs(10);
+        assert!(pump_until(&mut backend, &mut shell, timeout, |b| b.ready()));
+
+        let entries = [
+            (
+                "cmd",
+                CustomAction::Command {
+                    program: "fixture-tool".into(),
+                    args: vec!["--arg".into(), "{query}".into()],
+                },
+            ),
+            (
+                "web",
+                CustomAction::WebSearch {
+                    url_template: "https://example.test/?q={query}".into(),
+                },
+            ),
+            (
+                "note",
+                CustomAction::TextTemplate {
+                    content: "note:{query}".into(),
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (keyword, action))| CustomEntry {
+            id: format!("custom:{}", index + 1),
+            name: keyword.into(),
+            keyword: keyword.into(),
+            enabled: true,
+            action,
+        })
+        .collect();
+        let settings = CustomSettings {
+            entries,
+            ..Default::default()
+        };
+        backend.apply_custom_settings(&settings).unwrap();
+
+        for (index, entry) in settings.entries.iter().enumerate() {
+            let query = format!("{} private value", entry.keyword);
+            let id = format!("user:{}", entry.id);
+            backend.handle_event(
+                LauncherEvent::QueryChanged {
+                    query: query.clone(),
+                },
+                &mut shell,
+            );
+            assert!(pump_until(&mut backend, &mut shell, timeout, |b| {
+                b.current_search().is_some_and(|search| {
+                    search.query == query
+                        && search.results.first().is_some_and(|hit| hit.item.id == id)
+                })
+            }));
+            let item = backend.current_search().unwrap().results[0].item.clone();
+            backend.handle_event(LauncherEvent::Execute { item }, &mut shell);
+            assert!(pump_until(&mut backend, &mut shell, timeout, |b| !b.launch_inflight));
+            assert_eq!(backend.state.recent_ids.first(), Some(&id));
+            assert_eq!(backend.state.history.len(), index + 1);
+            let event = backend.state.history.last().unwrap();
+            assert_eq!(event.id, id);
+            assert!(event.query.is_none());
+            let engine = backend.engine.as_ref().unwrap().read().unwrap();
+            assert_eq!(engine.history_len(), index + 1);
+            assert_eq!(engine.query_history_len(), 0);
+        }
+        assert_eq!(
+            fake.system.recorded_actions(),
+            [
+                SystemAction::RunCommand {
+                    program: "fixture-tool".into(),
+                    args: vec!["--arg".into(), "private value".into()],
+                },
+                SystemAction::OpenUrl("https://example.test/?q=private%20value".into()),
+                SystemAction::WriteClipboard("note:private value".into()),
+            ]
+        );
+        backend.flush_persistence();
+        assert!(backend.last_persist_error().is_none());
+        let raw = backend
+            .handle
+            .block_on(
+                backend
+                    .storage
+                    .as_ref()
+                    .unwrap()
+                    .settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!raw.to_string().contains("private"));
+        assert_eq!(raw["history"].as_array().unwrap().len(), 3);
+        assert!(
+            raw["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry.get("query").is_none())
+        );
+        assert_eq!(
+            serde_json::from_value::<LauncherPersistedState>(raw).unwrap(),
+            backend.state
+        );
+        stop_backend(backend, host);
+    }
+
+    /// 预筛必须阻止普通搜索和完整网址到达即时通道，即使命令同时声明 text、url 和编码关键词。
+    #[test]
+    fn instant_prefilter_blocks_urls_and_plain_queries() {
+        let root = TestRoot::new("match7-instant-filter");
+        let paths = StoragePaths::under_root(StorageEnvironment::Test, &root.root).unwrap();
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        let host = DesktopHost::boot(BootOptions::default()).unwrap();
+        let fake = Arc::new(FakePluginIntegration::default());
+        fake.commands.lock().unwrap().push(fake_plugin_command(
+            "test.encoder",
+            "decode",
+            "解码",
+            &["text", "url"],
+            CommandMode::Instant,
+            &["url", "base64"],
+            "codehelper",
+        ));
+        let mut backend = start_backend_with_integration(&host, paths, apps, fake.clone());
+        let mut shell = FakeShell::new();
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |b| b.ready()
+        ));
+        for query in [
+            "wx",
+            "普通文本",
+            "notepad",
+            "https://example.test/a%20b?token=private",
+            "http://example.test/?secret=a%20b",
+            "file:///C:/private%20note?token=test",
+            "123*456",
+            "1700000000",
+        ] {
+            backend.start_search(query);
+        }
+        assert!(fake.instant_queries.lock().unwrap().is_empty());
+        for query in ["SGVsbG8=", "%E4%BD%A0%E5%A5%BD"] {
+            backend.start_search(query);
+        }
+        assert_eq!(
+            *fake.instant_queries.lock().unwrap(),
+            ["SGVsbG8=", "%E4%BD%A0%E5%A5%BD"]
+        );
+        stop_backend(backend, host);
+    }
+
+    /// 查询 wx 时上组含真实应用与按名称/关键词命中的命令，下组独立包含可处理文本的
+    /// 二维码动作与插件中心入口；查询阶段不广播执行、不读剪贴板，选中后才传文本/关键词。
+    #[test]
+    fn query_actions_match_independently_and_only_selected_action_runs() {
+        let root = TestRoot::new("p25match-query-actions");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let icon_file = root.root.join("wechat.png");
+        fs::write(&icon_file, TEST_ICON_PNG).expect("写入隔离图标源");
+        let _wechat = create_app_fixture(&apps, &root.root, "wechat", "微信", "--list", &icon_file);
+        let fake = Arc::new(FakePluginIntegration::default());
+        {
+            let mut commands = fake.commands.lock().unwrap();
+            commands.push(fake_plugin_command(
+                "runba.qrcode",
+                "generate",
+                "生成二维码",
+                &["empty", "text", "url"],
+                CommandMode::View,
+                &["qrcode", "二维码", "生成"],
+                "qrcode",
+            ));
+            commands.push(fake_plugin_command(
+                "runba.qrcode",
+                "scan",
+                "识别二维码",
+                &["empty", "image", "file", "files"],
+                CommandMode::View,
+                &["scan", "识别"],
+                "qrcode",
+            ));
+            commands.push(fake_plugin_command(
+                "runba.code-helper",
+                "transform",
+                "编码转换",
+                &["text"],
+                CommandMode::Instant,
+                &["base64", "编码"],
+                "codehelper",
+            ));
+            commands.push(fake_plugin_command(
+                "runba.calculator",
+                "evaluate",
+                "计算表达式",
+                &["expression", "number"],
+                CommandMode::Instant,
+                &["calc", "计算"],
+                "calculator",
+            ));
+            // 六个官方包的文本能力夹具：短词不应触发密码、JSON、剪贴板、稿纸和批量转换。
+            for (plugin, command, title, accepts) in [
+                (
+                    "runba.calculator",
+                    "worksheet",
+                    "打开计算稿纸",
+                    &["empty", "expression", "text"][..],
+                ),
+                (
+                    "runba.code-helper",
+                    "batch",
+                    "批量转换",
+                    &["empty", "files", "text"][..],
+                ),
+                (
+                    "runba.json-editor",
+                    "format",
+                    "格式化 JSON",
+                    &["empty", "json", "text"][..],
+                ),
+                (
+                    "runba.json-editor",
+                    "validate",
+                    "校验 JSON",
+                    &["empty", "json", "text"][..],
+                ),
+                (
+                    "runba.password",
+                    "generate",
+                    "生成密码",
+                    &["empty", "text", "number"][..],
+                ),
+                (
+                    "runba.clipboard",
+                    "open",
+                    "打开剪贴板历史",
+                    &["empty", "text"][..],
+                ),
+                (
+                    "runba.clipboard",
+                    "search",
+                    "搜索剪贴板",
+                    &["empty", "text"][..],
+                ),
+            ] {
+                commands.push(fake_plugin_command(
+                    plugin,
+                    command,
+                    title,
+                    accepts,
+                    CommandMode::View,
+                    &[],
+                    "file",
+                ));
+            }
+            commands.push(fake_plugin_command(
+                "demo.wxhelper",
+                "open",
+                "微信助手",
+                &["empty"],
+                CommandMode::Action,
+                &["wx"],
+                "wechat",
+            ));
+        }
+        let integration: Arc<dyn PluginIntegration> = fake.clone();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend_with_integration(&host, paths, apps, integration);
+        let mut shell = FakeShell::new();
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| {
+                backend.ready()
+                    && backend.catalog().values().any(|item| item.title == "微信")
+                    && backend
+                        .catalog()
+                        .contains_key("plugin:runba.qrcode:generate")
+            }
+        ));
+
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "wx".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| search.query == "wx")
+        ));
+        let wechat_id = backend
+            .catalog()
+            .values()
+            .find(|item| item.title == "微信")
+            .map(|item| item.id.clone())
+            .expect("隔离应用夹具已进入目录");
+        let search = backend.current_search().expect("wx 结果已回填").clone();
+        let result_ids: Vec<&str> = search
+            .results
+            .iter()
+            .map(|hit| hit.item.id.as_str())
+            .collect();
+        assert!(
+            result_ids.contains(&wechat_id.as_str()),
+            "上组含名称/拼音命中的应用: {result_ids:?}"
+        );
+        assert!(
+            search
+                .results
+                .iter()
+                .any(|hit| hit.item.id == "plugin:demo.wxhelper:open"),
+            "上组含按关键词命中的命令: {result_ids:?}"
+        );
+        let match_ids: Vec<&str> = search.matches.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            match_ids,
+            vec![
+                "plugin:runba.qrcode:generate",
+                PLUGIN_CENTER_SEARCH_ACTION_ID
+            ],
+            "下组独立展示真实动作与内置插件中心入口"
+        );
+        assert_eq!(search.matches[0].title, "生成二维码");
+        assert_eq!(search.matches[1], plugin_center_search_action());
+        assert!(fake.instant_queries.lock().unwrap().is_empty());
+        for word in ["weixin", "微信电脑版", "notepad", "微信 电脑版"] {
+            assert_eq!(backend.query_match_actions(word), search.matches);
+        }
+        assert_eq!(
+            fake.executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            0,
+            "查询与结果回填阶段不得执行或广播插件命令"
+        );
+        assert!(
+            fake.opened_centers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "未主动选择插件中心入口时不得打开中心"
+        );
+        assert_eq!(
+            fake.context_match_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            fake.clipboard_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // 先选内置入口：只把当前关键词交给插件中心，不写历史、不触发插件执行。
+        let center_item = search
+            .matches
+            .iter()
+            .find(|item| item.id == PLUGIN_CENTER_SEARCH_ACTION_ID)
+            .cloned()
+            .expect("内置插件中心动作");
+        backend.handle_event(LauncherEvent::Execute { item: center_item }, &mut shell);
+        assert_eq!(
+            fake.opened_centers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            &[Some("wx".to_owned())]
+        );
+        assert!(
+            fake.executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "插件中心入口不得触发任何插件命令"
+        );
+        assert!(
+            !backend
+                .state()
+                .recent_ids
+                .iter()
+                .any(|id| id == PLUGIN_CENTER_SEARCH_ACTION_ID)
+        );
+
+        // 再选真实二维码动作：仅该命令收到当前文本，成功后历史只记录真实命令。
+        let qr_item = search.matches[0].clone();
+        backend.handle_event(LauncherEvent::Execute { item: qr_item }, &mut shell);
+        let executed = fake
+            .executed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(executed.len(), 1);
+        assert_eq!(executed[0].0, "plugin:runba.qrcode:generate");
+        assert!(executed[0].1.is_none(), "搜索动作不冒充显式上下文");
+        assert_eq!(executed[0].2, "wx");
+        drop(executed);
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend.state().recent_ids.first().map(String::as_str)
+                == Some("plugin:runba.qrcode:generate")
+        ));
+        assert!(
+            backend
+                .state()
+                .history
+                .iter()
+                .all(|event| event.id == "plugin:runba.qrcode:generate" && event.query.is_none())
+        );
+        assert_eq!(
+            fake.opened_centers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1
+        );
+        assert_eq!(
+            fake.clipboard_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "匹配动作全程不触碰剪贴板"
+        );
+        stop_backend(backend, host);
+    }
+
+    /// 插件禁用后立即移除下组动作，旧查询迟到响应不得恢复已禁用命令；
+    /// 重新启用后动作恢复，输入清空后旧结果也不能写回。
+    #[test]
+    fn disabled_plugin_action_is_removed_and_late_response_cannot_restore_it() {
+        let root = TestRoot::new("p25match-plugin-change");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let qrcode = fake_plugin_command(
+            "runba.qrcode",
+            "generate",
+            "生成二维码",
+            &["empty", "text", "url"],
+            CommandMode::View,
+            &["qrcode", "二维码", "生成"],
+            "qrcode",
+        );
+        let fake = Arc::new(FakePluginIntegration::default());
+        fake.commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(qrcode.clone());
+        let integration: Arc<dyn PluginIntegration> = fake.clone();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend_with_integration(&host, paths, apps, integration);
+        let mut shell = FakeShell::new();
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+                && backend
+                    .catalog()
+                    .contains_key("plugin:runba.qrcode:generate")
+        ));
+
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "二维码".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.current_search().is_some_and(|search| {
+                search.query == "二维码"
+                    && search
+                        .matches
+                        .iter()
+                        .any(|item| item.id == "plugin:runba.qrcode:generate")
+                    && search
+                        .results
+                        .iter()
+                        .any(|hit| hit.item.id == "plugin:runba.qrcode:generate")
+            })
+        ));
+        let stale_generation = backend.query_session.current_generation();
+        let mut stale_outcome = {
+            let engine = backend.engine.as_ref().expect("搜索引擎已初始化");
+            let guard = engine
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.search("二维码")
+        };
+        stale_outcome.generation = stale_generation;
+        assert!(
+            stale_outcome
+                .hits
+                .iter()
+                .any(|hit| hit.item.id.as_str() == "plugin:runba.qrcode:generate")
+        );
+
+        // 模拟插件被禁用：集成层不再返回命令，宿主按既有机制刷新命令索引与动作。
+        fake.commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        backend.reload_plugin_commands();
+        let updated = backend.current_search().expect("当前查询保留").clone();
+        assert!(
+            updated
+                .matches
+                .iter()
+                .all(|item| item.id == PLUGIN_CENTER_SEARCH_ACTION_ID),
+            "禁用后下组立即只剩内置插件中心入口: {:?}",
+            updated
+                .matches
+                .iter()
+                .map(|item| &item.id)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            updated
+                .results
+                .iter()
+                .all(|hit| hit.item.id != "plugin:runba.qrcode:generate"),
+            "禁用后上组也不得保留已移除命令"
+        );
+
+        // 旧代次迟到响应即使携带旧动作命中也不能通过会话核验覆盖当前状态。
+        backend.handle_message(
+            UiMessage::SearchFinished {
+                outcome: Ok(stale_outcome.clone()),
+            },
+            &mut shell,
+        );
+        let after_stale = backend.current_search().expect("当前查询仍保留").clone();
+        assert!(
+            after_stale
+                .matches
+                .iter()
+                .all(|item| item.id == PLUGIN_CENTER_SEARCH_ACTION_ID)
+        );
+        assert!(
+            after_stale
+                .results
+                .iter()
+                .all(|hit| hit.item.id != "plugin:runba.qrcode:generate")
+        );
+
+        // 重新启用后立即恢复可用动作，后台新查询也会正常回填；旧迟到结果仍无效。
+        fake.commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(qrcode);
+        backend.reload_plugin_commands();
+        let reopened = backend.current_search().expect("当前查询仍保留").clone();
+        assert_eq!(
+            reopened
+                .matches
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "plugin:runba.qrcode:generate",
+                PLUGIN_CENTER_SEARCH_ACTION_ID
+            ]
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.current_search().is_some_and(|search| {
+                search.query == "二维码"
+                    && search
+                        .results
+                        .iter()
+                        .any(|hit| hit.item.id == "plugin:runba.qrcode:generate")
+            })
+        ));
+
+        // 清空输入后无搜索结果，迟到的同查询回包不能重新写回。
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: String::new(),
+            },
+            &mut shell,
+        );
+        assert!(backend.current_search().is_none());
+        backend.handle_message(
+            UiMessage::SearchFinished {
+                outcome: Ok(stale_outcome.clone()),
+            },
+            &mut shell,
+        );
+        assert!(backend.current_search().is_none());
+        stop_backend(backend, host);
+    }
+
+    /// 没有任何插件时普通文本仍得到内置“插件中心搜一搜”：不预装、不虚假动作，
+    /// 只有选中才把关键词交给插件中心；空输入不产生查询或动作。
+    #[test]
+    fn empty_plugins_expose_only_builtin_center_search_for_plain_text() {
+        let root = TestRoot::new("p25match-empty-plugins");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let fake = Arc::new(FakePluginIntegration::default());
+        let integration: Arc<dyn PluginIntegration> = fake.clone();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend_with_integration(&host, paths, apps, integration);
+        let mut shell = FakeShell::new();
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+        ));
+        assert!(backend.catalog().is_empty(), "干净安装不得预装插件命令");
+        assert!(backend.take_view_updates().iter().all(|update| !matches!(
+            update,
+            ViewUpdate::Data(data) if data.suggested.iter().any(|item| item.id.starts_with("plugin:"))
+        )));
+
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "普通文本".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend
+                .current_search()
+                .is_some_and(|search| search.query == "普通文本")
+        ));
+        let search = backend
+            .current_search()
+            .expect("普通文本结果已回填")
+            .clone();
+        assert!(search.results.is_empty());
+        assert_eq!(search.matches, vec![plugin_center_search_action()]);
+        assert!(
+            fake.executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        assert!(
+            fake.opened_centers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        backend.handle_event(
+            LauncherEvent::Execute {
+                item: search.matches[0].clone(),
+            },
+            &mut shell,
+        );
+        assert_eq!(
+            fake.opened_centers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            &[Some("普通文本".to_owned())]
+        );
+        assert!(backend.state().recent_ids.is_empty());
+        assert_eq!(
+            fake.clipboard_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            fake.context_match_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: String::new(),
+            },
+            &mut shell,
+        );
+        assert!(backend.current_search().is_none());
+        assert_eq!(
+            fake.instant_queries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            0,
+            "零插件时普通查询和空输入均不得触发即时计算"
+        );
+        stop_backend(backend, host);
+    }
+
+    /// 未知未来版本须在任何清理或宿主初始化前拒绝，并保留原始 JSON（含未知字段）。
+    #[test]
+    fn future_launcher_state_cannot_be_overwritten_at_startup() {
+        let root = TestRoot::new("p25match-future-state");
+        let paths = StoragePaths::under_root(StorageEnvironment::Test, &root.root).unwrap();
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        let mut host = DesktopHost::boot(BootOptions::default()).unwrap();
+        let handle = host.runtime_handle().unwrap();
+        let storage = handle
+            .block_on(StorageService::open(
+                handle.clone(),
+                paths.clone(),
+                SqliteConfig::default(),
+                LogConfig::default(),
+            ))
+            .unwrap();
+        let raw = serde_json::json!({"version": 99, "pinnedIds": ["builtin:plugin-center-search"], "futureField": {"keep": true}});
+        handle
+            .block_on(storage.settings_set(
+                LAUNCHER_SETTINGS_NAMESPACE,
+                LAUNCHER_STATE_KEY,
+                raw.clone(),
+            ))
+            .unwrap();
+        handle
+            .block_on(purge_ephemeral_persisted_state(&storage))
+            .unwrap();
+        let result = handle.block_on(initialize_services(
+            handle.clone(),
+            paths,
+            IndexConfig::only_directories([apps]),
+            Arc::new(super::super::integration::NoPlugins),
+        ));
+        assert!(matches!(result, Err(("storage", _))));
+        let after = handle
+            .block_on(storage.settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY))
+            .unwrap();
+        assert_eq!(after, Some(raw));
+        drop(storage);
+        host.shutdown().expect("关闭隔离宿主");
+    }
+
+    /// 旧版本脏状态把内置临时入口写入固定/最近/历史/别名/独立快捷键时，启动清理并回写，
+    /// 且后端拒绝后续固定、别名与快捷键事件，不污染目录或持久化快照。
+    #[test]
+    fn dirty_ephemeral_state_is_cleaned_on_startup_and_direct_events_are_rejected() {
+        use runba_settings_view::ItemShortcut;
+
+        let root = TestRoot::new("p25match-dirty-state");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let handle = host.runtime_handle().expect("共享运行时句柄");
+        {
+            let storage = handle
+                .block_on(StorageService::open(
+                    handle.clone(),
+                    paths.clone(),
+                    SqliteConfig::default(),
+                    LogConfig::default(),
+                ))
+                .expect("打开隔离存储");
+            let dirty_state = LauncherPersistedState {
+                aliases: [
+                    (PLUGIN_CENTER_SEARCH_ACTION_ID.to_owned(), "bad".to_owned()),
+                    ("app:keep".to_owned(), "keep".to_owned()),
+                ]
+                .into_iter()
+                .collect(),
+                pinned_ids: vec![
+                    PLUGIN_CENTER_SEARCH_ACTION_ID.to_owned(),
+                    "app:keep".to_owned(),
+                ],
+                recent_ids: vec![
+                    PLUGIN_CENTER_SEARCH_ACTION_ID.to_owned(),
+                    "app:keep".to_owned(),
+                ],
+                history: vec![
+                    LauncherHistoryEvent {
+                        id: PLUGIN_CENTER_SEARCH_ACTION_ID.to_owned(),
+                        query: Some("wx".to_owned()),
+                    },
+                    LauncherHistoryEvent {
+                        id: "app:keep".to_owned(),
+                        query: Some("keep".to_owned()),
+                    },
+                ],
+                window_pinned: true,
+                ..Default::default()
+            };
+            handle
+                .block_on(storage.settings_set(
+                    LAUNCHER_SETTINGS_NAMESPACE,
+                    LAUNCHER_STATE_KEY,
+                    serde_json::to_value(&dirty_state).expect("序列化脏启动器状态"),
+                ))
+                .expect("写入脏启动器状态");
+            let mut settings = SettingsState::default();
+            settings.custom.aliases = vec![
+                AliasBinding {
+                    item_id: PLUGIN_CENTER_SEARCH_ACTION_ID.to_owned(),
+                    alias: "bad".to_owned(),
+                },
+                AliasBinding {
+                    item_id: "app:keep".to_owned(),
+                    alias: "keep".to_owned(),
+                },
+            ];
+            settings.shortcut.item_shortcuts = vec![
+                ItemShortcut {
+                    item_id: PLUGIN_CENTER_SEARCH_ACTION_ID.to_owned(),
+                    shortcut: "Ctrl+Alt+Shift+F11".to_owned(),
+                },
+                ItemShortcut {
+                    item_id: "app:keep".to_owned(),
+                    shortcut: "Ctrl+Alt+Shift+F12".to_owned(),
+                },
+            ];
+            handle
+                .block_on(storage.settings_set(
+                    SETTINGS_NAMESPACE,
+                    SETTINGS_KEY,
+                    serde_json::to_value(&settings).expect("序列化脏设置"),
+                ))
+                .expect("写入脏设置");
+        }
+
+        let fake = Arc::new(FakePluginIntegration::default());
+        let integration: Arc<dyn PluginIntegration> = fake.clone();
+        let mut backend = start_backend_with_integration(&host, paths, apps, integration);
+        let mut shell = FakeShell::new();
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+        ));
+        let state = backend.state();
+        assert_eq!(state.pinned_ids, vec!["app:keep"]);
+        assert_eq!(state.recent_ids, vec!["app:keep"]);
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history[0].id, "app:keep");
+        assert!(!state.aliases.contains_key(PLUGIN_CENTER_SEARCH_ACTION_ID));
+        assert_eq!(
+            state.aliases.get("app:keep").map(String::as_str),
+            Some("keep")
+        );
+        assert!(state.window_pinned);
+        assert!(
+            !backend
+                .catalog()
+                .contains_key(PLUGIN_CENTER_SEARCH_ACTION_ID)
+        );
+
+        let storage = backend.storage.clone().expect("持久化存储已就绪");
+        let stored_state = handle
+            .block_on(storage.settings_get(LAUNCHER_SETTINGS_NAMESPACE, LAUNCHER_STATE_KEY))
+            .expect("读取清理后启动器状态")
+            .and_then(|value| serde_json::from_value::<LauncherPersistedState>(value).ok())
+            .expect("清理后启动器状态可解析");
+        assert_eq!(stored_state.pinned_ids, vec!["app:keep"]);
+        assert_eq!(stored_state.recent_ids, vec!["app:keep"]);
+        assert_eq!(stored_state.history.len(), 1);
+        assert!(
+            !stored_state
+                .aliases
+                .contains_key(PLUGIN_CENTER_SEARCH_ACTION_ID)
+        );
+        assert_eq!(
+            stored_state.aliases.get("app:keep").map(String::as_str),
+            Some("keep")
+        );
+        let stored_settings = handle
+            .block_on(storage.settings_get(SETTINGS_NAMESPACE, SETTINGS_KEY))
+            .expect("读取清理后设置")
+            .and_then(|value| serde_json::from_value::<SettingsState>(value).ok())
+            .expect("清理后设置可解析");
+        assert!(
+            stored_settings
+                .custom
+                .aliases
+                .iter()
+                .all(|binding| binding.item_id != PLUGIN_CENTER_SEARCH_ACTION_ID)
+        );
+        assert!(
+            stored_settings
+                .shortcut
+                .item_shortcuts
+                .iter()
+                .all(|shortcut| shortcut.item_id != PLUGIN_CENTER_SEARCH_ACTION_ID)
+        );
+        assert!(
+            stored_settings
+                .custom
+                .aliases
+                .iter()
+                .any(|binding| { binding.item_id == "app:keep" && binding.alias == "keep" })
+        );
+        assert!(
+            stored_settings
+                .shortcut
+                .item_shortcuts
+                .iter()
+                .any(|shortcut| shortcut.item_id == "app:keep")
+        );
+
+        // 直接伪造事件也不能写入目录/固定/别名或转发独立快捷键请求。
+        backend.handle_event(
+            LauncherEvent::PinChanged {
+                item: plugin_center_search_action(),
+                pinned: true,
+            },
+            &mut shell,
+        );
+        assert_eq!(backend.state().pinned_ids, vec!["app:keep"]);
+        assert!(
+            !backend
+                .catalog()
+                .contains_key(PLUGIN_CENTER_SEARCH_ACTION_ID)
+        );
+        assert!(
+            backend
+                .set_alias(PLUGIN_CENTER_SEARCH_ACTION_ID, Some("bad"))
+                .is_err()
+        );
+        assert!(
+            !backend
+                .state()
+                .aliases
+                .contains_key(PLUGIN_CENTER_SEARCH_ACTION_ID)
+        );
+        backend.handle_event(
+            LauncherEvent::ShortcutRequested {
+                item_id: PLUGIN_CENTER_SEARCH_ACTION_ID.to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(
+            fake.shortcut_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        stop_backend(backend, host);
+    }
+
+    /// 即时结果与下组动作并存：查询只走受控即时计算通道，不执行任何普通插件动作；
+    /// 只有用户选定即时结果后才路由到 execute_instant 并记录对应历史。
+    #[test]
+    fn instant_result_and_lower_actions_stay_separate_until_selected() {
+        let root = TestRoot::new("p25match-instant-actions");
+        let paths =
+            StoragePaths::under_root(StorageEnvironment::Test, &root.root).expect("隔离存储路径");
+        let apps = root.root.join("apps");
+        fs::create_dir_all(&apps).expect("创建隔离应用目录");
+        let batch = fake_plugin_command(
+            "runba.code-helper",
+            "batch",
+            "批量转换",
+            &["empty", "text"],
+            CommandMode::View,
+            &["batch", "转换"],
+            "codehelper",
+        );
+        let fake = Arc::new(FakePluginIntegration::default());
+        {
+            let mut commands = fake.commands.lock().unwrap();
+            commands.push(batch.clone());
+            commands.push(fake_plugin_command(
+                "runba.code-helper",
+                "transform",
+                "编码转换",
+                &["text"],
+                CommandMode::Instant,
+                &["base64", "编码"],
+                "codehelper",
+            ));
+            commands.push(fake_plugin_command(
+                "runba.qrcode",
+                "generate",
+                "生成二维码",
+                &["empty", "text", "url"],
+                CommandMode::View,
+                &["qrcode", "二维码"],
+                "qrcode",
+            ));
+        }
+        *fake
+            .instant_result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(InstantResult {
+            expression: "SGVsbG8=".to_owned(),
+            result: "Hello".to_owned(),
+            open: batch.item.clone(),
+        });
+        let integration: Arc<dyn PluginIntegration> = fake.clone();
+        let host = DesktopHost::boot(BootOptions::default()).expect("启动共享宿主");
+        let mut backend = start_backend_with_integration(&host, paths, apps, integration);
+        let mut shell = FakeShell::new();
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.ready()
+                && backend
+                    .catalog()
+                    .contains_key("plugin:runba.code-helper:batch")
+        ));
+        backend.handle_event(
+            LauncherEvent::QueryChanged {
+                query: "SGVsbG8=".to_owned(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(10),
+            |backend| backend.current_search().is_some_and(|search| {
+                search.query == "SGVsbG8=" && search.instant.is_some() && !search.matches.is_empty()
+            })
+        ));
+        let search = backend.current_search().expect("搜索结果已回填").clone();
+        assert_eq!(
+            search.instant.as_ref().map(|item| item.result.as_str()),
+            Some("Hello")
+        );
+        assert!(
+            !search
+                .matches
+                .iter()
+                .any(|item| item.id == "plugin:runba.code-helper:batch"),
+            "编码即时结果不应将批量文件命令当作匹配动作"
+        );
+        assert_eq!(
+            fake.instant_queries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            &["SGVsbG8=".to_owned()]
+        );
+        assert!(
+            fake.executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "即时计算阶段不得执行普通下组动作"
+        );
+        assert_eq!(
+            fake.context_match_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let instant = search.instant.clone().expect("即时结果存在");
+        let mut stale = instant.open.clone();
+        stale.id = "plugin:other:view".to_owned();
+        backend.handle_event(
+            LauncherEvent::ExecuteInstant {
+                expression: instant.expression.clone(),
+                result: instant.result.clone(),
+                open: stale,
+            },
+            &mut shell,
+        );
+        assert!(fake.instant_executions.lock().unwrap().is_empty());
+        backend.handle_event(
+            LauncherEvent::ExecuteInstant {
+                expression: instant.expression.clone(),
+                result: instant.result.clone(),
+                open: instant.open.clone(),
+            },
+            &mut shell,
+        );
+        assert!(pump_until(
+            &mut backend,
+            &mut shell,
+            Duration::from_secs(5),
+            |backend| backend.state().history.iter().any(|event| {
+                event.id == "plugin:runba.code-helper:batch" && event.query.is_none()
+            })
+        ));
+        assert_eq!(
+            fake.instant_executions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            &[(
+                "SGVsbG8=".to_owned(),
+                "Hello".to_owned(),
+                "plugin:runba.code-helper:batch".to_owned()
+            )]
+        );
+        assert!(
+            fake.executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "选定即时结果后仍不得走普通动作执行通道"
+        );
+        assert!(
+            fake.opened_centers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        stop_backend(backend, host);
     }
 }

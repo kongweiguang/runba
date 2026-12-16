@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::open_file::{MAX_PENDING_OPEN_FILES, validate_open_file_path};
-use crate::placement::WindowPlacement;
+use crate::placement::{WindowPlacement, align_placement_to_visible_rect};
 use crate::session::{
     CleanupReport, FocusRestoreRecord, HotkeyState, HotkeyStatus, LauncherUi, RequestError,
     SessionConfig, SessionNotice, SessionRequest, SessionResponse, SessionStatus, StartOutcome,
@@ -1141,6 +1141,11 @@ impl PlatformRuntime {
     /// 当前会话状态快照；由真实 UI 可见性、热键状态和清理报告计算，不预置成功字段。
     pub fn status(&self) -> SessionStatus {
         let visible = self.ui.is_visible();
+        let visible_rect = if visible {
+            self.ui.visible_rect()
+        } else {
+            None
+        };
         SessionStatus {
             running: self.shutdown_report.is_none(),
             pid: std::process::id(),
@@ -1150,12 +1155,8 @@ impl PlatformRuntime {
             shortcut: self.hotkey_status.clone(),
             tray: self.tray_status.clone(),
             fallback_entries: self.fallback_entries.clone(),
-            last_placement: self.last_placement,
-            visible_rect: if visible {
-                self.ui.visible_rect()
-            } else {
-                None
-            },
+            last_placement: align_placement_to_visible_rect(self.last_placement, visible_rect),
+            visible_rect,
             last_focus_restore: self.focus.last_record(),
         }
     }

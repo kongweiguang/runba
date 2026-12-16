@@ -24,6 +24,9 @@ use runba_launcher_view::adapter::{GpuiLauncherDriver, LauncherUiBridge};
 use runba_launcher_view::controller::{
     ActionMenuState, EmptyKind, GroupKind, LauncherLayout, MenuEntryView,
 };
+use runba_launcher_view::layout::{
+    BRAND_SIZE, BRAND_TOP_EXTRA, CELL_PAD_TOP, TOPBAR_PAD_RIGHT, TOPBAR_PAD_TOP,
+};
 use runba_launcher_view::model::{
     BrandMenuAction, ContextKind, ItemMenuAction, LauncherContext, LauncherData, LauncherEvent,
     SearchOutcome, TextHighlight,
@@ -32,9 +35,11 @@ use runba_launcher_view::sample::{
     BROKEN_ITEM_ID, BROKEN_REASON, sample_context_matches, sample_data, sample_first_run_data,
     sample_search,
 };
-use runba_launcher_view::theme::{CONTENT_PAD_X, ThemeKind};
+use runba_launcher_view::theme::{
+    CONTENT_PAD_X, ICON_BOX, MIN_WINDOW_HEIGHT, NOTICE_GAP, ThemeKind,
+};
 use runba_launcher_view::view::LauncherView;
-use runba_launcher_view::window::open_view_window;
+use runba_launcher_view::window::{open_view_window, wait_for_window_frame};
 use runba_launcher_view::{CRATE_VERSION, LauncherOptions};
 use runba_platform::{LauncherUi, Rect, WindowPlacement};
 use serde::Serialize;
@@ -579,6 +584,15 @@ async fn pump(cx: &mut AsyncApp, ticks: usize) {
     }
 }
 
+/// 等待当前状态真正完成下一次绘制，确保菜单/浮层新命中区域已进入 rendered frame。
+///
+/// 仅靠固定时间等待在真实 D3D/玻璃渲染下会出现“控制器已打开菜单但命中框仍是上一帧”
+/// 的竞态，导致真实点击穿过菜单落到下层单元格；这里用 GPUI 帧回调而不是重试点击，
+/// 点击仍只以真实坐标派发一次，不掩盖菜单本身无法点击的问题。
+async fn wait_ui_frame(cx: &mut AsyncApp, harness: &Harness) -> Result<(), String> {
+    wait_for_window_frame(cx, harness.window, Duration::from_secs(5)).await
+}
+
 /// 等待窗口内容尺寸与视图配置宽度、布局高度一致，并再等一帧确保该尺寸已绘制。
 async fn settle(cx: &mut AsyncApp, harness: &Harness) -> Result<(), String> {
     let mut last = (0.0f32, 0.0f32, 0.0f32);
@@ -698,6 +712,21 @@ async fn dispatch_mouse_click(
     Ok(())
 }
 
+/// 点击品牌按钮打开菜单并等待菜单命中框完成绘制，避免在上一帧上误点下层元素。
+async fn click_brand_button(
+    cx: &mut AsyncApp,
+    harness: &Harness,
+    x: f32,
+    y: f32,
+) -> Result<(), String> {
+    // 先等上一菜单关闭绘制完成，避免旧菜单遮罩/命中框拦截品牌按钮点击；
+    // 点击菜单项前也必须等新菜单绘制完成，否则仍按上一帧命中下层单元格。
+    wait_ui_frame(cx, harness).await?;
+    dispatch_mouse_click(cx, harness, x, y, MouseButton::Left).await?;
+    pump(cx, 1).await;
+    wait_ui_frame(cx, harness).await
+}
+
 /// 派发鼠标滚轮事件；`lines` 为正向下滚动。
 async fn dispatch_scroll(
     cx: &mut AsyncApp,
@@ -723,10 +752,149 @@ async fn dispatch_scroll(
     Ok(())
 }
 
-/// 计算条目在窗口坐标中的中心点，供真实鼠标事件定位。
-fn item_center(layout: &LauncherLayout, key: &str) -> Option<(f32, f32)> {
+/// 计算条目图标在窗口坐标中的实际中心点，供真实鼠标事件定位。
+///
+/// 图标区域位于单元顶部内距之后、46px 图标盒中心，而不是整个单元或标题中心；
+/// 紧凑布局调整单元高度、顶栏或内距时，鼠标命中点随布局常量与当前矩形移动。
+fn item_icon_center(layout: &LauncherLayout, key: &str) -> Option<(f32, f32)> {
     let rect = layout.item_window_rect(key)?;
-    Some((rect.center_x(), rect.center_y()))
+    Some((rect.center_x(), rect.y + CELL_PAD_TOP + ICON_BOX / 2.0))
+}
+
+/// 校验真实窗口视口尺寸与当前控制器布局一致，避免按历史写死高度验收。
+fn window_matches_layout(
+    cx: &mut AsyncApp,
+    harness: &Harness,
+    layout: &LauncherLayout,
+) -> Result<bool, String> {
+    let viewport = with_window(cx, harness.window, |window, _| window.viewport_size())?;
+    Ok((viewport.width.as_f32() - layout.width).abs() < 1.0
+        && (viewport.height.as_f32() - layout.height).abs() < 1.0)
+}
+
+/// 从真实主显示器获取工作区和缩放，避免验收把固定分辨率当作当前机器的几何。
+#[cfg(windows)]
+fn adapter_test_placement() -> Result<WindowPlacement, String> {
+    runba_platform::windows::display_info_for_point(0, 0)
+        .map(|display| display.placement(800.0, 560.0))
+}
+
+/// Unix 验收复用平台会话的显示器探测，不能把 Windows 的固定工作区带到其他环境。
+#[cfg(unix)]
+fn adapter_test_placement() -> Result<WindowPlacement, String> {
+    let placement = runba_platform::unix::compute_window_placement(800, 560);
+    let monitor = placement.monitor.ok_or_else(|| {
+        placement
+            .degraded
+            .unwrap_or_else(|| "无法读取显示器".to_owned())
+    })?;
+    let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+        monitor.scale
+    } else {
+        1.0
+    };
+    let dpi = (scale * 96.0).round().clamp(96.0, 768.0) as u32;
+    Ok(WindowPlacement {
+        rect: Rect::new(
+            placement.x,
+            placement.y,
+            placement.width as i32,
+            placement.height as i32,
+        ),
+        work_area: Rect::new(
+            monitor.work_x,
+            monitor.work_y,
+            monitor.work_width as i32,
+            monitor.work_height as i32,
+        ),
+        monitor: Rect::new(
+            monitor.x,
+            monitor.y,
+            monitor.width as i32,
+            monitor.height as i32,
+        ),
+        dpi,
+    })
+}
+
+/// 未接入显示器探测的平台明确报错，不能用虚构工作区冒充真实验收。
+#[cfg(not(any(windows, unix)))]
+fn adapter_test_placement() -> Result<WindowPlacement, String> {
+    Err("当前平台不支持读取验收显示器工作区".to_owned())
+}
+
+/// 直接读取私有桌面中本窗口的 Win32 外框和客户区，独立核对桥接矩形与实际尺寸。
+#[cfg(windows)]
+fn adapter_window_geometry(
+    cx: &mut AsyncApp,
+    handle: WindowHandle<LauncherView>,
+) -> Result<(Rect, Rect), String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
+    with_window(cx, handle, |window, _| {
+        let raw = window
+            .window_handle()
+            .map_err(|error| format!("读取窗口句柄失败：{error}"))?;
+        let hwnd = match raw.as_raw() {
+            RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
+            _ => return Err("验收窗口不是 Win32 窗口".to_owned()),
+        };
+        let mut outer: RECT = unsafe { std::mem::zeroed() };
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        let mut origin = POINT { x: 0, y: 0 };
+        // 安全：句柄来自本验收窗口；三个 API 只读几何，输出均指向有效栈变量。
+        if unsafe { GetWindowRect(hwnd, &mut outer) } == 0
+            || unsafe { GetClientRect(hwnd, &mut client) } == 0
+            || unsafe { ClientToScreen(hwnd, &mut origin) } == 0
+        {
+            return Err(format!(
+                "读取窗口几何失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok((
+            Rect::new(
+                outer.left,
+                outer.top,
+                outer.right - outer.left,
+                outer.bottom - outer.top,
+            ),
+            Rect::new(
+                origin.x,
+                origin.y,
+                client.right - client.left,
+                client.bottom - client.top,
+            ),
+        ))
+    })?
+}
+
+/// 非 Windows 暂以 GPUI 窗口边界核对；原生外框的独立证据仅在 Windows 提供。
+#[cfg(not(windows))]
+fn adapter_window_geometry(
+    cx: &mut AsyncApp,
+    handle: WindowHandle<LauncherView>,
+) -> Result<(Rect, Rect), String> {
+    with_window(cx, handle, |window, _| {
+        let bounds = window.bounds();
+        let scale = window.scale_factor();
+        let rect = Rect::new(
+            (bounds.origin.x.as_f32() * scale).round() as i32,
+            (bounds.origin.y.as_f32() * scale).round() as i32,
+            (bounds.size.width.as_f32() * scale).round() as i32,
+            (bounds.size.height.as_f32() * scale).round() as i32,
+        );
+        (rect, rect)
+    })
+}
+
+/// 校验布局高度满足顶部栏/上下文行 + 视口高度约束（不低于窗口最小高度）。
+fn layout_height_consistent(layout: &LauncherLayout) -> bool {
+    let expected = (layout.viewport_y + layout.viewport_height).max(MIN_WINDOW_HEIGHT);
+    (layout.height - expected).abs() < 0.5
 }
 
 /// 计算分组右侧展开按钮的点击点（分组头在窗口坐标中的右侧）。
@@ -736,9 +904,12 @@ fn group_action_point(layout: &LauncherLayout, index: usize) -> Option<(f32, f32
     Some((group.head.right() - 26.0, y))
 }
 
-/// 品牌按钮中心：顶栏右侧 16px 内距、38px 圆形按钮垂直居中。
+/// 品牌按钮中心：按共享顶栏内距、品牌尺寸和顶部偏移计算，跟随紧凑顶栏。
 fn brand_button_point(width: f32) -> (f32, f32) {
-    (width - 16.0 - 19.0, 10.0 + 25.0)
+    (
+        width - TOPBAR_PAD_RIGHT - BRAND_SIZE / 2.0,
+        TOPBAR_PAD_TOP + BRAND_TOP_EXTRA + BRAND_SIZE / 2.0,
+    )
 }
 
 /// 品牌菜单第 `index` 项的点击点，按渲染常量（内距 6、标签 24、项高 34、分隔 11）计算。
@@ -900,6 +1071,9 @@ async fn set_theme(cx: &mut AsyncApp, harness: &Harness, theme: ThemeKind) -> Re
 }
 
 /// 执行全部真实窗口验收；返回 `Err` 表示未捕获的底层错误，检查项自身失败记录在报告中。
+/// 定位场景使用实际工作区和窗口客户区，避免固定 DPI 或占位尺寸掩盖重开时的错误；
+/// 手动选中的失效条目移除后需验证回车保护与重新导航，避免把选中回退当成恢复；
+/// 全程仅驱动隔离窗口，不借用用户桌面或系统剪贴板。
 async fn run_all(
     cx: &mut AsyncApp,
     args: &Args,
@@ -907,6 +1081,7 @@ async fn run_all(
     let mut checks = Vec::new();
     let mut shots = Vec::new();
     let save_dir = &args.screenshots;
+    let max_window_height = LauncherOptions::default().max_window_height;
 
     // ---------------------------------------------------------------------
     // 1. 日常首页：8 列、两行最近 + 一行固定、双主题、展开/收起、悬停与键盘/鼠标切换
@@ -957,30 +1132,25 @@ async fn run_all(
             harness.selected(cx).as_deref() == Some("recent:app:zed"),
             format!("选中 {:?}", harness.selected(cx)),
         );
+        let collapsed_home_height = layout.height;
         record(
             &mut checks,
             "home_window_matches_layout_800x440",
-            (layout.height - 440.0).abs() < 0.5
-                && (with_window(cx, harness.window, |window, _| window.viewport_size())?
-                    .width
-                    .as_f32()
-                    - 800.0)
-                    .abs()
-                    < 1.0
-                && (with_window(cx, harness.window, |window, _| window.viewport_size())?
-                    .height
-                    .as_f32()
-                    - layout.height)
-                    .abs()
-                    < 1.0,
-            format!("布局 {:.0}x{:.0}", layout.width, layout.height),
+            layout_height_consistent(&layout)
+                && layout.height <= max_window_height + 0.5
+                && layout.content_height <= layout.viewport_height + 0.5
+                && window_matches_layout(cx, &harness, &layout)?,
+            format!(
+                "布局 {:.0}x{:.0} content={:.1} viewport={:.1}",
+                layout.width, layout.height, layout.content_height, layout.viewport_height
+            ),
         );
         push_shot(
             &mut shots,
             capture_if(cx, save_dir, &harness, "dark-home.png", "dark", "home", 8).await?,
         );
 
-        // 展开最近使用：真实鼠标点击分组右侧动作，高度 440→624，再点击收起。
+        // 展开最近使用：真实鼠标点击分组右侧动作，高度随内容增长，再点击收起。
         let layout = harness.layout(cx);
         let (action_x, action_y) = group_action_point(&layout, 0).ok_or("找不到第一个分组动作")?;
         dispatch_mouse_click(cx, &harness, action_x, action_y, MouseButton::Left).await?;
@@ -994,12 +1164,17 @@ async fn run_all(
             expanded
                 && groups[0].keys.len() == 26
                 && groups[0].action.as_deref() == Some("收起")
-                && (layout.height - 624.0).abs() < 0.5,
+                && layout.height > collapsed_home_height + 0.5
+                && layout.height <= max_window_height + 0.5
+                && layout_height_consistent(&layout)
+                && window_matches_layout(cx, &harness, &layout)?,
             format!(
-                "shown={} action={:?} height={:.1}",
+                "shown={} action={:?} height={:.1} collapsed={:.1} max={:.1}",
                 groups[0].keys.len(),
                 groups[0].action,
-                layout.height
+                layout.height,
+                collapsed_home_height,
+                max_window_height
             ),
         );
         push_shot(
@@ -1019,15 +1194,19 @@ async fn run_all(
         let (action_x, action_y) = group_action_point(&layout, 0).ok_or("找不到收起动作")?;
         dispatch_mouse_click(cx, &harness, action_x, action_y, MouseButton::Left).await?;
         settle(cx, &harness).await?;
+        let collapsed_layout = harness.layout(cx);
         record(
             &mut checks,
             "mouse_click_collapses_recent_to_two_rows",
             harness.groups(cx)[0].keys.len() == 16
-                && (harness.layout(cx).height - 440.0).abs() < 0.5,
+                && (collapsed_layout.height - collapsed_home_height).abs() < 0.5
+                && layout_height_consistent(&collapsed_layout)
+                && window_matches_layout(cx, &harness, &collapsed_layout)?,
             format!(
-                "shown={} height={:.1}",
+                "shown={} height={:.1} expected={:.1}",
                 harness.groups(cx)[0].keys.len(),
-                harness.layout(cx).height
+                collapsed_layout.height,
+                collapsed_home_height
             ),
         );
 
@@ -1041,7 +1220,8 @@ async fn run_all(
 
         // 悬停只随真实鼠标移动变化：方向键移动选中项不改悬停键。
         let layout = harness.layout(cx);
-        let (zed_x, zed_y) = item_center(&layout, "recent:app:zed").ok_or("找不到 zed 格")?;
+        let (zed_x, zed_y) =
+            item_icon_center(&layout, "recent:app:zed").ok_or("找不到 zed 格图标")?;
         dispatch_mouse_move(cx, &harness, zed_x, zed_y)?;
         pump(cx, 2).await;
         record(
@@ -1065,7 +1245,7 @@ async fn run_all(
             ),
         );
         let (vscode_x, vscode_y) =
-            item_center(&layout, "recent:app:vscode").ok_or("找不到 vscode 格")?;
+            item_icon_center(&layout, "recent:app:vscode").ok_or("找不到 vscode 格图标")?;
         dispatch_mouse_move(cx, &harness, vscode_x, vscode_y)?;
         pump(cx, 2).await;
         record(
@@ -1104,7 +1284,7 @@ async fn run_all(
         // 鼠标点击第二格 kerminal：选中并执行；宿主把最近项提到首位，选中仍按 ID 保持。
         let before_click = harness.events_len();
         let (kerm_x, kerm_y) =
-            item_center(&layout, "recent:app:kerminal").ok_or("找不到 kerminal 格")?;
+            item_icon_center(&layout, "recent:app:kerminal").ok_or("找不到 kerminal 格图标")?;
         dispatch_mouse_click(cx, &harness, kerm_x, kerm_y, MouseButton::Left).await?;
         pump(cx, 2).await;
         let click_events = harness.events_since(before_click);
@@ -1137,7 +1317,7 @@ async fn run_all(
     }
 
     // ---------------------------------------------------------------------
-    // 2. 输入 k 搜索：契约样本、高亮、迟到结果按 ID 保持与目标消失不误启动、Esc 恢复首页选择、文本光标优先
+    // 2. 输入 k 搜索：契约样本、高亮、迟到结果按 ID 保持与目标消失不误启动、Esc 恢复首页选择、未修饰方向键始终导航
     // ---------------------------------------------------------------------
     {
         let harness = Harness::open(cx, sample_data(), ThemeKind::Dark, 800.0).await?;
@@ -1220,6 +1400,7 @@ async fn run_all(
 
         // 展开搜索结果：真实鼠标点击右侧动作，第三行 3 项出现，选中项按 ID 保持。
         let layout = harness.layout(cx);
+        let collapsed_search_height = layout.height;
         let (action_x, action_y) =
             group_action_point(&layout, 0).ok_or("找不到搜索结果展开动作")?;
         dispatch_mouse_click(cx, &harness, action_x, action_y, MouseButton::Left).await?;
@@ -1232,13 +1413,17 @@ async fn run_all(
             groups[0].keys.len() == 19
                 && groups[0].action.as_deref() == Some("收起")
                 && harness.selected(cx).as_deref() == Some("results:app:kerminal")
-                && layout.height > 530.0,
+                && layout.height > collapsed_search_height + 0.5
+                && layout.height <= max_window_height + 0.5
+                && layout_height_consistent(&layout)
+                && window_matches_layout(cx, &harness, &layout)?,
             format!(
-                "shown={} action={:?} selected={:?} height={:.1}",
+                "shown={} action={:?} selected={:?} height={:.1} collapsed={:.1}",
                 groups[0].keys.len(),
                 groups[0].action,
                 harness.selected(cx),
-                layout.height
+                layout.height,
+                collapsed_search_height
             ),
         );
         push_shot(
@@ -1260,28 +1445,62 @@ async fn run_all(
         dispatch_mouse_click(cx, &harness, action_x, action_y, MouseButton::Left).await?;
         settle(cx, &harness).await?;
 
-        // 左右键优先编辑文本：k 末尾按左移到 0 不改选中；再按右到 1；再按右到末尾触发网格右移。
+        // 未修饰四方向键在结果存在时始终二维导航，即使光标在末尾或中间也不移动光标。
+        let caret_at_end = cx.update(|app| harness.view.read(app).controller().text_caret());
         dispatch_key(cx, &harness, "left", None, false, false, false)?;
         pump(cx, 1).await;
         let left_selected = harness.selected(cx);
-        dispatch_key(cx, &harness, "right", None, false, false, false)?;
-        pump(cx, 1).await;
-        let mid_selected = harness.selected(cx);
+        let left_caret = cx.update(|app| harness.view.read(app).controller().text_caret());
         dispatch_key(cx, &harness, "right", None, false, false, false)?;
         pump(cx, 1).await;
         let right_selected = harness.selected(cx);
+        let right_caret = cx.update(|app| harness.view.read(app).controller().text_caret());
+        dispatch_key(cx, &harness, "down", None, false, false, false)?;
+        pump(cx, 1).await;
+        let down_selected = harness.selected(cx);
+        let down_caret = cx.update(|app| harness.view.read(app).controller().text_caret());
+        dispatch_key(cx, &harness, "up", None, false, false, false)?;
+        pump(cx, 1).await;
+        let up_selected = harness.selected(cx);
+        dispatch_key(cx, &harness, "home", None, false, false, false)?;
+        pump(cx, 1).await;
+        let home_caret = cx.update(|app| harness.view.read(app).controller().text_caret());
+        dispatch_key(cx, &harness, "right", None, false, false, false)?;
+        pump(cx, 1).await;
+        let mid_selected = harness.selected(cx);
+        let mid_caret = cx.update(|app| harness.view.read(app).controller().text_caret());
+        let selected_before_shift = harness.selected(cx);
+        dispatch_key(cx, &harness, "right", None, false, false, true)?;
+        pump(cx, 1).await;
+        let shifted_selected = harness.selected(cx);
+        let shifted_selection =
+            cx.update(|app| harness.view.read(app).controller().text_selection());
+        dispatch_key(cx, &harness, "end", None, false, false, false)?;
+        pump(cx, 1).await;
+        let end_caret = cx.update(|app| harness.view.read(app).controller().text_caret());
         record(
             &mut checks,
-            "arrow_keys_edit_caret_before_grid_navigation",
-            left_selected.as_deref() == Some("results:app:kerminal")
-                && mid_selected.as_deref() == Some("results:app:kerminal")
-                && right_selected.as_deref() == Some("results:app:krita"),
-            format!("left={left_selected:?} mid={mid_selected:?} right={right_selected:?}"),
+            "plain_arrows_navigate_results_and_preserve_caret",
+            caret_at_end == 1
+                && left_selected.as_deref() == Some("results:app:kerminal")
+                && left_caret == 1
+                && right_selected.as_deref() == Some("results:app:krita")
+                && right_caret == 1
+                && down_selected != right_selected
+                && down_caret == 1
+                && up_selected.as_deref() == Some("results:app:krita")
+                && home_caret == 0
+                && mid_selected.as_deref() == Some("results:app:kimi")
+                && mid_caret == 0
+                && shifted_selected == selected_before_shift
+                && shifted_selection == (0..1)
+                && end_caret == 1,
+            format!(
+                "left={left_selected:?}@{left_caret} right={right_selected:?}@{right_caret} down={down_selected:?}@{down_caret} up={up_selected:?} home@{home_caret} mid={mid_selected:?}@{mid_caret} shift={shifted_selected:?}/{shifted_selection:?} end@{end_caret}"
+            ),
         );
 
         // 迟到结果：同查询重排保持原 ID 选中（kimi 提前到首位）；用户已导航且目标消失时清空选择，回车不误启动。
-        dispatch_key(cx, &harness, "right", None, false, false, false)?;
-        pump(cx, 1).await;
         let before_late = harness.selected(cx);
         let mut late = sample_search("k");
         late.results.retain(|hit| hit.item.id != "app:kerminal");
@@ -1340,6 +1559,22 @@ async fn run_all(
             format!(
                 "after_removed={after_removed:?} no_execute={no_execute} recovered={recovered:?} stale_accepted={stale_rejected}"
             ),
+        );
+
+        // 方向键导航后继续键入：输入框保持焦点，字符提交直接更新查询并触发新搜索。
+        let before_typing = harness.events_len();
+        type_text(cx, &harness, "x").await?;
+        pump(cx, 2).await;
+        let typed_query = harness.query(cx);
+        let query_changed = harness
+            .events_since(before_typing)
+            .iter()
+            .any(|event| matches!(event, LauncherEvent::QueryChanged { query } if query == "kx"));
+        record(
+            &mut checks,
+            "typing_after_arrow_navigation_updates_query",
+            typed_query == "kx" && query_changed,
+            format!("query={typed_query:?} query_changed={query_changed}"),
         );
 
         // Esc 清空查询并恢复离开首页前的选择（首页未移动过 → zed）。
@@ -1505,15 +1740,19 @@ async fn run_all(
         // 右键单元格：选中并把菜单锚定在该格，不立即执行；再用鼠标点击菜单里的“固定到首页”。
         let layout = harness.layout(cx);
         let (vscode_x, vscode_y) =
-            item_center(&layout, "recent:app:vscode").ok_or("找不到 vscode 格")?;
+            item_icon_center(&layout, "recent:app:vscode").ok_or("找不到 vscode 格图标")?;
         dispatch_mouse_click(cx, &harness, vscode_x, vscode_y, MouseButton::Right).await?;
-        pump(cx, 2).await;
+        pump(cx, 1).await;
+        wait_ui_frame(cx, &harness).await?;
         let right_menu = harness.action_menu(cx);
         let menu_entries = harness.action_menu_entries(cx);
-        let pin_label = menu_entries.get(2).map(|entry| entry.label.clone());
+        let pin_index = menu_entries
+            .iter()
+            .position(|entry| entry.label == "固定到首页");
+        let pin_label = pin_index.map(|index| menu_entries[index].label.clone());
         let before_menu_click = harness.events_len();
-        if let Some(menu) = &right_menu {
-            let (item_x, item_y) = action_menu_item_point(menu, 2);
+        if let (Some(menu), Some(index)) = (&right_menu, pin_index) {
+            let (item_x, item_y) = action_menu_item_point(menu, index);
             dispatch_mouse_click(cx, &harness, item_x, item_y, MouseButton::Left).await?;
         }
         pump(cx, 2).await;
@@ -1552,9 +1791,12 @@ async fn run_all(
         );
 
         // 点击菜单外区域关闭菜单：重新右键 zed，再点击顶栏输入区空白处。
-        let (zed_x, zed_y) = item_center(&layout, "recent:app:zed").ok_or("找不到 zed 格")?;
+        wait_ui_frame(cx, &harness).await?;
+        let (zed_x, zed_y) =
+            item_icon_center(&layout, "recent:app:zed").ok_or("找不到 zed 格图标")?;
         dispatch_mouse_click(cx, &harness, zed_x, zed_y, MouseButton::Right).await?;
-        pump(cx, 2).await;
+        pump(cx, 1).await;
+        wait_ui_frame(cx, &harness).await?;
         let reopened = harness.action_menu(cx).is_some();
         dispatch_mouse_click(cx, &harness, 320.0, 35.0, MouseButton::Left).await?;
         pump(cx, 2).await;
@@ -1570,8 +1812,7 @@ async fn run_all(
 
         // 品牌菜单：真实鼠标点击品牌按钮打开，截图，键盘导航到“设置”回车，发出 OpenSettings。
         let (brand_x, brand_y) = brand_button_point(800.0);
-        dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
-        pump(cx, 2).await;
+        click_brand_button(cx, &harness, brand_x, brand_y).await?;
         let brand_entries = harness.brand_menu_entries(cx);
         let brand_labels: Vec<String> = brand_entries
             .iter()
@@ -1665,8 +1906,7 @@ async fn run_all(
 
         // 鼠标点击品牌菜单“插件中心”（第 0 项）。
         let (brand_x, brand_y) = brand_button_point(800.0);
-        dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
-        pump(cx, 2).await;
+        click_brand_button(cx, &harness, brand_x, brand_y).await?;
         let entries = harness.brand_menu_entries(cx);
         let (item_x, item_y) =
             brand_menu_action_point(800.0, &entries, BrandMenuAction::PluginCenter)
@@ -1708,8 +1948,7 @@ async fn run_all(
         let check_updates_index =
             brand_menu_action_index(&plain_entries, BrandMenuAction::CheckUpdates)
                 .ok_or("品牌菜单缺少检查更新动作")?;
-        dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
-        pump(cx, 2).await;
+        click_brand_button(cx, &harness, brand_x, brand_y).await?;
         for _ in 0..check_updates_index {
             dispatch_key(cx, &harness, "down", None, false, false, false)?;
         }
@@ -1737,8 +1976,7 @@ async fn run_all(
 
         // 固定与取消固定：按动作定位真实菜单项，先固定再取消固定，分别校验事件、
         // 控制器状态与菜单文案/提示点，避免依赖旧五项位置。
-        dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
-        pump(cx, 2).await;
+        click_brand_button(cx, &harness, brand_x, brand_y).await?;
         let pin_entries = harness.brand_menu_entries(cx);
         let pin_index = brand_menu_action_index(&pin_entries, BrandMenuAction::ToggleWindowPin)
             .ok_or("品牌菜单缺少固定窗口动作")?;
@@ -1781,8 +2019,7 @@ async fn run_all(
             ),
         );
 
-        dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
-        pump(cx, 2).await;
+        click_brand_button(cx, &harness, brand_x, brand_y).await?;
         let unpin_entries = harness.brand_menu_entries(cx);
         let unpin_index = brand_menu_action_index(&unpin_entries, BrandMenuAction::ToggleWindowPin)
             .ok_or("品牌菜单缺少取消固定窗口动作")?;
@@ -1824,8 +2061,7 @@ async fn run_all(
         );
 
         // 隐藏动作按动作定位真实菜单项；只发 HideRequested，不得误触固定或关闭窗口。
-        dispatch_mouse_click(cx, &harness, brand_x, brand_y, MouseButton::Left).await?;
-        pump(cx, 2).await;
+        click_brand_button(cx, &harness, brand_x, brand_y).await?;
         let hide_entries = harness.brand_menu_entries(cx);
         let hide_index = brand_menu_action_index(&hide_entries, BrandMenuAction::Hide)
             .ok_or("品牌菜单缺少隐藏窗口动作")?;
@@ -2063,12 +2299,15 @@ async fn run_all(
                 && layout.empty_kind == Some(EmptyKind::NoResults)
                 && harness.selected(cx).is_none()
                 && harness.query(cx) == "zzzz"
-                && (layout.height - 370.0).abs() < 0.5,
+                && layout_height_consistent(&layout)
+                && layout.content_height <= layout.viewport_height + 0.5
+                && window_matches_layout(cx, &harness, &layout)?,
             format!(
-                "groups={} empty={:?} height={:.1}",
+                "groups={} empty={:?} height={:.1} content={:.1}",
                 groups.len(),
                 layout.empty_kind,
-                layout.height
+                layout.height,
+                layout.content_height
             ),
         );
         push_shot(
@@ -2214,6 +2453,7 @@ async fn run_all(
     {
         let harness = Harness::open(cx, sample_data(), ThemeKind::Dark, 800.0).await?;
         settle(cx, &harness).await?;
+        let base_height = harness.layout(cx).height;
         dispatch_key(cx, &harness, "down", None, false, false, false)?;
         dispatch_key(cx, &harness, "right", None, false, false, false)?;
         dispatch_key(cx, &harness, "right", None, false, false, false)?;
@@ -2228,6 +2468,11 @@ async fn run_all(
         let executed_broken = harness.events_since(before_enter).iter().any(
             |event| matches!(event, LauncherEvent::Execute { item } if item.id == BROKEN_ITEM_ID),
         );
+        let notice_height_consistent = layout.notice.is_some_and(|notice| {
+            layout.height > base_height + 0.5
+                && (layout.height - base_height - notice.height - NOTICE_GAP).abs() < 0.5
+        });
+        let window_matches = window_matches_layout(cx, &harness, &layout)?;
         record(
             &mut checks,
             "launch_failure_keeps_state_and_shows_recoverable_notice",
@@ -2240,13 +2485,16 @@ async fn run_all(
                 })
                 && harness.selected(cx).as_deref() == Some("recent:app:v2rayn")
                 && layout.notice.is_some()
-                && (layout.height - 514.0).abs() < 0.5,
+                && notice_height_consistent
+                && layout_height_consistent(&layout)
+                && window_matches,
             format!(
-                "selected={:?} error={:?} notice={} height={:.1}",
+                "selected={:?} error={:?} notice={} height={:.1} base={:.1}",
                 harness.selected(cx),
                 error.as_ref().map(|error| (&error.title, &error.reason)),
                 layout.notice.is_some(),
-                layout.height
+                layout.height,
+                base_height
             ),
         );
         push_shot(
@@ -2314,6 +2562,9 @@ async fn run_all(
             format!("diagnose={diagnose_ok} retry={retry_ok}"),
         );
         let before_rescan = harness.events_len();
+        let selected_before_rescan = harness.selected(cx);
+        let navigated_before_rescan =
+            cx.update(|app| harness.view.read(app).controller().has_user_navigated());
         dispatch_mouse_click(
             cx,
             &harness,
@@ -2339,20 +2590,76 @@ async fn run_all(
                 LauncherEvent::RescanRequested { failed_item_id: Some(id) } if id == BROKEN_ITEM_ID
             )
         });
+        let cleared_layout = harness.layout(cx);
+        let window_matches = window_matches_layout(cx, &harness, &cleared_layout)?;
+        let error_after_rescan = harness.launch_error(cx);
+        let selected_after_rescan = harness.selected(cx);
+
+        // 失效目标被手动选中后，空选择期间回车不能把其他条目当作用户选择执行。
+        let before_blocked_enter = harness.events_len();
+        dispatch_key(cx, &harness, "enter", None, false, false, false)?;
+        pump(cx, 2).await;
+        let selected_after_enter = harness.selected(cx);
+        let blocked_enter_events = harness.events_since(before_blocked_enter);
+        let blocked_enter_launched = blocked_enter_events.iter().any(|event| {
+            matches!(
+                event,
+                LauncherEvent::Execute { .. }
+                    | LauncherEvent::ExecuteInstant { .. }
+                    | LauncherEvent::RetryLaunch { .. }
+                    | LauncherEvent::OpenPluginCenter { .. }
+                    | LauncherEvent::OpenSettings
+            )
+        });
+
+        // 用户再次使用方向键后，首项应重新获得选择并且只有该项能被回车执行。
+        dispatch_key(cx, &harness, "right", None, false, false, false)?;
+        pump(cx, 1).await;
+        let selected_after_navigation = harness.selected(cx);
+        let before_recovered_enter = harness.events_len();
+        dispatch_key(cx, &harness, "enter", None, false, false, false)?;
+        pump(cx, 2).await;
+        let recovered_events = harness.events_since(before_recovered_enter);
+        let recovered_only_zed = recovered_events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    LauncherEvent::Execute { .. }
+                        | LauncherEvent::ExecuteInstant { .. }
+                        | LauncherEvent::RetryLaunch { .. }
+                        | LauncherEvent::OpenPluginCenter { .. }
+                        | LauncherEvent::OpenSettings
+                )
+            })
+            .collect::<Vec<_>>();
+        let recovered_only_zed = matches!(
+            recovered_only_zed.as_slice(),
+            [LauncherEvent::Execute { item }] if item.id == "app:zed"
+        );
         record(
             &mut checks,
             "notice_rescan_clears_error_and_removes_broken_entry",
             rescan_event
+                && error_after_rescan.is_none()
                 && harness.launch_error(cx).is_none()
                 && !recent_has_broken
-                && harness.layout(cx).notice.is_none()
-                && (harness.layout(cx).height - 440.0).abs() < 0.5
-                && harness.selected(cx).as_deref() == Some("recent:app:zed"),
+                && cleared_layout.notice.is_none()
+                && (cleared_layout.height - base_height).abs() < 0.5
+                && layout_height_consistent(&cleared_layout)
+                && window_matches
+                && navigated_before_rescan
+                && selected_before_rescan.as_deref() == Some("recent:app:v2rayn")
+                && selected_after_rescan.is_none()
+                && selected_after_enter.is_none()
+                && !blocked_enter_launched
+                && selected_after_navigation.as_deref() == Some("recent:app:zed")
+                && recovered_only_zed,
             format!(
-                "rescan_event={rescan_event} error={:?} recent_has_broken={recent_has_broken} selected={:?} height={:.1}",
-                harness.launch_error(cx).is_some(),
-                harness.selected(cx),
-                harness.layout(cx).height
+                "rescan_event={rescan_event} error={:?} recent_has_broken={recent_has_broken} navigated={navigated_before_rescan} selected={selected_before_rescan:?}->{selected_after_rescan:?}->{selected_after_enter:?}->{selected_after_navigation:?} blocked_events={blocked_enter_events:?} recovered_events={recovered_events:?} height={:.1} base={:.1}",
+                error_after_rescan.is_some(),
+                cleared_layout.height,
+                base_height
             ),
         );
         drop(harness);
@@ -2534,36 +2841,47 @@ async fn run_all(
         set_theme(cx, &harness, ThemeKind::Dark).await?;
         dispatch_key(cx, &harness, "escape", None, false, false, false)?;
         settle(cx, &harness).await?;
+        wait_ui_frame(cx, &harness).await?;
 
-        // 展开最近使用：26 项 → 5 行，内容高 650 > 视口上限 574，窗口封顶 640 且仅内容区滚动。
+        // 展开最近使用：26 项 → 6 列多行，内容超过可用视口时窗口封顶且仅内容区滚动。
         let layout = harness.layout(cx);
+        let collapsed_680_height = layout.height;
         let (action_x, action_y) = group_action_point(&layout, 0).ok_or("找不到 680 展开动作")?;
         dispatch_mouse_click(cx, &harness, action_x, action_y, MouseButton::Left).await?;
         settle(cx, &harness).await?;
         let layout = harness.layout(cx);
         let groups = harness.groups(cx);
+        let max_scroll = (layout.content_height - layout.viewport_height).max(0.0);
+        let window_matches = window_matches_layout(cx, &harness, &layout)?;
         record(
             &mut checks,
             "compact_680_expanded_recent_caps_window_and_scrolls_content",
             groups[0].keys.len() == 26
                 && layout.columns == 6
                 && layout.content_height > layout.viewport_height + 1.0
-                && (layout.viewport_height - 574.0).abs() < 0.5
-                && (layout.height - 640.0).abs() < 0.5,
+                && layout.height > collapsed_680_height + 0.5
+                && (layout.height - max_window_height).abs() < 0.5
+                && (layout.viewport_height - (layout.height - layout.viewport_y)).abs() < 0.5
+                && layout.scroll_top <= max_scroll + 0.01
+                && layout_height_consistent(&layout)
+                && window_matches,
             format!(
-                "shown={} content_h={:.1} viewport_h={:.1} window_h={:.1}",
+                "shown={} content_h={:.1} viewport_h={:.1} window_h={:.1} max_h={:.1} max_scroll={:.1}",
                 groups[0].keys.len(),
                 layout.content_height,
                 layout.viewport_height,
-                layout.height
+                layout.height,
+                max_window_height,
+                max_scroll
             ),
         );
         let before_wheel = harness.layout(cx).scroll_top;
-        dispatch_scroll(cx, &harness, 340.0, 320.0, 8.0).await?;
+        let wheel_x = layout.width / 2.0;
+        let wheel_y = layout.viewport_y + layout.viewport_height / 2.0;
+        dispatch_scroll(cx, &harness, wheel_x, wheel_y, 8.0).await?;
         let after_wheel_down = harness.layout(cx).scroll_top;
-        dispatch_scroll(cx, &harness, 340.0, 320.0, -8.0).await?;
+        dispatch_scroll(cx, &harness, wheel_x, wheel_y, -8.0).await?;
         let after_wheel_up = harness.layout(cx).scroll_top;
-        let max_scroll = (layout.content_height - layout.viewport_height).max(0.0);
         record(
             &mut checks,
             "mouse_wheel_scrolls_only_content_within_bounds",
@@ -2572,7 +2890,7 @@ async fn run_all(
                 && after_wheel_down > 0.0
                 && after_wheel_up == 0.0,
             format!(
-                "before={before_wheel:.1} down={after_wheel_down:.1} max={max_scroll:.1} up={after_wheel_up:.1}"
+                "before={before_wheel:.1} down={after_wheel_down:.1} max={max_scroll:.1} up={after_wheel_up:.1} wheel=({wheel_x:.1},{wheel_y:.1})"
             ),
         );
         push_shot(
@@ -2627,12 +2945,7 @@ async fn run_all(
             )
         });
         let view = driver.view().clone();
-        let placement = WindowPlacement {
-            rect: Rect::new(150, 120, 1200, 840),
-            work_area: Rect::new(0, 0, 2880, 1680),
-            monitor: Rect::new(0, 0, 2880, 1800),
-            dpi: 144,
-        };
+        let placement = adapter_test_placement()?;
         bridge.show(&placement).expect("show 应非阻塞受理");
         let visible_immediately = bridge.is_visible();
         let show_rect = bridge.visible_rect();
@@ -2644,6 +2957,31 @@ async fn run_all(
         let logical_width = cx.update(|app| view.read(app).desired_window_width());
         let layout_height = cx.update(|app| view.read(app).desired_window_height());
         let rect_after_open = bridge.visible_rect();
+        let (native_open, client_open) =
+            adapter_window_geometry(cx, driver.window().ok_or("适配器未创建窗口")?)?;
+        // 外框含不可见系统边框；客户区必须与桥接矩形一致，两者均应围绕工作区中心。
+        let center_tolerance = ((placement.dpi as f32 / 96.0) * 8.0).ceil() as i32 + 2;
+        let centered_in_work = |rect: &Rect| {
+            let work = placement.work_area;
+            (rect.x + rect.width / 2 - (work.x + work.width / 2)).abs() <= center_tolerance
+                && (rect.y + rect.height / 2 - (work.y + work.height / 2)).abs() <= center_tolerance
+        };
+        let geometry_matches = |rect: Option<Rect>, outer: Rect, client: Rect, height: f32| {
+            let scale = placement.dpi as f32 / 96.0;
+            let close = |a: i32, b: i32| (a - b).abs() <= 2;
+            rect.is_some_and(|rect| {
+                close(rect.x, client.x)
+                    && close(rect.y, client.y)
+                    && close(rect.width, client.width)
+                    && close(rect.height, client.height)
+                    && close(client.width, (logical_width * scale).round() as i32)
+                    && close(client.height, (height * scale).round() as i32)
+                    && centered_in_work(&client)
+                    && centered_in_work(&outer)
+            })
+        };
+        let centered_after_open =
+            geometry_matches(rect_after_open, native_open, client_open, layout_height);
         // 展开最近使用并输入查询，随后隐藏窗口验证视图实体状态保留与重新显示。
         with_view(
             cx,
@@ -2657,10 +2995,25 @@ async fn run_all(
             driver.window().ok_or("适配器未创建窗口")?,
             |view, _, cx| {
                 view.set_query_text("k", cx);
+                view.set_search_outcome(sample_search("k"), cx);
+                view.toggle_group(GroupKind::Results, cx);
             },
         )?;
         pump(cx, 4).await;
         driver.tick(cx).await;
+        pump(cx, 2).await;
+        let (before_height, before_selected, before_results) = cx.update(|app| {
+            let controller = view.read(app).controller();
+            (
+                controller.layout().height,
+                controller.selected_key().map(str::to_owned),
+                controller
+                    .build_groups()
+                    .into_iter()
+                    .find(|group| group.kind == GroupKind::Results)
+                    .map(|group| group.items.len()),
+            )
+        });
         bridge.hide().expect("hide 应非阻塞受理");
         driver.tick(cx).await;
         pump(cx, 4).await;
@@ -2674,7 +3027,23 @@ async fn run_all(
         let reopened = driver.window().is_some();
         let restored_query = cx.update(|app| view.read(app).controller().query().to_owned());
         let restored_expanded = cx.update(|app| view.read(app).controller().expanded_recent());
+        let (reopened_height, reopened_selected, reopened_results) = cx.update(|app| {
+            let controller = view.read(app).controller();
+            (
+                controller.layout().height,
+                controller.selected_key().map(str::to_owned),
+                controller
+                    .build_groups()
+                    .into_iter()
+                    .find(|group| group.kind == GroupKind::Results)
+                    .map(|group| group.items.len()),
+            )
+        });
         let reopened_rect = bridge.visible_rect();
+        let (native_reopen, client_reopen) =
+            adapter_window_geometry(cx, driver.window().ok_or("适配器未重新创建窗口")?)?;
+        let recentered_after_reopen =
+            geometry_matches(reopened_rect, native_reopen, client_reopen, reopened_height);
         bridge.close();
         driver.tick(cx).await;
         pump(cx, 3).await;
@@ -2686,19 +3055,27 @@ async fn run_all(
                 && show_rect == Some(placement.rect)
                 && opened
                 && (logical_width - 800.0).abs() < 0.5
-                && rect_after_open
-                    .as_ref()
-                    .is_some_and(|rect| rect.x == 150 && rect.y == 120 && rect.width == 1200)
+                && centered_after_open
                 && hidden_window
                 && hidden_invisible
                 && reopened
                 && restored_query == "k"
                 && restored_expanded
-                && reopened_rect.is_some()
+                && before_results == Some(19)
+                && reopened_results == before_results
+                && before_selected.is_some()
+                && reopened_selected == before_selected
+                && before_height > layout_height
+                && (reopened_height - before_height).abs() < 0.5
+                && recentered_after_reopen
                 && closed_window
                 && bridge.is_closed(),
             format!(
-                "visible_now={visible_immediately} opened={opened} logical_w={logical_width:.0} layout_h={layout_height:.1} rect_open={rect_after_open:?} hidden_window={hidden_window} reopened={reopened} query={restored_query:?} expanded={restored_expanded} rect_reopen={reopened_rect:?} closed={closed_window}"
+                "visible_now={visible_immediately} opened={opened} work={:?} monitor={:?} dpi={} logical_w={logical_width:.0} layout_h={layout_height:.1} rect_open={rect_after_open:?} outer_open={native_open:?} client_open={client_open:?} centered_open={centered_after_open} hidden_window={hidden_window} reopened={reopened} query={restored_query:?} expanded={restored_expanded} results={before_results:?}->{reopened_results:?} selected={before_selected:?}->{reopened_selected:?} height={before_height:.1}->{reopened_height:.1} rect_reopen={reopened_rect:?} outer_reopen={native_reopen:?} client_reopen={client_reopen:?} recentered={recentered_after_reopen} closed={closed_window} native_checked={}",
+                placement.work_area,
+                placement.monitor,
+                placement.dpi,
+                cfg!(windows)
             ),
         );
     }

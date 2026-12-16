@@ -17,7 +17,7 @@ use runba_platform::unix::{
 };
 use runba_platform::{
     CleanupReport, LauncherUi as _, Rect, SessionConfig, SessionStatus,
-    WindowPlacement as SharedPlacement,
+    WindowPlacement as SharedPlacement, align_placement_to_visible_rect,
 };
 
 use super::backend::HostShell;
@@ -180,12 +180,13 @@ impl HostShell for UnixHostShell {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         status.profile = self.profile.clone();
         status.version = self.version.clone();
-        status.last_placement = latest_placement;
-        status.visible_rect = if status.visible {
+        let visible_rect = if status.visible {
             self.bridge.visible_rect()
         } else {
             None
         };
+        status.last_placement = align_placement_to_visible_rect(latest_placement, visible_rect);
+        status.visible_rect = visible_rect;
         status
     }
 

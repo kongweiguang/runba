@@ -12,13 +12,13 @@
 //! 拼音与首字母 > nucleo 模糊匹配；同一档内再叠加有上限的历史频率、
 //! 查询绑定选择与最近时间加分，最后按规范化标题和稳定 ID 确定性排序。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use nucleo_matcher::Matcher;
 use runba_app_index::{AppEntry, AppIndex};
 use runba_contracts::{
-    Action, Icon, ItemId, MatchField, MatchRange, PluginRef, ResultItem, ResultKind, ResultMatch,
-    ResultSet, ResultSource, validate_result_item,
+    Action, ApplicationSource, Icon, ItemId, MatchField, MatchRange, PluginRef, ResultItem,
+    ResultKind, ResultMatch, ResultSet, ResultSource, validate_result_item,
 };
 
 use crate::error::SearchError;
@@ -287,6 +287,8 @@ struct AliasEntry {
 }
 
 /// 索引内条目：契约基础条目 + 预计算匹配文本，避免每次查询重复标准化。
+/// 应用条目额外携带展示去重键：同一真实目标仅来源说明参数不同时只展示一条，
+/// 但底层稳定 ID、固定与历史记录仍保留在索引中。
 #[derive(Debug, Clone)]
 struct IndexedEntry {
     base: ResultItem,
@@ -294,6 +296,7 @@ struct IndexedEntry {
     pinyin: PinyinIndex,
     subtitle: Option<NormalizedText>,
     keywords: Vec<NormalizedText>,
+    dedup_key: Option<String>,
 }
 
 impl IndexedEntry {
@@ -316,6 +319,7 @@ impl IndexedEntry {
             pinyin,
             subtitle,
             keywords,
+            dedup_key: None,
         }
     }
 }
@@ -408,6 +412,11 @@ impl SearchEngine {
         // 别名/历史不参与替换，避免同步应用时丢掉插件命令或学习结果。
         let mut fresh: BTreeMap<String, IndexedEntry> = BTreeMap::new();
         for entry in entries {
+            // 旧快照可能尚未经过新版发现过滤；搜索层跳过卸载器和辅助程序，
+            // 待后台增量刷新将其从持久化快照中清理。
+            if !entry.is_searchable() {
+                continue;
+            }
             let indexed = entry_from_app(entry);
             fresh.insert(indexed.base.id.0.clone(), indexed);
         }
@@ -668,8 +677,21 @@ impl SearchEngine {
                 .tier()
                 .cmp(&right.matched.kind.tier())
                 .then_with(|| right.total_score.cmp(&left.total_score))
+                .then_with(|| {
+                    application_source_priority(left.entry.base.application_source).cmp(
+                        &application_source_priority(right.entry.base.application_source),
+                    )
+                })
                 .then_with(|| left.entry.title.text.cmp(&right.entry.title.text))
                 .then_with(|| left.entry.base.id.0.cmp(&right.entry.base.id.0))
+        });
+        // 同一应用在来源/启动场景参数不同时只保留当前查询下排序最优的一条：
+        // 同分优先更直接的来源，历史使用过的变体因历史加分自然胜出；不同
+        // 有效目标或不同 profile 参数的去重键不同，不会被合并。
+        let mut seen_apps = HashSet::new();
+        candidates.retain(|candidate| match &candidate.entry.dedup_key {
+            Some(key) => seen_apps.insert(key.clone()),
+            None => true,
         });
         candidates.truncate(self.config.max_results);
         let hits = candidates
@@ -716,7 +738,26 @@ fn entry_from_app(entry: &AppEntry) -> IndexedEntry {
         validate_result_item(&base).is_ok(),
         "P07 AppEntry 应始终生成合法的 v1 结果条目"
     );
-    IndexedEntry::new(base, Vec::new())
+    let mut indexed = IndexedEntry::new(base, Vec::new());
+    indexed.dedup_key = Some(entry.dedup_key());
+    indexed
+}
+
+/// 应用来源的展示优先顺序与 P07 发现合并规则一致：同一逻辑应用来自多个
+/// 来源时优先开始菜单等用户直觉入口，避免 App Paths 原始可执行名抢占标题。
+fn application_source_priority(source: Option<ApplicationSource>) -> u8 {
+    match source {
+        Some(ApplicationSource::StartMenu) => 0,
+        Some(ApplicationSource::Desktop) => 1,
+        Some(ApplicationSource::UserDirectory) => 2,
+        Some(ApplicationSource::Applications) => 3,
+        Some(ApplicationSource::LaunchServices) => 4,
+        Some(ApplicationSource::AppPaths) => 5,
+        Some(ApplicationSource::Store) => 6,
+        Some(ApplicationSource::XdgData) => 7,
+        Some(ApplicationSource::Flatpak) => 8,
+        None => 9,
+    }
 }
 
 /// 校验并构造命令/自定义条目：关键词数量/长度与契约字段都先检查，失败时
@@ -843,7 +884,7 @@ fn evaluate_alias(
             ));
         }
     }
-    if let Some((_, _, ranges, score)) = pinyin_prefix_match(&alias.pinyin, query_compact) {
+    if let Some((_, ranges, score)) = pinyin_match(&alias.pinyin, query_compact) {
         return Some(EntryMatch::new(
             MatchKind::Alias,
             score,
@@ -1092,37 +1133,47 @@ fn prefix_surface(
     None
 }
 
-/// 评估拼音与首字母前缀；返回最佳流种类、完整命中标记、原文范围与分值。
-fn pinyin_prefix_match(
+/// 评估拼音与首字母命中；前缀分值保持原优先级，连续子串（如「企业微信」的
+/// `wx` 或 `weixin`）使用较低但仍高于模糊档的分值，确保前缀与完整拼写优先、
+/// 子串相关性稳定高于任意模糊命中。返回流种类、原文范围与分值。
+fn pinyin_match(
     pinyin: &PinyinIndex,
     query_compact: &str,
-) -> Option<(PinyinMatchKind, bool, Vec<MatchRange>, i64)> {
-    let (kind, exact, consumed) = pinyin.prefix_match(query_compact)?;
-    let stream_len = match kind {
+) -> Option<(PinyinMatchKind, Vec<MatchRange>, i64)> {
+    let matched = pinyin.best_match(query_compact)?;
+    let stream_len = match matched.kind {
         PinyinMatchKind::Full => pinyin.full.len(),
         PinyinMatchKind::Initials => pinyin.initials.len(),
     };
-    let gap = stream_len.saturating_sub(consumed) as i64;
-    let score = match (kind, exact) {
-        (PinyinMatchKind::Full, true) => 8_600,
-        (PinyinMatchKind::Full, false) => 7_800 - (gap * 20).min(600),
-        (PinyinMatchKind::Initials, true) => 8_200,
-        (PinyinMatchKind::Initials, false) => 7_400 - (gap * 20).min(600),
+    let score = if matched.prefix {
+        let gap = stream_len.saturating_sub(matched.consumed) as i64;
+        match (matched.kind, matched.exact) {
+            (PinyinMatchKind::Full, true) => 8_600,
+            (PinyinMatchKind::Full, false) => 7_800 - (gap * 20).min(600),
+            (PinyinMatchKind::Initials, true) => 8_200,
+            (PinyinMatchKind::Initials, false) => 7_400 - (gap * 20).min(600),
+        }
+    } else {
+        let base = match matched.kind {
+            PinyinMatchKind::Full => 6_700,
+            PinyinMatchKind::Initials => 6_300,
+        };
+        base - (matched.start as i64 * 30).min(300)
     };
     let ranges = pinyin
-        .ranges_for(kind, consumed)
+        .ranges_for_match(&matched)
         .into_iter()
         .map(|range| (range.start, range.end))
         .collect::<Vec<_>>()
         .into_iter()
         .collect_ranges(8);
-    (!ranges.is_empty()).then_some((kind, exact, ranges, score))
+    (!ranges.is_empty()).then_some((matched.kind, ranges, score))
 }
 
 /// 评估拼音/首字母命中；`query_compact` 为空或包含汉字时跳过，避免误匹配。
 /// 命中范围映射到对应汉字，首字母与完整拼音使用不同匹配种类和分值。
 fn evaluate_pinyin(entry: &IndexedEntry, query_compact: &str) -> Option<EntryMatch> {
-    let (kind, _, ranges, score) = pinyin_prefix_match(&entry.pinyin, query_compact)?;
+    let (kind, ranges, score) = pinyin_match(&entry.pinyin, query_compact)?;
     let match_kind = match kind {
         PinyinMatchKind::Full => MatchKind::Pinyin,
         PinyinMatchKind::Initials => MatchKind::Initials,

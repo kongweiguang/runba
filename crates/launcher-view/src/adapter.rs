@@ -17,7 +17,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::{App, AppContext as _, AsyncApp, Entity, WindowHandle};
+use gpui_kit::{App, AppContext as _, AsyncApp, Bounds, DisplayId, Entity, Pixels, WindowHandle};
+use runba_platform::placement::{compute_placement, dpi_scale};
 use runba_platform::{LauncherUi, Rect, SessionNotice, WindowPlacement};
 
 use crate::controller::LauncherOptions;
@@ -26,7 +27,7 @@ use crate::theme::{MAX_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT};
 use crate::view::LauncherView;
 #[cfg(target_os = "linux")]
 use crate::window::focus_launcher_window;
-use crate::window::{logical_bounds_from_physical, open_view_window};
+use crate::window::{launcher_window_options, logical_bounds_from_physical};
 
 /// 桥接队列中的主线程意图；所有尺寸使用平台侧物理像素放置结果。
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +255,10 @@ pub struct GpuiLauncherDriver {
     view: Entity<LauncherView>,
     window: Option<WindowHandle<LauncherView>>,
     placement: Option<WindowPlacement>,
+    /// 宿主最近一次配置的逻辑宽度；用于窄屏临时收紧后，在宽屏重新唤起时恢复。
+    base_logical_width: f32,
+    /// 适配器最近一次写入视图的逻辑宽度；用于区分宿主设置变化与自身窄屏收紧。
+    applied_logical_width: f32,
     last_error: Option<String>,
 }
 
@@ -269,11 +274,14 @@ impl GpuiLauncherDriver {
     ) -> Self {
         crate::host_ui::clear_host_ui_updates();
         let view = cx.new(|cx| LauncherView::new(data, options, cx));
+        let base_logical_width = view.read(cx).desired_window_width();
         Self {
             bridge,
             view,
             window: None,
             placement: None,
+            base_logical_width,
+            applied_logical_width: base_logical_width,
             last_error: None,
         }
     }
@@ -310,37 +318,28 @@ impl GpuiLauncherDriver {
         for command in commands {
             match command {
                 UiCommand::Show(placement) => {
-                    self.placement = Some(placement);
-                    self.apply_max_height(cx, &placement);
+                    // 每次唤起都按当前屏幕工作区与真实内容尺寸重新居中；若窗口仍可见
+                    // （IPC 重发 show），先移除旧窗口再按最新尺寸创建，避免保留旧坐标。
                     if self.window.is_some() {
-                        if let Some(handle) = self.window {
-                            #[cfg(target_os = "linux")]
-                            Self::ensure_linux_focus(handle, cx).await;
-                            #[cfg(not(target_os = "linux"))]
-                            {
-                                let _ = cx.update(|app| {
-                                    handle.update(app, |view, window, cx| {
-                                        window.activate_window();
-                                        window.focus(view.focus_handle(), cx);
-                                    })
-                                });
-                            }
-                        }
-                    } else {
-                        self.open_window(cx, placement, true).await;
+                        self.close_window(cx);
                     }
+                    let centered = self.prepare_centered_placement(cx, placement);
+                    self.placement = Some(centered);
+                    self.open_window(cx, centered, true).await;
                     self.sync_visible_rect(cx);
                 }
                 UiCommand::Hide => {
                     self.close_window(cx);
                 }
                 UiCommand::Relocate(placement) => {
-                    self.placement = Some(placement);
-                    self.apply_max_height(cx, &placement);
                     let was_visible = self.window.is_some();
                     if was_visible {
                         self.close_window(cx);
-                        self.open_window(cx, placement, false).await;
+                    }
+                    let centered = self.prepare_centered_placement(cx, placement);
+                    self.placement = Some(centered);
+                    if was_visible {
+                        self.open_window(cx, centered, false).await;
                     }
                     self.sync_visible_rect(cx);
                 }
@@ -426,25 +425,86 @@ impl GpuiLauncherDriver {
         cx.update(|app| app.quit());
     }
 
-    /// 按工作区可用高度收紧逻辑最大窗口高度，避免贴底越出任务栏或工作区。
-    fn apply_max_height(&self, cx: &mut AsyncApp, placement: &WindowPlacement) {
-        let scale = (placement.dpi.max(96) as f32) / 96.0;
-        let work_bottom = placement
-            .work_area
-            .y
-            .saturating_add(placement.work_area.height);
-        let available_logical = ((work_bottom - placement.rect.y) as f32 / scale - 12.0)
-            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
-        cx.update(|app| {
-            self.view.update(app, |view, cx| {
-                view.set_max_window_height(available_logical, cx);
+    /// 只在最大窗口高度实际变化时写入视图，避免每轮同步触发无意义重排。
+    fn sync_max_window_height(&self, cx: &mut AsyncApp, height: f32) {
+        let next = height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        let current = cx.update(|app| self.view.read(app).controller().max_window_height());
+        if (current - next).abs() > 0.5 {
+            let view = self.view.clone();
+            cx.update(|app| {
+                view.update(app, |view, cx| view.set_max_window_height(next, cx));
             });
-        });
+        }
     }
 
-    /// 创建真实窗口：窗口高度取视图当前内容布局，宽度与左上角锚定平台放置的物理矩形。
+    /// 按当前工作区逻辑宽度收紧视图宽度，并记住宿主原始宽度以便宽屏唤起时恢复。
+    fn fit_view_width(&mut self, cx: &mut AsyncApp, available_logical_width: f32) {
+        let current = cx.update(|app| self.view.read(app).desired_window_width());
+        if (current - self.applied_logical_width).abs() > 0.5 {
+            self.base_logical_width = current;
+        }
+        let target = self
+            .base_logical_width
+            .min(available_logical_width.max(1.0))
+            .clamp(320.0, 2400.0);
+        if (current - target).abs() > 0.5 {
+            let view = self.view.clone();
+            cx.update(|app| {
+                view.update(app, |view, cx| view.set_logical_width(target, cx));
+            });
+        }
+        self.applied_logical_width = target;
+    }
+
+    /// 用视图当前真实宽高在当前屏幕工作区内计算双向居中放置。
+    ///
+    /// 平台传入的 placement.rect 高度来自占位配置，不能直接用于垂直居中；先按
+    /// 工作区上限约束视图最大高度并读取实际布局高度，再双向居中。随后把最大高度
+    /// 收紧到该居中上沿到工作区底边的空间，使输入变高时保持上沿，只在溢出时由
+    /// 视图收紧高度并滚动内容。
+    fn prepare_centered_placement(
+        &mut self,
+        cx: &mut AsyncApp,
+        placement: WindowPlacement,
+    ) -> WindowPlacement {
+        let scale = dpi_scale(placement.dpi) as f32;
+        let work = placement.work_area;
+        let work_width_logical = work.width.max(1) as f32 / scale;
+        self.fit_view_width(cx, work_width_logical);
+        let work_height_logical = work.height.max(1) as f32 / scale;
+        let centered_cap = (work_height_logical - 24.0).clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        self.sync_max_window_height(cx, centered_cap);
+        let width = cx.update(|app| self.view.read(app).desired_window_width());
+        let height = cx.update(|app| self.view.read(app).desired_window_height());
+        let mut centered = compute_placement(
+            placement.monitor,
+            work,
+            placement.dpi,
+            f64::from(width),
+            f64::from(height),
+        );
+        let work_bottom = work.y.saturating_add(work.height);
+        let growth_cap = ((work_bottom - centered.rect.y) as f32 / scale - 12.0)
+            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)
+            .min(centered_cap);
+        self.sync_max_window_height(cx, growth_cap);
+        let height_after_cap = cx.update(|app| self.view.read(app).desired_window_height());
+        if (height_after_cap - height).abs() > 0.01 {
+            centered = compute_placement(
+                placement.monitor,
+                work,
+                placement.dpi,
+                f64::from(width),
+                f64::from(height_after_cap),
+            );
+        }
+        centered
+    }
+
+    /// 创建真实窗口：按已居中的真实内容物理矩形打开，并选择目标显示器避免跨屏默认落主屏。
     async fn open_window(&mut self, cx: &mut AsyncApp, placement: WindowPlacement, focus: bool) {
-        let logical_height = cx.update(|app| self.view.read(app).desired_window_height());
+        let scale = dpi_scale(placement.dpi) as f32;
+        let logical_height = placement.rect.height as f32 / scale;
         let bounds = logical_bounds_from_physical(
             placement.rect.x,
             placement.rect.y,
@@ -452,7 +512,8 @@ impl GpuiLauncherDriver {
             logical_height,
             placement.dpi,
         );
-        match open_view_window(cx, self.view.clone(), bounds, true, focus, false).await {
+        match open_view_window_on_placement(cx, self.view.clone(), bounds, &placement, focus).await
+        {
             Ok(handle) => {
                 if focus {
                     #[cfg(target_os = "linux")]
@@ -521,34 +582,129 @@ impl GpuiLauncherDriver {
         self.bridge.set_visible_rect(None);
     }
 
-    /// 视图布局高度或宽度变化后把真实窗口物理矩形回写桥，供 `SessionStatus.visibleRect` 读取。
-    fn sync_visible_rect(&self, cx: &mut AsyncApp) {
-        if self.window.is_none() {
+    /// 同步真实窗口物理矩形并按当前上沿收紧可用高度，供状态读取和溢出约束复用。
+    ///
+    /// 输入改变内容高度时视图自行 resize 且保持上沿；窗口被原生手势拖动后 GPUI 的
+    /// bounds 会反映新坐标，这里读取实际 bounds 而不是写回居中请求位置，并在拖动后
+    /// 以真实上沿重新计算底部可用高度，避免内容变高越过工作区底边。
+    fn sync_visible_rect(&mut self, cx: &mut AsyncApp) {
+        let Some(handle) = self.window else {
             return;
-        }
+        };
         let Some(placement) = self.placement else {
             return;
         };
-        let layout = cx.update(|app| self.view.read(app).controller().layout());
+        let measured = cx.update(|app| {
+            handle
+                .update(app, |_, window, _| (window.bounds(), window.scale_factor()))
+                .ok()
+        });
+        if let Some((bounds, window_scale)) = measured {
+            let scale = if window_scale.is_finite() && window_scale > 0.0 {
+                window_scale
+            } else {
+                dpi_scale(placement.dpi) as f32
+            };
+            let rect = Rect::new(
+                (bounds.origin.x.as_f32() * scale).round() as i32,
+                (bounds.origin.y.as_f32() * scale).round() as i32,
+                (bounds.size.width.as_f32() * scale)
+                    .round()
+                    .clamp(1.0, i32::MAX as f32) as i32,
+                (bounds.size.height.as_f32() * scale)
+                    .round()
+                    .clamp(1.0, i32::MAX as f32) as i32,
+            );
+            let work_bottom = placement
+                .work_area
+                .y
+                .saturating_add(placement.work_area.height);
+            let available = (((work_bottom - rect.y) as f32) / scale - 12.0)
+                .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+            self.sync_max_window_height(cx, available);
+            self.bridge.set_visible_rect(Some(rect));
+            return;
+        }
         let logical_height = cx.update(|app| self.view.read(app).desired_window_height());
-        let scale = (placement.dpi.max(96) as f32) / 96.0;
+        let scale = dpi_scale(placement.dpi) as f32;
         let work_bottom = placement
             .work_area
             .y
             .saturating_add(placement.work_area.height);
-        let _ = layout;
         let height = ((logical_height * scale).round() as i32)
             .min(work_bottom.saturating_sub(placement.rect.y))
             .max(1);
-        let width = placement.rect.width.max(1);
-        // 以平台放置的物理左上角和宽度为准；内容高度按当前布局缩放后同步真实窗口高度。
         self.bridge.set_visible_rect(Some(Rect::new(
             placement.rect.x,
             placement.rect.y,
-            width,
+            placement.rect.width.max(1),
             height,
         )));
     }
+}
+
+/// 打开承载启动器视图的真实窗口，并按目标屏幕显式选择 GPUI 显示器。
+///
+/// GPUI 在未指定 display_id 时会把新窗口默认放到主显示器，负坐标副屏的期望
+/// bounds 因不在主屏范围内而被回退；这里复用窗口层统一的外观选项，只补目标屏幕
+/// 选择，避免重复维护拖动与外观配置。
+async fn open_view_window_on_placement(
+    cx: &mut AsyncApp,
+    view: Entity<LauncherView>,
+    bounds: Bounds<Pixels>,
+    placement: &WindowPlacement,
+    focus: bool,
+) -> Result<WindowHandle<LauncherView>, String> {
+    let display_id = cx.update(|app| display_id_for_placement(app, placement));
+    let opening = cx.update(|app: &mut App| {
+        let mut options = launcher_window_options(bounds, true, focus, false);
+        options.display_id = display_id;
+        app.open_window(options, move |window, cx| {
+            view.update(cx, |view, cx| view.attach_window(window, cx));
+            view
+        })
+    });
+    opening
+        .await
+        .map_err(|error| format!("打开启动器窗口失败：{error}"))
+}
+
+/// 把平台放置中的物理显示器矩形匹配到 GPUI 显示器并返回其稳定标识。
+///
+/// GPUI 的显示器 bounds 使用各自缩放后的逻辑坐标，因此按目标 DPI 比例还原成
+/// 物理像素比较；精确匹配失败时退回“目标显示器中心落在该显示器内”，兼容 X11
+/// 单 X screen 覆盖多台 xrandr 显示器的情况，仍失败时交给 GPUI 默认选择。
+fn display_id_for_placement(app: &App, placement: &WindowPlacement) -> Option<DisplayId> {
+    let scale = dpi_scale(placement.dpi);
+    let target = placement.monitor;
+    let displays = app.displays();
+    let close = |actual: f64, expected: i32| (actual - f64::from(expected)).abs() <= 2.0;
+    if let Some(display) = displays.iter().find(|display| {
+        let bounds = display.bounds();
+        let x = f64::from(bounds.origin.x.as_f32()) * scale;
+        let y = f64::from(bounds.origin.y.as_f32()) * scale;
+        let width = f64::from(bounds.size.width.as_f32()) * scale;
+        let height = f64::from(bounds.size.height.as_f32()) * scale;
+        close(x, target.x)
+            && close(y, target.y)
+            && close(width, target.width)
+            && close(height, target.height)
+    }) {
+        return Some(display.id());
+    }
+    let center_x = f64::from(target.x) + f64::from(target.width) / 2.0;
+    let center_y = f64::from(target.y) + f64::from(target.height) / 2.0;
+    displays
+        .into_iter()
+        .find(|display| {
+            let bounds = display.bounds();
+            let left = f64::from(bounds.origin.x.as_f32()) * scale;
+            let top = f64::from(bounds.origin.y.as_f32()) * scale;
+            let right = left + f64::from(bounds.size.width.as_f32()) * scale;
+            let bottom = top + f64::from(bounds.size.height.as_f32()) * scale;
+            center_x >= left && center_x < right && center_y >= top && center_y < bottom
+        })
+        .map(|display| display.id())
 }
 
 #[cfg(test)]
