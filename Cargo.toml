@@ -32,6 +32,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 # 1.98.1 计划版本被 gpui-pre-macros 0.3.16 的 trim_prefix_suffix 阻断，P01 实测 1.100.0 可构建。
 rust-version = "1.100.0"
 

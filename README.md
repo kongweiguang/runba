@@ -78,4 +78,4 @@ Start `target/release/runba` (`runba.exe` on Windows). Local builds without mark
 
 ## License
 
-This repository has no project license yet. See the [third-party notices](packaging/notices/) for dependency licenses.
+Licensed under the [MIT License](LICENSE). See the [third-party notices](packaging/notices/) for dependency licenses.
