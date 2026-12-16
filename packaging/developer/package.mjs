@@ -26,8 +26,8 @@ const PREVIEW_CATALOG = path.join(REPO_ROOT, "dist", "preview", "market", "catal
 const KIT_SOURCE_FILES = path.join(HERE, "kit-files");
 const MARKET_SOURCE_FILES = path.join(HERE, "market-files");
 
-const KIT_VERSION = "1.0.0";
-const SDK_PACKAGE_VERSION = "1.0.0";
+const KIT_VERSION = "0.1.0";
+const SDK_PACKAGE_VERSION = "0.1.0";
 const KIT_NAME = "runba-developer-kit";
 const KIT_PREFIX = `${KIT_NAME}-${KIT_VERSION}`;
 const MARKET_NAME = "runba-offline-test-market";

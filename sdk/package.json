@@ -1,6 +1,6 @@
 {
   "name": "@runba/contracts",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Runba 插件协议 v1 的 JSON Schema、生成类型、运行时校验与市场契约",

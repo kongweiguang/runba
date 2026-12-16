@@ -18,9 +18,9 @@
 | `src/generated/` | 生成文件，禁止手改 |
 | `fixtures/` | 278 条共享样例，Rust 与 TS 都读取 |
 | `scripts/generate.mjs` | 确定性生成与 `--check` 漂移检查 |
-| `packages/sdk/` | `@runba/sdk` 1.0.0：`defineCommand`、`createSDK`、类型化宿主调用、权限门、上下文、资源、取消、敏感值、生命周期、事件；`@runba/sdk/nsh` 封装 NSH `host.call("runba.host", ...)` |
-| `packages/ui/` | `@runba/ui` 1.0.0：面向 NSH 0.9 的真实 TSX 组件库（Page/List/Grid/Detail/Form/ActionPanel/SearchBar/TextField/TextArea/CodeEditor/Image/Markdown/Table/Toast/Dialog/EmptyState/ErrorState 及工具组件） |
-| `packages/cli/` | `@runba/cli` 1.0.0：`runba dev/check/build/test/pack/inspect/install` |
+| `packages/sdk/` | `@runba/sdk` 0.1.0：`defineCommand`、`createSDK`、类型化宿主调用、权限门、上下文、资源、取消、敏感值、生命周期、事件；`@runba/sdk/nsh` 封装 NSH `host.call("runba.host", ...)` |
+| `packages/ui/` | `@runba/ui` 0.1.0：面向 NSH 0.9 的真实 TSX 组件库（Page/List/Grid/Detail/Form/ActionPanel/SearchBar/TextField/TextArea/CodeEditor/Image/Markdown/Table/Toast/Dialog/EmptyState/ErrorState 及工具组件） |
+| `packages/cli/` | `@runba/cli` 0.1.0：`runba dev/check/build/test/pack/inspect/install` |
 | `packages/create-runba-plugin/` | `npm create runba-plugin` 离线脚手架，构建时把 `templates/` 复制进发布包 |
 | `templates/` | `action`、`script`、`nsh` 三类最小模板源（单份维护） |
 | `examples/` | 三运行时可运行示例与本地试用说明 |
@@ -62,9 +62,9 @@ runba check --json
 runba test
 runba dev --command count --input "你好 Runba"
 runba pack
-runba inspect dist/dev.runba.runba-tmp-demo-1.0.0.runba
+runba inspect dist/dev.runba.runba-tmp-demo-0.1.0.runba
 # 默认定位仓库 target/debug|release 的真实 runba-plugin-host，仅写临时隔离根
-runba install dist/dev.runba.runba-tmp-demo-1.0.0.runba --isolated-root $env:TEMP\runba-trial --yes
+runba install dist/dev.runba.runba-tmp-demo-0.1.0.runba --isolated-root $env:TEMP\runba-trial --yes
 ```
 
 `runba install` 只做系统临时隔离根中的开发/验收试验；正式使用请在桌面 Runba **插件中心**本地导入 `.runba` 或从市场安装。
@@ -189,7 +189,7 @@ stdout 只允许协议行，每行一个 JSON；stderr 仅放诊断日志（CLI 
 ### 宿主实现（桌面组合根映射）
 
 1. 解析并校验 `--isolated-root` 为绝对临时目录；构造 `StoragePaths::under_root(StorageEnvironment::Test, &root)`（与 P06 对齐为 `<root>/runba-test/{config,data,cache,logs}`），**禁止**在给定隔离根时调用 `for_environment(Production)` 或读写真实用户目录。
-2. 用真实运行时组合生命周期打开管理器：`ScriptRuntime`（P12）与 `NshRuntime`（P13）分别实现 `PluginLifecycle`，桌面组合根实现组合端口：`check_health` 两边都检查，`stop_instance` 两边都停止。`PluginManager::open(paths, ManagerConfig { host_version: "1.0.0".into(), ..Default::default() }, composite_lifecycle)`。
+2. 用真实运行时组合生命周期打开管理器：`ScriptRuntime`（P12）与 `NshRuntime`（P13）分别实现 `PluginLifecycle`，桌面组合根实现组合端口：`check_health` 两边都检查，`stop_instance` 两边都停止。`PluginManager::open(paths, ManagerConfig { host_version: "0.1.0".into(), ..Default::default() }, composite_lifecycle)`。
 3. `preflight` 调用 `manager.preflight(PackageSource::local(package_path))`，把返回的 `PreflightReport` 用 `serde_json::to_value` 原样放入 `result`；保持同一管理器实例直至本会话结束。
 4. `confirm` 把 `approvedPermissions` 转为 `InstallApproval { approved_permissions }`，调用 `manager.confirm_install_cancellable(&preflight_id, &approval, &cancel_token)`，返回 `InstallReceipt`；P11 会在确认时复核包摘要、来源、注册表状态与完整权限集合，并执行首次激活健康检查/失败回滚。
 5. 错误统一映射：`ManagerError::code()` 作为 `error.code`，单行清洗后的 `message()` 作为 `error.message`（可附加 `retryable`、`plugin_id`、`restored_version`）。`preflight-stale` 表示需要重新预检，不能复用旧令牌。

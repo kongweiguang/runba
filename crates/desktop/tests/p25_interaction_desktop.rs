@@ -382,7 +382,7 @@ fn script_manifest(id: &str, keywords: &[&str], permissions: &[&str]) -> Value {
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "script",
         "entry": "dist/main.js",
@@ -501,7 +501,7 @@ async fn wait_for<T>(
     }
 }
 
-/// 在启动器私有窗口内派发真实鼠标点击，用于触发面板错误页重试与分离提示确认。
+/// 在启动器私有窗口内派发真实鼠标点击。状态改变后先等窗口绘制，避免命中上一帧的遮罩或面板。
 async fn click_launcher(
     cx: &mut gpui_kit::AsyncApp,
     session: &LauncherRuntime,
@@ -509,6 +509,7 @@ async fn click_launcher(
     y: f32,
 ) -> Result<(), String> {
     let window = session.window().ok_or("点击时启动器窗口未打开")?;
+    runba_launcher_view::wait_for_window_frame(cx, window, Duration::from_secs(5)).await?;
     let delivered = cx.update(|app| {
         app.update_window(window.into(), |_, window, app| {
             let position = point(px(x), px(y));
@@ -717,7 +718,7 @@ async fn run_in_process(cx: &mut gpui_kit::AsyncApp) -> Result<(), String> {
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "script",
         "entry": "dist/main.js",
@@ -759,7 +760,7 @@ async fn run_in_process(cx: &mut gpui_kit::AsyncApp) -> Result<(), String> {
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "nsh",
         "entry": "dist/main.js",
@@ -804,7 +805,7 @@ async fn run_in_process(cx: &mut gpui_kit::AsyncApp) -> Result<(), String> {
             "author": "Runba Test",
             "license": "MIT",
             "apiVersion": 1,
-            "minHostVersion": "1.0.0",
+            "minHostVersion": "0.1.0",
             "platforms": ["windows", "macos", "linux"],
             "runtime": "nsh",
             "entry": "dist/main.js",
@@ -1029,7 +1030,6 @@ host.on("p25j.open-b", async () => {{
         },
     )
     .await?;
-    pump(cx, &mut session, 4).await?;
     click_launcher(cx, &session, 90.0, 197.0).await?;
     let retried_instance = wait_for(
         cx,

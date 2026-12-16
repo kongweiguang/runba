@@ -1,6 +1,6 @@
 <!-- @author kongweiguang -->
 
-# `create-runba-plugin` 1.0.0
+# `create-runba-plugin` 0.1.0
 
 `npm create runba-plugin` 脚手架：离线生成 `action`、`script`、`nsh` 三类最小 Runba 插件项目，不联网、不安装依赖、不执行发布。
 

@@ -35,7 +35,7 @@ test("action 模板：check/test/pack/inspect 全程离线并只打包白名单�
     const pack = runCli(["pack", project.root, "--json"]);
     assert.equal(pack.code, 0, pack.stderr);
     const packReport = parseJsonOutput(pack);
-    assert.equal(packReport.file.endsWith("dev.example.test-action-1.0.0.runba"), true);
+    assert.equal(packReport.file.endsWith("dev.example.test-action-0.1.0.runba"), true);
     assert.ok(existsSync(packReport.file));
     const entries = packReport.entries.map((entry) => entry.path);
     assert.deepEqual(entries, ["README.md", "icon.png", "plugin.json"]);

@@ -107,5 +107,5 @@ test("--list 列出三类模板与 --version", () => {
   for (const name of ["action", "script", "nsh"]) assert.match(list.stdout, new RegExp(`^${name}\\t`, "m"));
   const version = runCreate(["--version"]);
   assert.equal(version.code, 0);
-  assert.match(version.stdout, /create-runba-plugin 1\.0\.0/);
+  assert.match(version.stdout, /create-runba-plugin 0\.1\.0/);
 });

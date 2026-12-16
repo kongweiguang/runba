@@ -123,7 +123,7 @@ test("脚本 SDK 统一调用宿主、解包便捷方法并映射拒绝错误", 
   const calls = installScriptHost(async (method, args) => {
     switch (method) {
       case "app.info":
-        return { version: "1.0.0", platform: "windows" };
+        return { version: "0.1.0", platform: "windows" };
       case "platform.info":
         return { platform: "windows", arch: "x86_64", locales: ["zh-Hans", "en"] };
       case "context.current":
@@ -174,7 +174,7 @@ test("脚本 SDK 统一调用宿主、解包便捷方法并映射拒绝错误", 
     ],
   });
   const info = await s.host.call("app.info");
-  assert.deepEqual(info, { version: "1.0.0", platform: "windows" });
+  assert.deepEqual(info, { version: "0.1.0", platform: "windows" });
   await s.host.call("app.info", { timeoutMs: 50 });
   assert.deepEqual(calls.at(-1), { method: "app.info", args: {} });
   await assert.rejects(

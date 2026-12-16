@@ -138,7 +138,7 @@ pub fn build_plugin_package(id: &str, name: &str, permissions: &[&str]) -> Vec<u
         "license": "MIT",
         "icon": "icon.png",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "nsh",
         "entry": "dist/view.js",

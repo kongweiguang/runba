@@ -107,7 +107,7 @@ compile_fixture_set() {
 #include <stdio.h>
 #include <string.h>
 #ifndef FIXTURE_VERSION
-#define FIXTURE_VERSION "1.0.0"
+#define FIXTURE_VERSION "0.1.0"
 #endif
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
@@ -147,7 +147,7 @@ EOF
 extern int fixture_missing(void);
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-        puts("runba 1.0.0");
+        puts("runba 0.1.0");
         return 0;
     }
     printf("%d\n", fixture_missing());
@@ -156,8 +156,8 @@ int main(int argc, char **argv) {
 EOF
   gcc -O2 -Wall -Wextra -Werror -o "$out_dir/runba" "$WORK/fixture/runba_bad_deps.c" \
     -L"$WORK/fixture" -lfixturemissing -Wl,-rpath,"$WORK/fixture/absent-rpath"
-  cp "$WORK/fixture/v100/runba-plugin-host" "$out_dir/runba-plugin-host"
-  cp "$WORK/fixture/v100/runba-script-worker" "$out_dir/runba-script-worker"
+  cp "$WORK/fixture/v010/runba-plugin-host" "$out_dir/runba-plugin-host"
+  cp "$WORK/fixture/v010/runba-script-worker" "$out_dir/runba-script-worker"
 }
 
 # 检查工具缓存中的 AppImage 镜像与 type2-runtime 摘要匹配固定可信值，并用获取
@@ -216,7 +216,7 @@ EOF
   chmod 0755 "$fake_cache/appimagetool-x86_64-squashfs-root/AppRun"
   set +e
   PATH="$fake_path:$PATH" RUNBA_LINUX_TOOL_CACHE="$fake_cache" \
-    bash "$PACKAGE_SH" "$WORK/fixture/v100" "$fake_env_out" 1.0.0 x64 >"$fake_log" 2>&1
+    bash "$PACKAGE_SH" "$WORK/fixture/v010" "$fake_env_out" 0.1.0 x64 >"$fake_log" 2>&1
   local rc=$?
   set -e
   [ "$rc" -eq 0 ] || { tail -n 60 "$fake_log" >&2; fail tool_no_bypass "使用伪造 PATH/旧提取目录时打包失败"; }
@@ -227,7 +227,7 @@ EOF
   local override_out="$WORK/fixture-out-override"
   local override_log="$WORK/logs/tool-override-rejected.log"
   set +e
-  RUNBA_APPIMAGETOOL=/bin/true bash "$PACKAGE_SH" "$WORK/fixture/v100" "$override_out" 1.0.0 x64 >"$override_log" 2>&1
+  RUNBA_APPIMAGETOOL=/bin/true bash "$PACKAGE_SH" "$WORK/fixture/v010" "$override_out" 0.1.0 x64 >"$override_log" 2>&1
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || fail tool_override "环境变量覆盖工具路径未被拒绝"
@@ -243,7 +243,7 @@ EOF
   printf 'TAMPER' >>"$tampered_cache/appimagetool-x86_64.AppImage"
   cp -- "$TOOL_CACHE/type2-runtime-x86_64" "$tampered_cache/type2-runtime-x86_64"
   set +e
-  RUNBA_LINUX_TOOL_CACHE="$tampered_cache" bash "$PACKAGE_SH" "$WORK/fixture/v100" "$tampered_out" 1.0.0 x64 >"$tampered_log" 2>&1
+  RUNBA_LINUX_TOOL_CACHE="$tampered_cache" bash "$PACKAGE_SH" "$WORK/fixture/v010" "$tampered_out" 0.1.0 x64 >"$tampered_log" 2>&1
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || fail tool_tampered "被篡改缓存镜像未被拒绝"
@@ -257,8 +257,8 @@ EOF
 check_publish_rollback() {
   local id="publish_rollback"
   local out_dir="$WORK/fixture-out-rollback"
-  local app_name="Runba-1.0.0-linux-x64.AppImage"
-  local deb_name="Runba-1.0.0-linux-x64.deb"
+  local app_name="Runba-0.1.0-linux-x64.AppImage"
+  local deb_name="Runba-0.1.0-linux-x64.deb"
   local logfile="$WORK/logs/$id.log"
   mkdir -p "$out_dir"
   local name
@@ -285,7 +285,7 @@ exec '$real_mv' "\$@"
 EOF
   chmod 0755 "$shim_dir/mv"
   set +e
-  PATH="$shim_dir:$PATH" bash "$PACKAGE_SH" "$WORK/fixture/v100" "$out_dir" 1.0.0 x64 >"$logfile" 2>&1
+  PATH="$shim_dir:$PATH" bash "$PACKAGE_SH" "$WORK/fixture/v010" "$out_dir" 0.1.0 x64 >"$logfile" 2>&1
   local rc=$?
   set -e
   [ "$rc" -ne 0 ] || fail "$id" "注入 mv 替换失败的打包却返回 0"
@@ -547,20 +547,20 @@ check_upgrade_preserves_data() {
   local up_state="$up_root/state"
   local up_cache="$up_root/cache"
   rm -rf -- "$up_root"
-  mkdir -p "$up_config/runba" "$up_data/runba/data" "$up_data/runba/plugins/runba.calculator/1.0.0" \
+  mkdir -p "$up_config/runba" "$up_data/runba/data" "$up_data/runba/plugins/runba.calculator/0.1.0" \
     "$up_state/runba/logs" "$up_cache/runba"
   printf 'fixture-config-v1\n' >"$up_config/runba/config.json"
   printf 'fixture-db-v1\n' >"$up_data/runba/data/runba.sqlite3"
-  printf 'fixture-plugin-v1\n' >"$up_data/runba/plugins/runba.calculator/1.0.0/plugin.json"
+  printf 'fixture-plugin-v1\n' >"$up_data/runba/plugins/runba.calculator/0.1.0/plugin.json"
   printf 'fixture-log-v1\n' >"$up_state/runba/logs/runba.log"
   local data_files=(
     "$up_config/runba/config.json"
     "$up_data/runba/data/runba.sqlite3"
-    "$up_data/runba/plugins/runba.calculator/1.0.0/plugin.json"
+    "$up_data/runba/plugins/runba.calculator/0.1.0/plugin.json"
     "$up_state/runba/logs/runba.log"
   )
   sha256sum "${data_files[@]}" | sed "s#${WORK}##g" >"$WORK/logs/upgrade-before.sha256"
-  local deb2="$v2_out/Runba-1.0.1-linux-x64.deb"
+  local deb2="$v2_out/Runba-0.1.1-linux-x64.deb"
   dpkg-deb -x "$deb2" "$root" || fail "$id" "v2 DEB 覆盖解包失败"
   rm -rf -- "$control"
   mkdir -p "$control"
@@ -574,13 +574,13 @@ check_upgrade_preserves_data() {
   run_out="$(timeout 20 env -i PATH="$PATH" HOME="$WORK/env/home" XDG_CONFIG_HOME="$up_config" \
     XDG_DATA_HOME="$up_data" XDG_CACHE_HOME="$up_cache" XDG_STATE_HOME="$up_state" \
     XDG_RUNTIME_DIR="$WORK/env/runtime" LC_ALL=C "$root/usr/bin/runba" --version)"
-  [ "$run_out" = "runba 1.0.1" ] || fail "$id" "升级后入口版本异常：$run_out"
+  [ "$run_out" = "runba 0.1.1" ] || fail "$id" "升级后入口版本异常：$run_out"
   sha256sum "${data_files[@]}" | sed "s#${WORK}##g" >"$WORK/logs/upgrade-after.sha256"
   cmp -s "$WORK/logs/upgrade-before.sha256" "$WORK/logs/upgrade-after.sha256" || \
     fail "$id" "升级后用户数据发生变化"
-  [ -f "$up_data/runba/plugins/runba.calculator/1.0.0/plugin.json" ] || \
+  [ -f "$up_data/runba/plugins/runba.calculator/0.1.0/plugin.json" ] || \
     fail "$id" "升级后插件数据丢失"
-  pass "$id" "v1→v2 覆盖解包后 /usr/bin/runba 报告 1.0.1，4 个用户/插件数据哨兵 SHA-256 不变"
+  pass "$id" "v1→v2 覆盖解包后 /usr/bin/runba 报告 0.1.1，4 个用户/插件数据哨兵 SHA-256 不变"
 }
 
 # 验证启动时恢复上次异常中断的未提交事务：伪造半替换 OutDir、旧备份与清单，
@@ -589,8 +589,8 @@ check_publish_recovery() {
   local id="publish_recovery"
   local out_dir="$WORK/fixture-out-recovery"
   local stage_dir="$WORK/fixture-out-v1"
-  local app_name="Runba-1.0.0-linux-x64.AppImage"
-  local deb_name="Runba-1.0.0-linux-x64.deb"
+  local app_name="Runba-0.1.0-linux-x64.AppImage"
+  local deb_name="Runba-0.1.0-linux-x64.deb"
   local logfile="$WORK/logs/$id.log"
   local name old_hashes final_hashes
   mkdir -p "$out_dir"
@@ -694,56 +694,56 @@ main() {
   setup_isolation
   log "RUSTUP_AUTO_INSTALL=$RUSTUP_AUTO_INSTALL；本测试不调用 cargo/rustc"
   check_sources
-  compile_fixture_set "$WORK/fixture/v100" "1.0.0"
-  compile_fixture_set "$WORK/fixture/v101" "1.0.1"
+  compile_fixture_set "$WORK/fixture/v010" "0.1.0"
+  compile_fixture_set "$WORK/fixture/v011" "0.1.1"
   compile_bad_dependency_fixture "$WORK/fixture/bad-deps"
-  record_fixture "$WORK/fixture/v100" v100
+  record_fixture "$WORK/fixture/v010" v010
   check_tool_cache
   check_tool_bypass_protection
 
   local out_v1="$WORK/fixture-out-v1"
   local out_v2="$WORK/fixture-out-v2"
-  run_package_ok package_v1_ok "$WORK/fixture/v100" "$out_v1" 1.0.0 x64
-  check_artifacts_and_checksums artifacts_v1 "$out_v1" 1.0.0 x64
-  check_appimage appimage_v1 "$out_v1" "$WORK/fixture/v100" 1.0.0 x64
-  check_deb deb_v1 "$out_v1" "$WORK/fixture/v100" 1.0.0 x64
+  run_package_ok package_v1_ok "$WORK/fixture/v010" "$out_v1" 0.1.0 x64
+  check_artifacts_and_checksums artifacts_v1 "$out_v1" 0.1.0 x64
+  check_appimage appimage_v1 "$out_v1" "$WORK/fixture/v010" 0.1.0 x64
+  check_deb deb_v1 "$out_v1" "$WORK/fixture/v010" 0.1.0 x64
   check_maintainer_scripts maintainer_scripts
   local leftover
   leftover="$(find "$out_v1" -maxdepth 1 \( -name '.runba-p24g-out-*' -o -name '.runba-p24g-txn-*' \) -print -quit)"
   [ -z "$leftover" ] || fail publish_cleanup "OutDir 残留暂存/事务目录：$leftover"
   pass publish_cleanup "OutDir 无 .runba-p24g-out-*/.runba-p24g-txn-* 残留，校验文件与成品一一对应"
 
-  run_package_ok package_v2_ok "$WORK/fixture/v101" "$out_v2" 1.0.1 x64
-  check_artifacts_and_checksums artifacts_v2 "$out_v2" 1.0.1 x64
-  check_appimage appimage_v2 "$out_v2" "$WORK/fixture/v101" 1.0.1 x64
+  run_package_ok package_v2_ok "$WORK/fixture/v011" "$out_v2" 0.1.1 x64
+  check_artifacts_and_checksums artifacts_v2 "$out_v2" 0.1.1 x64
+  check_appimage appimage_v2 "$out_v2" "$WORK/fixture/v011" 0.1.1 x64
   check_upgrade_preserves_data upgrade_preserve_data "$out_v1" "$out_v2"
   check_publish_rollback
   check_publish_recovery
 
   mkdir -p "$WORK/fixture/missing-sidecar" "$WORK/fixture/non-elf" \
     "$WORK/fixture/wrong-version"
-  cp "$WORK/fixture/v100/runba" "$WORK/fixture/v100/runba-plugin-host" "$WORK/fixture/missing-sidecar/"
-  cp "$WORK/fixture/v100/runba" "$WORK/fixture/v100/runba-plugin-host" "$WORK/fixture/non-elf/"
+  cp "$WORK/fixture/v010/runba" "$WORK/fixture/v010/runba-plugin-host" "$WORK/fixture/missing-sidecar/"
+  cp "$WORK/fixture/v010/runba" "$WORK/fixture/v010/runba-plugin-host" "$WORK/fixture/non-elf/"
   printf '#!/bin/sh\nexit 0\n' >"$WORK/fixture/non-elf/runba-script-worker"
   chmod 0755 "$WORK/fixture/non-elf/runba-script-worker"
-  cp "$WORK/fixture/v100/runba" "$WORK/fixture/v100/runba-plugin-host" "$WORK/fixture/v100/runba-script-worker" \
+  cp "$WORK/fixture/v010/runba" "$WORK/fixture/v010/runba-plugin-host" "$WORK/fixture/v010/runba-script-worker" \
     "$WORK/fixture/wrong-version/"
-  # 该目录 copy 的三件仍报 1.0.0，用 1.0.1 打包应被版本门禁拒绝；避免复制失败影响断言。
+  # 该目录 copy 的三件仍报 0.1.0，用 0.1.1 打包应被版本门禁拒绝；避免复制失败影响断言。
   [ -x "$WORK/fixture/wrong-version/runba" ] || fail fixture_wrong_version "夹具构造失败"
-  run_package_fail reject_missing_sidecar "$WORK/fixture/missing-sidecar" "$WORK/fixture-out-bad1" 1.0.0 x64 \
+  run_package_fail reject_missing_sidecar "$WORK/fixture/missing-sidecar" "$WORK/fixture-out-bad1" 0.1.0 x64 \
     "缺少必需二进制 runba-script-worker"
-  run_package_fail reject_non_elf "$WORK/fixture/non-elf" "$WORK/fixture-out-bad2" 1.0.0 x64 \
+  run_package_fail reject_non_elf "$WORK/fixture/non-elf" "$WORK/fixture-out-bad2" 0.1.0 x64 \
     "不是 ELF64"
-  run_package_fail reject_version_mismatch "$WORK/fixture/wrong-version" "$WORK/fixture-out-bad3" 1.0.1 x64 \
+  run_package_fail reject_version_mismatch "$WORK/fixture/wrong-version" "$WORK/fixture-out-bad3" 0.1.1 x64 \
     "版本核对失败"
-  run_package_fail reject_missing_lib "$WORK/fixture/bad-deps" "$WORK/fixture-out-bad4" 1.0.0 x64 \
+  run_package_fail reject_missing_lib "$WORK/fixture/bad-deps" "$WORK/fixture-out-bad4" 0.1.0 x64 \
     "动态依赖检查失败"
-  run_package_fail reject_wrong_arch "$WORK/fixture/v100" "$WORK/fixture-out-bad5" 1.0.0 arm64 \
+  run_package_fail reject_wrong_arch "$WORK/fixture/v010" "$WORK/fixture-out-bad5" 0.1.0 arm64 \
     "架构不符"
 
   local log_rel="$WORK/logs/arg_arch_rejected.log"
   set +e
-  bash "$PACKAGE_SH" "$WORK/fixture/v100" "$WORK/fixture-out-bad6" 1.0.0 riscv64 >"$log_rel" 2>&1
+  bash "$PACKAGE_SH" "$WORK/fixture/v010" "$WORK/fixture-out-bad6" 0.1.0 riscv64 >"$log_rel" 2>&1
   local rc=$?
   set -e
   [ "$rc" -eq 2 ] || fail reject_invalid_arch "非法架构预期 rc=2，实际 $rc"
@@ -751,7 +751,7 @@ main() {
   pass reject_invalid_arch "非法架构 riscv64 返回 rc=2，未发布产物"
   log_rel="$WORK/logs/arg_relative_rejected.log"
   set +e
-  bash "$PACKAGE_SH" "relative/bin" "$WORK/fixture-out-bad7" 1.0.0 x64 >"$log_rel" 2>&1
+  bash "$PACKAGE_SH" "relative/bin" "$WORK/fixture-out-bad7" 0.1.0 x64 >"$log_rel" 2>&1
   rc=$?
   set -e
   [ "$rc" -eq 2 ] || fail reject_relative_path "相对 BinDir 预期 rc=2，实际 $rc"

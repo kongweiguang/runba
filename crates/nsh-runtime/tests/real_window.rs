@@ -672,7 +672,7 @@ async fn run_all(cx: &mut AsyncApp) -> Result<Report, String> {
     let probe_log = wait_log(cx, &runtime, "probe:").await?;
     let probe_value = parse_prefixed(&probe_log.message, "probe:")?;
     assert_eq!(probe_value["info"]["status"], json!("ok"));
-    assert_eq!(probe_value["info"]["result"]["version"], json!("1.0.0"));
+    assert_eq!(probe_value["info"]["result"]["version"], json!("0.1.0"));
     assert_eq!(probe_value["info"]["result"]["platform"], json!("windows"));
     assert_eq!(probe_value["context"]["status"], json!("ok"));
     assert_eq!(

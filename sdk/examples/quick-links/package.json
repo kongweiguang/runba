@@ -1,6 +1,6 @@
 {
   "name": "quick-links",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "声明式动作示例：打开链接与复制文本",

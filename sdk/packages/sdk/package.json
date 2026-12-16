@@ -1,6 +1,6 @@
 {
   "name": "@runba/sdk",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Runba 插件公开 TypeScript SDK：统一 script/NSH 宿主调用、权限、上下文、资源、取消、敏感值、生命周期与事件契约",
   "type": "module",
   "main": "./dist/index.js",

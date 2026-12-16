@@ -21,7 +21,7 @@ echo "run=${work##*/}"
 record_ux_log() {
   sed -u -e "s|$PWD|<repo>|g" -e "s|$base|<cache>|g" | tee "$evidence/$1.log"
 }
-python3 "$linux_tests/market_snapshot.py" verify-artifacts dist/developer/runba-offline-test-market-1.0.0.zip \
+python3 "$linux_tests/market_snapshot.py" verify-artifacts dist/developer/runba-offline-test-market-0.1.0.zip \
   ../runba-plugins/dist/artifacts >"$evidence/market.json"
 bash "$linux_tests/ux_source_hash.sh" >"$evidence/source.before"
 bash "$linux_tests/build_linux.sh" 2>&1 | record_ux_log build
@@ -39,5 +39,5 @@ for name in runba runba-plugin-host runba-script-worker; do
 done
 (cd "$work/bin" && sha256sum runba runba-plugin-host runba-script-worker) >"$evidence/bin.sha256"
 # 此参数只选择已有打包脚本的 DEB 单格式分支，产物留在私有本地目录，未签名。
-bash packaging/linux/package.sh "$work/bin" "$work/deb" 1.0.0 x64 formal-release 2>&1 | record_ux_log pack
+bash packaging/linux/package.sh "$work/bin" "$work/deb" 0.1.0 x64 formal-release 2>&1 | record_ux_log pack
 bash "$linux_tests/verify_deb_ux.sh" "${work##*/}" 2>&1 | record_ux_log verify

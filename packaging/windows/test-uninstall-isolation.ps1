@@ -140,14 +140,14 @@ function Build-TestSetup {
     Assert-UnderTestRoot $outDir 'setup 输出目录'
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     $args = @(
-        '/Q', '/DVersion=1.0.0', '/DVersionNumeric=1.0.0.0', '/DArch=x64',
-        "/DSourceDir=$binDir", "/DOutputDir=$outDir", '/DOutputBaseFilename=Runba-1.0.0-windows-x64-setup', $iss
+        '/Q', '/DVersion=0.1.0', '/DVersionNumeric=0.1.0.0', '/DArch=x64',
+        "/DSourceDir=$binDir", "/DOutputDir=$outDir", '/DOutputBaseFilename=Runba-0.1.0-windows-x64-setup', $iss
     )
     $result = Invoke-Capture -FilePath $iscc -Arguments $args -TimeoutMs 300000
     if ($result.exitCode -ne 0) {
         throw "临时测试安装包编译失败（$($result.exitCode)）：$($result.stdout.Trim()) $($result.stderr.Trim())"
     }
-    $setup = Join-Path $outDir 'Runba-1.0.0-windows-x64-setup.exe'
+    $setup = Join-Path $outDir 'Runba-0.1.0-windows-x64-setup.exe'
     if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "临时测试安装包未生成：$setup" }
     return $setup
 }

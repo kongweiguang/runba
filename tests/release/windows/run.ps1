@@ -790,7 +790,7 @@ try {
         # 不隐式回退到 dist/windows-x64，避免在未明确指示时误跑当前旧产物或正式产物。
         throw '请显式指定 -ArtifactsDir、-InstallDir 或 -PortableZip 之一'
     }
-    if ($TestMarketZip -eq '') { $TestMarketZip = Join-Path $script:RepoRoot 'dist\developer\runba-offline-test-market-1.0.0.zip' }
+    if ($TestMarketZip -eq '') { $TestMarketZip = Join-Path $script:RepoRoot 'dist\developer\runba-offline-test-market-0.1.0.zip' }
     $script:TestMarketZipPath = Assert-IsolatedInputPath -Path $TestMarketZip -Label '离线测试市场 ZIP' -RepoRoot $script:RepoRoot
     if (-not (Test-Path -LiteralPath $script:TestMarketZipPath -PathType Leaf)) { throw "缺少离线测试市场 ZIP：$($script:TestMarketZipPath)" }
 

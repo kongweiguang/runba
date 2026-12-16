@@ -9,7 +9,7 @@ runba check
 runba test
 runba dev --command copy --once
 runba pack
-runba inspect dist/example.runba.quick-links-1.0.0.runba
+runba inspect dist/example.runba.quick-links-0.1.0.runba
 ```
 
 隔离安装试验需外部真实 `runba-plugin-host`（`runba install ... --isolated-root <系统临时目录> --yes`）；正式使用请在 Runba 插件中心“本地导入”该包。

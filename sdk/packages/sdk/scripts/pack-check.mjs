@@ -39,8 +39,8 @@ function run(command, args, options = {}) {
 
 try {
   const packageJson = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
-  if (packageJson.name !== "@runba/sdk" || packageJson.version !== "1.0.0") {
-    throw new Error("package.json 必须是 @runba/sdk 1.0.0");
+  if (packageJson.name !== "@runba/sdk" || packageJson.version !== "0.1.0") {
+    throw new Error("package.json 必须是 @runba/sdk 0.1.0");
   }
   if (packageJson.dependencies !== undefined && Object.keys(packageJson.dependencies).length > 0) {
     throw new Error("公开 SDK 不应声明外部 dependencies；应复用包内 vendor/contracts");
@@ -206,14 +206,14 @@ const state = {
       requestId: payload.requestId,
       instanceId: payload.instanceId,
       generation: payload.generation,
-      result: { version: "1.0.0", platform: "windows" },
+      result: { version: "0.1.0", platform: "windows" },
     };
   },
 };
 globalThis.__runbaNshPackState = state;
 const sdk = createNshSDK();
 const info = await sdk.host.call("app.info");
-assert.deepEqual(info, { version: "1.0.0", platform: "windows" });
+assert.deepEqual(info, { version: "0.1.0", platform: "windows" });
 assert.equal(state.calls.length, 1);
 assert.equal(state.calls[0].name, "runba.host");
 assert.equal(state.calls[0].payload.method, "app.info");

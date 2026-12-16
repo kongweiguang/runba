@@ -775,7 +775,7 @@ hash_user_data_tree() {
   printf 'files=%s\n' "$count" >"${out}.count"
 }
 
-# 由正式 1.0.0 DEB 在临时目录派生仅用于升级/故障注入的指定版本测试包；只修改
+# 由正式 0.1.0 DEB 在临时目录派生仅用于升级/故障注入的指定版本测试包；只修改
 # control 版本并增加测试标记文件，mode=fail-postinst 时替换 configure 脚本注入失败；
 # 普通模式保留原维护脚本，所有派生包只存在 WORK，绝不写回 dist。
 build_test_version_deb() {
@@ -865,12 +865,12 @@ PY
   dpkg-deb -I "$out_deb" >/dev/null || fail "dpkg_partial_unpack_$version" "部分写入测试包元数据无法读取"
 }
 
-# 安装真实 1.0.0 DEB 到隔离 dpkg 根，核对数据库版本、安装布局、真实隔离 --smoke
+# 安装真实 0.1.0 DEB 到隔离 dpkg 根，核对数据库版本、安装布局、真实隔离 --smoke
 # 与首装零插件；保留 fresh-deb 隔离 XDG 目录作为后续升级/卸载数据树。
 install_isolated_deb() {
-  if ! run_dpkg install-1.0.0 -i "$DEB_FILE"; then
-    cat "$WORK/logs/dpkg-install-1.0.0.log" >&2
-    fail dpkg_install "隔离 dpkg 安装 1.0.0 失败"
+  if ! run_dpkg install-0.1.0 -i "$DEB_FILE"; then
+    cat "$WORK/logs/dpkg-install-0.1.0.log" >&2
+    fail dpkg_install "隔离 dpkg 安装 0.1.0 失败"
   fi
   DPKG_VERSION="$(query_isolated_dpkg)"
   [ "$DPKG_VERSION" = "install ok installed|$VERSION" ] || fail dpkg_install "安装后状态异常：$DPKG_VERSION"
@@ -883,16 +883,16 @@ install_isolated_deb() {
     done
   fi
   [ -f "$DPKG_ROOT/usr/share/applications/runba.desktop" ] || fail dpkg_install "隔离安装缺少 desktop"
-  pass dpkg_install "隔离 dpkg -i 安装真实 1.0.0 DEB 成功，状态=$DPKG_VERSION，软链与三件安装布局正常"
+  pass dpkg_install "隔离 dpkg -i 安装真实 0.1.0 DEB 成功，状态=$DPKG_VERSION，软链与三件安装布局正常"
   run_smoke_check dpkg-installed "$DPKG_ROOT/usr/bin/runba"
   FRESH_DEB_ENV="$WORK/fresh-deb"
   FRESH_DEB_BIN="$DPKG_ROOT/usr/bin/runba"
   fresh_start_zero_plugins deb-installed "$FRESH_DEB_BIN" "$FRESH_DEB_ENV"
   mkdir -p "$FRESH_DEB_ENV/config/runba" \
-    "$FRESH_DEB_ENV/data/runba/plugins/runba.calculator/versions/1.0.0" \
+    "$FRESH_DEB_ENV/data/runba/plugins/runba.calculator/versions/0.1.0" \
     "$FRESH_DEB_ENV/state/runba/logs"
   printf '{"fixture":"user-setting"}\n' >"$FRESH_DEB_ENV/config/runba/user-setting.json"
-  printf '{"fixture":"plugin-data"}\n' >"$FRESH_DEB_ENV/data/runba/plugins/runba.calculator/versions/1.0.0/plugin.json"
+  printf '{"fixture":"plugin-data"}\n' >"$FRESH_DEB_ENV/data/runba/plugins/runba.calculator/versions/0.1.0/plugin.json"
   printf 'fixture-user-log\n' >"$FRESH_DEB_ENV/state/runba/logs/user.log"
   hash_user_data_tree "$FRESH_DEB_ENV" "$WORK/evidence/user-data-before.txt"
   pass user_data_seeded "隔离用户数据树已建立并记录 $(cat "$WORK/evidence/user-data-before.txt.count") 个文件摘要（含真实首装 DB/索引与插件哨兵）"
@@ -901,32 +901,32 @@ install_isolated_deb() {
 # 在隔离 dpkg 中执行正常升级、postinst configure 中途失败注入、同版本修正包重试
 # 恢复、解包前截断包拒绝与数据摘要比较；如实记录 dpkg 不解包回滚的边界。
 run_dpkg_lifecycle() {
-  local upgrade_deb="$WORK/test-Runba-1.0.1-linux-x64.deb"
-  build_test_version_deb 1.0.1 "$upgrade_deb" good
-  if ! run_dpkg upgrade-1.0.1 -i "$upgrade_deb"; then
-    cat "$WORK/logs/dpkg-upgrade-1.0.1.log" >&2
-    fail dpkg_upgrade "隔离 dpkg 升级 1.0.1 失败"
+  local upgrade_deb="$WORK/test-Runba-0.1.1-linux-x64.deb"
+  build_test_version_deb 0.1.1 "$upgrade_deb" good
+  if ! run_dpkg upgrade-0.1.1 -i "$upgrade_deb"; then
+    cat "$WORK/logs/dpkg-upgrade-0.1.1.log" >&2
+    fail dpkg_upgrade "隔离 dpkg 升级 0.1.1 失败"
   fi
   DPKG_VERSION="$(query_isolated_dpkg)"
-  [ "$DPKG_VERSION" = "install ok installed|1.0.1" ] || fail dpkg_upgrade "升级后状态异常：$DPKG_VERSION"
-  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-1.0.1" ] || fail dpkg_upgrade "升级测试标记文件未安装"
+  [ "$DPKG_VERSION" = "install ok installed|0.1.1" ] || fail dpkg_upgrade "升级后状态异常：$DPKG_VERSION"
+  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-0.1.1" ] || fail dpkg_upgrade "升级测试标记文件未安装"
   hash_user_data_tree "$FRESH_DEB_ENV" "$WORK/evidence/user-data-after-upgrade.txt"
   cmp -s "$WORK/evidence/user-data-before.txt" "$WORK/evidence/user-data-after-upgrade.txt" || \
     fail dpkg_upgrade "升级后用户数据树发生变化"
-  pass dpkg_upgrade "隔离 dpkg 1.0.0→1.0.1 升级成功，状态=$DPKG_VERSION，$(cat "$WORK/evidence/user-data-before.txt.count") 个用户数据文件摘要不变"
+  pass dpkg_upgrade "隔离 dpkg 0.1.0→0.1.1 升级成功，状态=$DPKG_VERSION，$(cat "$WORK/evidence/user-data-before.txt.count") 个用户数据文件摘要不变"
   run_smoke_check dpkg-upgraded "$DPKG_ROOT/usr/bin/runba"
 
   # 解包阶段中途失败：截断 data.tar.gz 在首个 tar 成员后损坏，dpkg 必须拒绝并保持旧
-  # 1.0.1 状态、三件二进制、标记与用户数据完整；随后修正包仍可继续升级。
-  local partial_deb="$WORK/test-Runba-1.0.2-linux-x64-partial-unpack.deb"
-  build_partial_unpack_deb 1.0.2 "$partial_deb"
-  if run_dpkg partial-unpack-1.0.2 -i "$partial_deb"; then
-    fail dpkg_partial_unpack_failure "截断数据流 1.0.2 测试包意外安装成功"
+  # 0.1.1 状态、三件二进制、标记与用户数据完整；随后修正包仍可继续升级。
+  local partial_deb="$WORK/test-Runba-0.1.2-linux-x64-partial-unpack.deb"
+  build_partial_unpack_deb 0.1.2 "$partial_deb"
+  if run_dpkg partial-unpack-0.1.2 -i "$partial_deb"; then
+    fail dpkg_partial_unpack_failure "截断数据流 0.1.2 测试包意外安装成功"
   fi
   DPKG_VERSION="$(query_isolated_dpkg)"
-  [ "$DPKG_VERSION" = "install ok installed|1.0.1" ] || fail dpkg_partial_unpack_failure "解包中断后旧版本状态被破坏：$DPKG_VERSION"
-  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-1.0.1" ] || fail dpkg_partial_unpack_failure "解包中断后旧 1.0.1 标记丢失"
-  [ ! -e "$DPKG_ROOT/usr/lib/runba/partial-marker-1.0.2" ] || fail dpkg_partial_unpack_failure "截断包部分文件已落盘，旧版本不再完整"
+  [ "$DPKG_VERSION" = "install ok installed|0.1.1" ] || fail dpkg_partial_unpack_failure "解包中断后旧版本状态被破坏：$DPKG_VERSION"
+  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-0.1.1" ] || fail dpkg_partial_unpack_failure "解包中断后旧 0.1.1 标记丢失"
+  [ ! -e "$DPKG_ROOT/usr/lib/runba/partial-marker-0.1.2" ] || fail dpkg_partial_unpack_failure "截断包部分文件已落盘，旧版本不再完整"
   local name
   if [ -n "$BIN_DIR" ]; then
     for name in runba runba-plugin-host runba-script-worker; do
@@ -937,34 +937,34 @@ run_dpkg_lifecycle() {
   cmp -s "$WORK/evidence/user-data-before.txt" "$WORK/evidence/user-data-after-partial-unpack.txt" || \
     fail dpkg_partial_unpack_failure "解包中断后用户数据变化"
   {
-    printf 'exit_code=%s\n' "$(cat "$WORK/evidence/dpkg-partial-unpack-1.0.2.rc")"
+    printf 'exit_code=%s\n' "$(cat "$WORK/evidence/dpkg-partial-unpack-0.1.2.rc")"
     printf 'status=%s\n' "$DPKG_VERSION"
     printf 'old_binaries_intact=1\n'
     printf 'partial_marker_absent=1\n'
   } >"$WORK/evidence/dpkg-partial-state.txt"
-  pass dpkg_partial_unpack_failure "截断数据流在解包阶段被拒（rc=$(cat "$WORK/evidence/dpkg-partial-unpack-1.0.2.rc")），旧 1.0.1 状态、三件二进制、标记与用户数据完整保留"
+  pass dpkg_partial_unpack_failure "截断数据流在解包阶段被拒（rc=$(cat "$WORK/evidence/dpkg-partial-unpack-0.1.2.rc")），旧 0.1.1 状态、三件二进制、标记与用户数据完整保留"
 
-  # 中途失败注入：1.0.2 包已解包写入新文件后，postinst configure 故意失败；dpkg 真实
+  # 中途失败注入：0.1.2 包已解包写入新文件后，postinst configure 故意失败；dpkg 真实
   # 行为是留在 half-configured 且不回滚已解包文件，本测试记录该限制并验证用户数据安全和重试恢复。
   rm -f "$WORK/evidence/dpkg-fault-postinst.log"
-  local fault_deb="$WORK/test-Runba-1.0.2-linux-x64-fail-postinst.deb"
-  build_test_version_deb 1.0.2 "$fault_deb" fail-postinst
+  local fault_deb="$WORK/test-Runba-0.1.2-linux-x64-fail-postinst.deb"
+  build_test_version_deb 0.1.2 "$fault_deb" fail-postinst
   if run_dpkg fault-upgrade -i "$fault_deb"; then
-    fail dpkg_mid_upgrade_failure "注入 postinst configure 失败的 1.0.2 测试包意外成功"
+    fail dpkg_mid_upgrade_failure "注入 postinst configure 失败的 0.1.2 测试包意外成功"
   fi
   [ -f "$WORK/evidence/dpkg-fault-postinst.log" ] || fail dpkg_mid_upgrade_failure "故障注入 postinst 未被执行"
-  grep -Fq 'injected postinst configure failure for 1.0.2' "$WORK/evidence/dpkg-fault-postinst.log" || \
+  grep -Fq 'injected postinst configure failure for 0.1.2' "$WORK/evidence/dpkg-fault-postinst.log" || \
     fail dpkg_mid_upgrade_failure "故障注入日志内容异常"
   local status_after_fault
   if ! status_after_fault="$(query_isolated_dpkg)"; then
     fail dpkg_mid_upgrade_failure "postinst 失败后无法查询隔离 dpkg 状态"
   fi
   case "$status_after_fault" in
-    *half-configured*'|1.0.2') ;;
-    *) fail dpkg_mid_upgrade_failure "失败后 dpkg 状态不是 half-configured|1.0.2：$status_after_fault" ;;
+    *half-configured*'|0.1.2') ;;
+    *) fail dpkg_mid_upgrade_failure "失败后 dpkg 状态不是 half-configured|0.1.2：$status_after_fault" ;;
   esac
-  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-1.0.2" ] || \
-    fail dpkg_mid_upgrade_failure "postinst 失败前没有写入 1.0.2 新文件，未覆盖中途失败场景"
+  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-0.1.2" ] || \
+    fail dpkg_mid_upgrade_failure "postinst 失败前没有写入 0.1.2 新文件，未覆盖中途失败场景"
   local name
   if [ -n "$BIN_DIR" ]; then
     for name in runba runba-plugin-host runba-script-worker; do
@@ -984,38 +984,38 @@ run_dpkg_lifecycle() {
   run_smoke_check dpkg-failed-configure "$DPKG_ROOT/usr/bin/runba"
   pass dpkg_mid_upgrade_failure "postinst configure 注入失败被执行（rc=$(cat "$WORK/evidence/dpkg-fault-upgrade.rc")，状态=$status_after_fault），新文件已解包写入但用户数据树摘要不变；dpkg 不自动回滚已解包文件"
 
-  # 恢复：重新安装同版本、维护脚本修正后的 1.0.2 包，dpkg 正常 configure 并清掉半配置状态。
-  local recovered_deb="$WORK/test-Runba-1.0.2-linux-x64-recovered.deb"
-  build_test_version_deb 1.0.2 "$recovered_deb" good
-  if ! run_dpkg retry-upgrade-1.0.2 -i "$recovered_deb"; then
-    cat "$WORK/logs/dpkg-retry-upgrade-1.0.2.log" >&2
-    fail dpkg_upgrade_recovery "修正后的同版本 1.0.2 重试安装失败"
+  # 恢复：重新安装同版本、维护脚本修正后的 0.1.2 包，dpkg 正常 configure 并清掉半配置状态。
+  local recovered_deb="$WORK/test-Runba-0.1.2-linux-x64-recovered.deb"
+  build_test_version_deb 0.1.2 "$recovered_deb" good
+  if ! run_dpkg retry-upgrade-0.1.2 -i "$recovered_deb"; then
+    cat "$WORK/logs/dpkg-retry-upgrade-0.1.2.log" >&2
+    fail dpkg_upgrade_recovery "修正后的同版本 0.1.2 重试安装失败"
   fi
   DPKG_VERSION="$(query_isolated_dpkg)"
-  [ "$DPKG_VERSION" = "install ok installed|1.0.2" ] || fail dpkg_upgrade_recovery "重试恢复后状态异常：$DPKG_VERSION"
-  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-1.0.2" ] || fail dpkg_upgrade_recovery "重试恢复后缺少 1.0.2 标记"
+  [ "$DPKG_VERSION" = "install ok installed|0.1.2" ] || fail dpkg_upgrade_recovery "重试恢复后状态异常：$DPKG_VERSION"
+  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-0.1.2" ] || fail dpkg_upgrade_recovery "重试恢复后缺少 0.1.2 标记"
   hash_user_data_tree "$FRESH_DEB_ENV" "$WORK/evidence/user-data-after-recovery.txt"
   cmp -s "$WORK/evidence/user-data-before.txt" "$WORK/evidence/user-data-after-recovery.txt" || \
     fail dpkg_upgrade_recovery "重试恢复后用户数据变化"
   {
-    printf 'retry_exit_code=%s\n' "$(cat "$WORK/evidence/dpkg-retry-upgrade-1.0.2.rc")"
+    printf 'retry_exit_code=%s\n' "$(cat "$WORK/evidence/dpkg-retry-upgrade-0.1.2.rc")"
     printf 'status_after_retry=%s\n' "$DPKG_VERSION"
   } >"$WORK/evidence/dpkg-recovery-state.txt"
-  pass dpkg_upgrade_recovery "同版本修正 1.0.2 重试安装成功（rc=$(cat "$WORK/evidence/dpkg-retry-upgrade-1.0.2.rc")，状态=$DPKG_VERSION），用户数据不变"
+  pass dpkg_upgrade_recovery "同版本修正 0.1.2 重试安装成功（rc=$(cat "$WORK/evidence/dpkg-retry-upgrade-0.1.2.rc")，状态=$DPKG_VERSION），用户数据不变"
 
-  local fail_deb="$WORK/test-Runba-1.0.3-linux-x64.deb"
-  build_test_version_deb 1.0.3 "$fail_deb" good
-  head -c 2048 "$fail_deb" >"$WORK/bad-1.0.3.deb"
-  if run_dpkg failed-upgrade -i "$WORK/bad-1.0.3.deb"; then
-    fail dpkg_failed_upgrade "截断的 1.0.3 包意外安装成功"
+  local fail_deb="$WORK/test-Runba-0.1.3-linux-x64.deb"
+  build_test_version_deb 0.1.3 "$fail_deb" good
+  head -c 2048 "$fail_deb" >"$WORK/bad-0.1.3.deb"
+  if run_dpkg failed-upgrade -i "$WORK/bad-0.1.3.deb"; then
+    fail dpkg_failed_upgrade "截断的 0.1.3 包意外安装成功"
   fi
   DPKG_VERSION="$(query_isolated_dpkg)"
-  [ "$DPKG_VERSION" = "install ok installed|1.0.2" ] || fail dpkg_failed_upgrade "截断包失败后状态被破坏：$DPKG_VERSION"
-  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-1.0.2" ] || fail dpkg_failed_upgrade "截断包失败后 1.0.2 标记丢失"
+  [ "$DPKG_VERSION" = "install ok installed|0.1.2" ] || fail dpkg_failed_upgrade "截断包失败后状态被破坏：$DPKG_VERSION"
+  [ -f "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-0.1.2" ] || fail dpkg_failed_upgrade "截断包失败后 0.1.2 标记丢失"
   hash_user_data_tree "$FRESH_DEB_ENV" "$WORK/evidence/user-data-after-failure.txt"
   cmp -s "$WORK/evidence/user-data-before.txt" "$WORK/evidence/user-data-after-failure.txt" || \
     fail dpkg_failed_upgrade "截断包失败后用户数据变化"
-  pass dpkg_failed_upgrade "截断 1.0.3 DEB 在解包前被隔离 dpkg 拒绝（rc=$(cat "$WORK/evidence/dpkg-failed-upgrade.rc")），已装 1.0.2 与数据保持稳定"
+  pass dpkg_failed_upgrade "截断 0.1.3 DEB 在解包前被隔离 dpkg 拒绝（rc=$(cat "$WORK/evidence/dpkg-failed-upgrade.rc")），已装 0.1.2 与数据保持稳定"
 }
 
 # 实际执行 purge 并核对文件移除、数据库注销与数据保留；单独函数方便日志和 rc 记录。
@@ -1029,15 +1029,15 @@ purge_and_verify_isolated_deb() {
   fi
   [ ! -e "$DPKG_ROOT/usr/bin/runba" ] && [ ! -e "$DPKG_ROOT/usr/lib/runba/runba" ] || fail dpkg_purge "purge 后二进制或软链仍存在"
   [ ! -e "$DPKG_ROOT/usr/share/applications/runba.desktop" ] || fail dpkg_purge "purge 后 desktop 文件仍存在"
-  [ ! -e "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-1.0.1" ] || fail dpkg_purge "purge 后 1.0.1 升级标记仍存在"
-  [ ! -e "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-1.0.2" ] || fail dpkg_purge "purge 后 1.0.2 升级标记仍存在"
+  [ ! -e "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-0.1.1" ] || fail dpkg_purge "purge 后 0.1.1 升级标记仍存在"
+  [ ! -e "$DPKG_ROOT/usr/lib/runba/upgrade-test-marker-0.1.2" ] || fail dpkg_purge "purge 后 0.1.2 升级标记仍存在"
   if grep -q '^Package: runba$' "$DPKG_ROOT/var/lib/dpkg/status"; then
     fail dpkg_purge "purge 后隔离 dpkg status 仍有 runba 条目"
   fi
   hash_user_data_tree "$FRESH_DEB_ENV" "$WORK/evidence/user-data-after-purge.txt"
   cmp -s "$WORK/evidence/user-data-before.txt" "$WORK/evidence/user-data-after-purge.txt" || \
     fail dpkg_purge "purge 后用户数据树发生变化"
-  [ -f "$FRESH_DEB_ENV/data/runba/plugins/runba.calculator/versions/1.0.0/plugin.json" ] || \
+  [ -f "$FRESH_DEB_ENV/data/runba/plugins/runba.calculator/versions/0.1.0/plugin.json" ] || \
     fail dpkg_purge "purge 后插件数据哨兵丢失"
   pass dpkg_purge "隔离 dpkg purge 成功（rc=$(cat "$WORK/evidence/dpkg-purge.rc")），包文件删除，$(cat "$WORK/evidence/user-data-before.txt.count") 个用户/插件数据文件摘要不变"
 }
@@ -1174,19 +1174,19 @@ out = {
     'freshInstallZeroPlugins': fresh,
     'dpkgIsolatedLifecycle': {
         'method': 'dpkg --root/--admindir/--instdir in /tmp with --force-script-chrootless --force-depends --no-debsig and PATH shims for desktop/icon cache tools',
-        'installVersion': '1.0.0',
-        'upgradedVersion': '1.0.1 (test-only derived package with control version and marker; not in dist)',
-        'partialUnpackVersion': '1.0.2 (test-only derived package with truncated data.tar.gz after first tar member; not in dist)',
-        'midUpgradeFaultVersion': '1.0.2 (test-only derived package with postinst configure injected failure; not in dist)',
-        'recoveryVersion': '1.0.2 (test-only corrected same-version package; not in dist)',
-        'truncatedVersion': '1.0.3 truncated test-only package',
+        'installVersion': '0.1.0',
+        'upgradedVersion': '0.1.1 (test-only derived package with control version and marker; not in dist)',
+        'partialUnpackVersion': '0.1.2 (test-only derived package with truncated data.tar.gz after first tar member; not in dist)',
+        'midUpgradeFaultVersion': '0.1.2 (test-only derived package with postinst configure injected failure; not in dist)',
+        'recoveryVersion': '0.1.2 (test-only corrected same-version package; not in dist)',
+        'truncatedVersion': '0.1.3 truncated test-only package',
         'purged': True,
         'exitCodes': {
-            'install': int(open(evd('dpkg-install-1.0.0.rc')).read().strip()),
-            'upgrade': int(open(evd('dpkg-upgrade-1.0.1.rc')).read().strip()),
-            'partialUnpack': int(open(evd('dpkg-partial-unpack-1.0.2.rc')).read().strip()),
+            'install': int(open(evd('dpkg-install-0.1.0.rc')).read().strip()),
+            'upgrade': int(open(evd('dpkg-upgrade-0.1.1.rc')).read().strip()),
+            'partialUnpack': int(open(evd('dpkg-partial-unpack-0.1.2.rc')).read().strip()),
             'midUpgradeFault': int(open(evd('dpkg-fault-upgrade.rc')).read().strip()),
-            'retryUpgrade': int(open(evd('dpkg-retry-upgrade-1.0.2.rc')).read().strip()),
+            'retryUpgrade': int(open(evd('dpkg-retry-upgrade-0.1.2.rc')).read().strip()),
             'truncatedUpgrade': int(open(evd('dpkg-failed-upgrade.rc')).read().strip()),
             'purge': int(open(evd('dpkg-purge.rc')).read().strip()),
         },

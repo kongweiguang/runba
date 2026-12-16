@@ -24,7 +24,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.resolve(HERE, "..", "release-check.mjs");
-const VERSION = "1.0.0";
+const VERSION = "0.1.0";
 const SIGN_SUBJECT = "CN=Runba Test";
 const SIGN_THUMBPRINT = "0123456789ABCDEF0123456789ABCDEF01234567";
 

@@ -1843,7 +1843,7 @@ try {
     # 版本与 CLI 表面：只调用短命令，不显示窗口。
     $versionRes = Invoke-RunbaClient -Exe $script:PinnedRunba -Arguments @('--version') -TimeoutMs 10000 -WorkingDirectory $script:RunDir
     $helpRes = Invoke-RunbaClient -Exe $script:PinnedRunba -Arguments @('--help') -TimeoutMs 10000 -WorkingDirectory $script:RunDir
-    $versionOk = (-not $versionRes.timedOut) -and ($versionRes.exitCode -eq 0) -and ($versionRes.stdout.Trim() -eq 'runba 1.0.0')
+    $versionOk = (-not $versionRes.timedOut) -and ($versionRes.exitCode -eq 0) -and ($versionRes.stdout.Trim() -eq 'runba 0.1.0')
     $helpText = $helpRes.stdout + $helpRes.stderr
     $helpOk = (-not $helpRes.timedOut) -and ($helpRes.exitCode -eq 0) -and ($helpText -match 'toggle') -and ($helpText -match 'rebind') -and ($helpText -match 'status') -and ($helpText -match '--isolated-root')
     Add-Check 'release_cli_version_help' ($versionOk -and $helpOk) ("version={0} exit={1}；helpExit={2} 包含 toggle/rebind/status/--isolated-root" -f $versionRes.stdout.Trim(), $versionRes.exitCode, $helpRes.exitCode)
@@ -1882,7 +1882,7 @@ try {
     }
     $expectedShortcut = 'Ctrl+Alt+Shift+F11'
     $startOk = ($statusA.running -eq $true) -and ([uint32]$statusA.pid -eq [uint32]$hostA.Pid) -and ($statusA.profile -eq $script:ProfileA) -and
-        ($statusA.version -eq '1.0.0') -and ($statusA.visible -eq $false) -and
+        ($statusA.version -eq '0.1.0') -and ($statusA.visible -eq $false) -and
         ($statusA.shortcut.state -eq 'active') -and ($statusA.shortcut.active -eq $expectedShortcut) -and ($statusA.shortcut.requested -eq $expectedShortcut) -and
         ($null -eq $statusA.lastPlacement) -and ($statusA.tray.available -eq $false) -and (-not [string]::IsNullOrWhiteSpace([string]$statusA.tray.reason)) -and
         (@($statusA.fallbackEntries) -contains 'runba toggle') -and (@($statusA.fallbackEntries) -contains 'runba rebind <快捷键>')

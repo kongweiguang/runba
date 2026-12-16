@@ -78,7 +78,7 @@ test("真实 dist 打成的 script IIFE 可在无 DOM/Node 沙箱运行并自动
           case "storage.get":
             return { value: "saved" };
           case "app.info":
-            return { version: "1.0.0", platform: "windows" };
+            return { version: "0.1.0", platform: "windows" };
           case "clipboard.readText":
             return { text: "should-not-be-called" };
           default:
@@ -96,7 +96,7 @@ test("真实 dist 打成的 script IIFE 可在无 DOM/Node 沙箱运行并自动
   assert.equal(output.sensitive, true);
   const payload = JSON.parse(output.text);
   assert.equal(payload.stored, "saved");
-  assert.equal(payload.version, "1.0.0");
+  assert.equal(payload.version, "0.1.0");
   assert.equal(payload.roundtrip, "aGVsbG8=");
   assert.equal(payload.context, "hello");
   assert.deepEqual(payload.globals, [

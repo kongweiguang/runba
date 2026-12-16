@@ -30,7 +30,7 @@ import { readZip } from "./zip.js";
 import type { HostBridgeErrorBody, HostBridgeRequest, HostBridgeResponse } from "./types.js";
 import { currentPlatformName } from "./sandbox.js";
 
-const HOST_VERSION = "1.0.0";
+const HOST_VERSION = "0.1.0";
 const OFFICIAL_PLUGIN_IDS = new Set([
   "runba.calculator",
   "runba.code-helper",

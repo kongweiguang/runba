@@ -1,7 +1,7 @@
 @author kongweiguang
 
-Runba 1.0 — Windows
-===================
+Runba 0.1.0 — Windows
+=====================
 
 简体中文
 --------
@@ -15,8 +15,8 @@ Runba 1.0 — Windows
 - 安装与卸载为当前用户级别，不需要管理员权限，也不修改系统环境变量。
 
 插件与市场状态
-- 当前正式市场站点与公钥尚未配置，插件中心不会从正式市场下载目录或插件；六款官方工具尚不能通过正式市场获取。
-- 原版官方保留 ID 的本地插件包会被拒绝导入（official-id-takeover），需等待正式签名市场配置后从受信目录安装。
+- GitHub Release 版内置正式市场地址和公钥。可在「插件中心 → 发现」逐个安装六款官方工具。本地构建若尚未配置市场，只支持本地导入。
+- 使用官方保留 ID 的本地包会被拒绝（official-id-takeover）。请从受信任的签名市场安装。
 - 第三方本地包可进入预检与权限确认流程，但受来源、平台兼容性与权限限制；不要求也不预装任何插件。
 
 便携版
@@ -27,7 +27,7 @@ Runba 1.0 — Windows
 
 校验与签名
 - 解压后可用 SHA256SUMS.txt 校验 runba.exe、runba-script-worker.exe、runba-plugin-host.exe、Runba.portable 与 README.txt。
-- 未经过正式签名门禁的构建请视为本地测试产物；正式签名与时间戳由独立门禁验证，不得把未签名构建称为已签名发行版。
+- GitHub 托管构建未签名。请从同一发布页下载 SHA256SUMS.txt，核对安装包的 SHA-256。
 
 English
 -------
@@ -41,8 +41,8 @@ Installed build
 - Installation and uninstall are per-user, require no administrator rights, and do not change system environment variables.
 
 Plugins and market status
-- The formal market site and public key are not configured yet, so the plugin center does not download catalogs or plugins from a production market; the six official tools are not available from a configured market yet.
-- Original local packages using official reserved IDs are rejected on import (official-id-takeover) until a signed market is configured and the package comes from a trusted source.
+- GitHub Release builds include the marketplace URL and public key. Install the six optional tools from Plugin Center → Discover. Builds without market configuration only support local imports.
+- Packages using official reserved IDs require a trusted signed catalog. Local imports are rejected (official-id-takeover).
 - Third-party local packages can go through preflight and permission confirmation, subject to source, platform compatibility, and permission checks; no plugin is required or preinstalled.
 
 Portable build
@@ -53,4 +53,4 @@ Portable build
 
 Verification and signing
 - Verify runba.exe, runba-script-worker.exe, runba-plugin-host.exe, Runba.portable, and README.txt with SHA256SUMS.txt after extraction.
-- Treat builds that have not passed the formal signing gate as local test artifacts. Formal signing and timestamping are verified by a separate gate; never call an unsigned build signed.
+- GitHub-hosted builds are unsigned. Check the installer against SHA256SUMS.txt from the same release.

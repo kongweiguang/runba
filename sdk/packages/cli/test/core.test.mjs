@@ -81,7 +81,7 @@ test("权限模拟默认只授予安装时机权限并强制声明边界与命�
 test("CLI 版本、帮助、未知子命令退出码符合约定", () => {
   const version = runCli(["--version"]);
   assert.equal(version.code, 0);
-  assert.match(version.stdout, /^runba 1\.0\.0/m);
+  assert.match(version.stdout, /^runba 0\.1\.0/m);
   const help = runCli(["--help"]);
   assert.equal(help.code, 0);
   for (const command of ["dev", "check", "test", "pack", "install", "inspect"]) {

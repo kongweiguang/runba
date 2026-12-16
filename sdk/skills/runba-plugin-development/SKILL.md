@@ -8,7 +8,7 @@ author: kongweiguang
 
 # Runba 插件开发 Skill（Agent）
 
-本技能指导 Agent 在当前仓库中完成 Runba 1.0 插件开发与本地验证。开始前先核对：
+本技能指导 Agent 在当前仓库中完成 Runba 0.1.0 插件开发与本地验证。开始前先核对：
 [C:\kong\personal-projects\runba\docs\实施计划.md](../../../../../docs/实施计划.md)、
 [C:\kong\personal-projects\runba\docs\实施进度.md](../../../../../docs/实施进度.md)、
 [契约 v1](../../../docs/契约v1.md)、

@@ -22,7 +22,7 @@ import type {
   PackReport,
 } from "./types.js";
 
-const CLI_VERSION = "1.0.0";
+const CLI_VERSION = "0.1.0";
 
 const USAGE = `Runba 插件开发 CLI ${CLI_VERSION}
 

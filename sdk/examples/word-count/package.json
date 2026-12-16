@@ -1,6 +1,6 @@
 {
   "name": "word-count",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "自包含脚本示例：统计字符并保存最近输入",
@@ -13,6 +13,6 @@
     "inspect": "runba inspect ."
   },
   "dependencies": {
-    "@runba/sdk": "^1.0.0"
+    "@runba/sdk": "^0.1.0"
   }
 }

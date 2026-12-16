@@ -175,9 +175,9 @@ run_success() {
 
 BIN_OK="$WORK/bin-ok"
 make_fixture_bin "$BIN_OK"
-DMG_NAME="Runba-1.0.0-macos-arm64.dmg"
+DMG_NAME="Runba-0.1.0-macos-arm64.dmg"
 SHA_NAME="$DMG_NAME.sha256"
-MANIFEST_NAME="Runba-1.0.0-macos-arm64.manifest.json"
+MANIFEST_NAME="Runba-0.1.0-macos-arm64.manifest.json"
 if [ ! -d "$ICON_SOURCE_DIR" ]; then
 	printf '[FAIL] 找不到只读图标源目录：%s\n' "$ICON_SOURCE_DIR" >&2
 	exit 2
@@ -194,46 +194,46 @@ done
 
 # 1. 参数数量/路径/版本/架构契约错误均返回 2，且不创建 OutDir。
 check_failure "无参数返回用法错误" 2 "需要 4 个参数" bash "$PACKAGE_SH"
-check_failure "3 个参数返回用法错误" 2 "需要 4 个参数" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-c2" 1.0.0
-check_failure "5 个参数返回用法错误" 2 "需要 4 个参数" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-c2" 1.0.0 arm64 extra
+check_failure "3 个参数返回用法错误" 2 "需要 4 个参数" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-c2" 0.1.0
+check_failure "5 个参数返回用法错误" 2 "需要 4 个参数" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-c2" 0.1.0 arm64 extra
 assert_out_clean "$WORK/out-c2" "参数错误不创建输出目录"
 
-check_failure "相对 BinDir 被拒绝" 2 "BinDir 必须是绝对路径" bash "$PACKAGE_SH" "relative/bin" "$WORK/out-c3" 1.0.0 arm64
-check_failure "相对 OutDir 被拒绝" 2 "OutDir 必须是绝对路径" bash "$PACKAGE_SH" "$BIN_OK" "relative/out" 1.0.0 arm64
-check_failure "根目录 OutDir 被拒绝" 2 "OutDir 不能是根目录" bash "$PACKAGE_SH" "$BIN_OK" "/" 1.0.0 arm64
+check_failure "相对 BinDir 被拒绝" 2 "BinDir 必须是绝对路径" bash "$PACKAGE_SH" "relative/bin" "$WORK/out-c3" 0.1.0 arm64
+check_failure "相对 OutDir 被拒绝" 2 "OutDir 必须是绝对路径" bash "$PACKAGE_SH" "$BIN_OK" "relative/out" 0.1.0 arm64
+check_failure "根目录 OutDir 被拒绝" 2 "OutDir 不能是根目录" bash "$PACKAGE_SH" "$BIN_OK" "/" 0.1.0 arm64
 assert_out_clean "$WORK/out-c3" "路径错误不创建输出目录"
 
 check_failure "版本 1.0 被拒绝" 2 "版本必须是纯数字 X.Y.Z" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-ver1" 1.0 arm64
-check_failure "带后缀版本被拒绝" 2 "版本必须是纯数字 X.Y.Z" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-ver2" 1.0.0-rc1 arm64
-check_failure "v 前缀版本被拒绝" 2 "版本必须是纯数字 X.Y.Z" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-ver3" v1.0.0 arm64
+check_failure "带后缀版本被拒绝" 2 "版本必须是纯数字 X.Y.Z" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-ver2" 0.1.0-rc1 arm64
+check_failure "v 前缀版本被拒绝" 2 "版本必须是纯数字 X.Y.Z" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-ver3" v0.1.0 arm64
 assert_out_clean "$WORK/out-ver1" "版本错误不创建输出目录"
 
-check_failure "amd64 架构名被拒绝" 2 "架构只接受 arm64 或 x64" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-arch1" 1.0.0 amd64
-check_failure "x86_64 接口名被拒绝" 2 "架构只接受 arm64 或 x64" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-arch2" 1.0.0 x86_64
-check_failure "arm64e 架构名被拒绝" 2 "架构只接受 arm64 或 x64" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-arch3" 1.0.0 arm64e
+check_failure "amd64 架构名被拒绝" 2 "架构只接受 arm64 或 x64" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-arch1" 0.1.0 amd64
+check_failure "x86_64 接口名被拒绝" 2 "架构只接受 arm64 或 x64" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-arch2" 0.1.0 x86_64
+check_failure "arm64e 架构名被拒绝" 2 "架构只接受 arm64 或 x64" bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-arch3" 0.1.0 arm64e
 assert_out_clean "$WORK/out-arch1" "架构错误不创建输出目录"
 
 # 2. 输入目录/二进制缺失、符号链接、不可执行均在 macOS 检查之前失败。
-check_failure "缺少 BinDir 被拒绝" 1 "BinDir 不存在或不是目录" bash "$PACKAGE_SH" "$WORK/no-such-bin" "$WORK/out-nobin" 1.0.0 arm64
+check_failure "缺少 BinDir 被拒绝" 1 "BinDir 不存在或不是目录" bash "$PACKAGE_SH" "$WORK/no-such-bin" "$WORK/out-nobin" 0.1.0 arm64
 assert_out_clean "$WORK/out-nobin" "缺少 BinDir 不创建输出目录"
 
 BIN_MISSING="$WORK/bin-missing"
 make_fixture_bin "$BIN_MISSING"
 rm -f "$BIN_MISSING/runba-script-worker"
-check_failure "缺少 runba-script-worker 被拒绝" 1 "缺少 Release 二进制" bash "$PACKAGE_SH" "$BIN_MISSING" "$WORK/out-missing" 1.0.0 arm64
+check_failure "缺少 runba-script-worker 被拒绝" 1 "缺少 Release 二进制" bash "$PACKAGE_SH" "$BIN_MISSING" "$WORK/out-missing" 0.1.0 arm64
 assert_out_clean "$WORK/out-missing" "缺少二进制不创建输出目录"
 
 BIN_SYMLINK="$WORK/bin-symlink"
 make_fixture_bin "$BIN_SYMLINK"
 rm -f "$BIN_SYMLINK/runba"
 ln -s "$BIN_OK/runba" "$BIN_SYMLINK/runba"
-check_failure "符号链接二进制被拒绝" 1 "输入二进制不能是符号链接" bash "$PACKAGE_SH" "$BIN_SYMLINK" "$WORK/out-link" 1.0.0 arm64
+check_failure "符号链接二进制被拒绝" 1 "输入二进制不能是符号链接" bash "$PACKAGE_SH" "$BIN_SYMLINK" "$WORK/out-link" 0.1.0 arm64
 assert_out_clean "$WORK/out-link" "符号链接不创建输出目录"
 
 BIN_NOEXEC="$WORK/bin-noexec"
 make_fixture_bin "$BIN_NOEXEC"
 chmod 0644 "$BIN_NOEXEC/runba-plugin-host"
-check_failure "不可执行二进制被拒绝" 1 "输入二进制不可执行" bash "$PACKAGE_SH" "$BIN_NOEXEC" "$WORK/out-noexec" 1.0.0 arm64
+check_failure "不可执行二进制被拒绝" 1 "输入二进制不可执行" bash "$PACKAGE_SH" "$BIN_NOEXEC" "$WORK/out-noexec" 0.1.0 arm64
 assert_out_clean "$WORK/out-noexec" "不可执行二进制不创建输出目录"
 
 # 2b. 图标源严格检查：缺少仓库只读图标源时拒绝，且不创建 OutDir。
@@ -242,26 +242,26 @@ mkdir -p "$NO_ICON_ROOT/packaging/macos"
 cp "$PACKAGE_SH" "$NO_ICON_ROOT/packaging/macos/package.sh"
 cp "$SCRIPT_DIR/../Info.plist.in" "$NO_ICON_ROOT/packaging/macos/Info.plist.in"
 check_failure "缺少只读图标源被拒绝" 1 "缺少图标源" \
-	bash "$NO_ICON_ROOT/packaging/macos/package.sh" "$BIN_OK" "$WORK/out-noicon" 1.0.0 arm64
+	bash "$NO_ICON_ROOT/packaging/macos/package.sh" "$BIN_OK" "$WORK/out-noicon" 0.1.0 arm64
 assert_out_clean "$WORK/out-noicon" "缺少图标源不创建输出目录"
 
 # 2c. 非预期目标预检：三个最终文件名位置若是目录/符号链接，在改动任何文件前拒绝。
 OUT_BAD_DIR="$WORK/out-bad-dir"
-mkdir -p "$OUT_BAD_DIR/Runba-1.0.0-macos-arm64.dmg"
+mkdir -p "$OUT_BAD_DIR/Runba-0.1.0-macos-arm64.dmg"
 printf 'unrelated-dir\n' > "$OUT_BAD_DIR/keep.txt"
 SNAP_BAD_DIR=$(dir_snapshot "$OUT_BAD_DIR")
 check_failure "OutDir 目标为目录时拒绝非预期目标" 1 "拒绝非预期目标" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_BAD_DIR" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_BAD_DIR" 0.1.0 arm64
 assert_snapshot_equal "$OUT_BAD_DIR" "$SNAP_BAD_DIR" "拒绝目录目标且未改动无关内容"
 
 OUT_BAD_LINK="$WORK/out-bad-link"
 mkdir -p "$OUT_BAD_LINK"
 printf 'symlink-sentinel\n' > "$WORK/link-target.txt"
-ln -s "$WORK/link-target.txt" "$OUT_BAD_LINK/Runba-1.0.0-macos-arm64.dmg.sha256"
+ln -s "$WORK/link-target.txt" "$OUT_BAD_LINK/Runba-0.1.0-macos-arm64.dmg.sha256"
 printf 'unrelated-link\n' > "$OUT_BAD_LINK/keep.txt"
 check_failure "OutDir 目标为符号链接时拒绝非预期目标" 1 "拒绝非预期目标" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_BAD_LINK" 1.0.0 arm64
-if [ -L "$OUT_BAD_LINK/Runba-1.0.0-macos-arm64.dmg.sha256" ] && [ "$(cat "$OUT_BAD_LINK/keep.txt")" = "unrelated-link" ] && [ "$(cat "$WORK/link-target.txt")" = "symlink-sentinel" ]; then
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_BAD_LINK" 0.1.0 arm64
+if [ -L "$OUT_BAD_LINK/Runba-0.1.0-macos-arm64.dmg.sha256" ] && [ "$(cat "$OUT_BAD_LINK/keep.txt")" = "unrelated-link" ] && [ "$(cat "$WORK/link-target.txt")" = "symlink-sentinel" ]; then
 	record_pass "拒绝符号链接目标且未改动链接/无关文件"
 else
 	CASE_OUT=""
@@ -271,20 +271,20 @@ fi
 
 # 3. 正式发行门禁配置不完整时统一 exit 2，绝不因为无密钥而降级为 local-test。
 check_failure "仅 RUNBA_MACOS_RELEASE=1 被拒绝" 2 "缺少 RUNBA_MACOS_SIGN_IDENTITY" \
-	env RUNBA_MACOS_RELEASE=1 bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal1" 1.0.0 arm64
+	env RUNBA_MACOS_RELEASE=1 bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal1" 0.1.0 arm64
 check_failure "Apple Development 身份被拒绝" 2 "必须包含 Developer ID Application" \
 	env RUNBA_MACOS_SIGN_IDENTITY="Apple Development: Test (TEAM123456)" RUNBA_MACOS_NOTARY_PROFILE="fake-profile" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal2" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal2" 0.1.0 arm64
 check_failure "有 Developer ID 身份但缺公证凭据被拒绝" 2 "缺少公证凭据" \
 	env RUNBA_MACOS_SIGN_IDENTITY="Developer ID Application: Fake Test (TEAM123456)" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal3" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal3" 0.1.0 arm64
 check_failure "有公证 profile 但缺签名身份被拒绝" 2 "缺少 RUNBA_MACOS_SIGN_IDENTITY" \
 	env RUNBA_MACOS_NOTARY_PROFILE="fake-profile" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal4" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal4" 0.1.0 arm64
 check_failure "公证 API 凭据缺少 issuer 被拒绝" 2 "RUNBA_MACOS_NOTARY_ISSUER_ID" \
 	env RUNBA_MACOS_SIGN_IDENTITY="Developer ID Application: Fake Test (TEAM123456)" \
 	RUNBA_MACOS_NOTARY_KEY_PATH="$WORK/not-read.p8" RUNBA_MACOS_NOTARY_KEY_ID="FAKEKEYID" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal5" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal5" 0.1.0 arm64
 if [ -e "$WORK/not-read.p8" ]; then
 	record_fail "缺失 API 密钥文件不应被创建或读取"
 else
@@ -294,22 +294,22 @@ check_failure "公证 profile 与 API 密钥混用被拒绝" 2 "只能二选一"
 	env RUNBA_MACOS_SIGN_IDENTITY="Developer ID Application: Fake Test (TEAM123456)" \
 	RUNBA_MACOS_NOTARY_PROFILE="fake-profile" RUNBA_MACOS_NOTARY_KEY_PATH="$WORK/not-read.p8" \
 	RUNBA_MACOS_NOTARY_KEY_ID="FAKEKEYID" RUNBA_MACOS_NOTARY_ISSUER_ID="FAKEISSUER" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal6" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal6" 0.1.0 arm64
 check_failure "相对 entitlements 路径被拒绝" 2 "RUNBA_MACOS_ENTITLEMENTS 必须是绝对路径" \
 	env RUNBA_MACOS_SIGN_IDENTITY="Developer ID Application: Fake Test (TEAM123456)" \
 	RUNBA_MACOS_NOTARY_PROFILE="fake-profile" RUNBA_MACOS_ENTITLEMENTS="relative.plist" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal7" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-formal7" 0.1.0 arm64
 assert_out_clean "$WORK/out-formal1" "正式配置错误不创建输出目录"
 
 # 4. 非 macOS 宿主（当前 Windows/WSL）必须拒绝生成伪 DMG，且不创建 OutDir。
 HOST_OS=$(uname -s 2>/dev/null || printf 'unknown')
 if [ "$HOST_OS" != "Darwin" ]; then
 	check_failure "非 Darwin 宿主拒绝打包" 1 "必须在 Darwin 实机构建" \
-		bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-nondarwin" 1.0.0 arm64
+		bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-nondarwin" 0.1.0 arm64
 	assert_out_clean "$WORK/out-nondarwin" "非 Darwin 不创建输出目录"
 else
 	check_failure "真实 Darwin 对占位二进制拒绝 lipo" 1 "无法读取 Mach-O 架构" \
-		bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-fakebin" 1.0.0 arm64
+		bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-fakebin" 0.1.0 arm64
 	assert_out_clean "$WORK/out-fakebin" "占位二进制不产出文件"
 fi
 
@@ -354,7 +354,7 @@ if [ "${1:-}" = "-extract" ]; then
 		CFBundleExecutable) printf 'runba\n' ;;
 		CFBundleIconFile) printf 'AppIcon\n' ;;
 		CFBundleIdentifier) printf 'dev.runba.app\n' ;;
-		CFBundleShortVersionString|CFBundleVersion) printf '%s\n' "${FAKE_PLIST_VERSION:-1.0.0}" ;;
+		CFBundleShortVersionString|CFBundleVersion) printf '%s\n' "${FAKE_PLIST_VERSION:-0.1.0}" ;;
 		LSMinimumSystemVersion) printf '11.0\n' ;;
 		LSUIElement|NSHighResolutionCapable) printf 'true\n' ;;
 		CFBundleDocumentTypes.0.CFBundleTypeRole) printf 'Viewer\n' ;;
@@ -549,33 +549,33 @@ chmod 0755 "$SHIMS"/*
 # 6. 桩环境负测：错架构、通用二进制、非系统动态依赖、公证 Invalid 与工具失败都不得产出正式文件。
 check_failure "桩环境：arm64 任务拒绝 x86_64 sidecar 架构" 1 "架构不匹配" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_LIPO_BAD_NAME=runba-script-worker FAKE_LIPO_BAD_ARCH=x86_64 \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-arch" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-arch" 0.1.0 arm64
 assert_out_clean "$WORK/out-stub-arch" "错架构不创建输出目录"
 
 check_failure "桩环境：拒绝通用二进制冒充单架构" 1 "架构不匹配" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH="arm64 x86_64" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-fat" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-fat" 0.1.0 arm64
 assert_out_clean "$WORK/out-stub-fat" "通用二进制不创建输出目录"
 
 check_failure "桩环境：拒绝 Homebrew 动态依赖" 1 "拒绝非系统动态依赖" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_OTOOL_BAD_DEP=/opt/homebrew/lib/libquickjs.dylib \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-dep" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-dep" 0.1.0 arm64
 assert_out_clean "$WORK/out-stub-dep" "坏依赖失败后清理暂存且不提升产物"
 
 check_failure "桩环境：拒绝 @rpath 动态依赖" 1 "拒绝非系统动态依赖" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_OTOOL_BAD_DEP=@rpath/libmissing.dylib \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-rpath" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-rpath" 0.1.0 arm64
 assert_out_clean "$WORK/out-stub-rpath" "@rpath 失败后清理暂存"
 
 OUT_NOTARY="$WORK/out-stub-notary"
 mkdir -p "$OUT_NOTARY"
-printf 'old-sentinel\n' > "$OUT_NOTARY/Runba-1.0.0-macos-arm64.dmg"
+printf 'old-sentinel\n' > "$OUT_NOTARY/Runba-0.1.0-macos-arm64.dmg"
 check_failure "桩环境：公证 status=Invalid 必须失败" 1 "公证未通过" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_NOTARY_STATUS="Invalid" \
 	RUNBA_MACOS_RELEASE=1 RUNBA_MACOS_SIGN_IDENTITY="Developer ID Application: Fake Test (TEAM123456)" \
 	RUNBA_MACOS_NOTARY_PROFILE="fake-profile" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_NOTARY" 1.0.0 arm64
-if [ "$(cat "$OUT_NOTARY/Runba-1.0.0-macos-arm64.dmg")" = "old-sentinel" ] && [ "$(find "$OUT_NOTARY" ! -path "$OUT_NOTARY" -print | wc -l | tr -d '[:space:]')" = "1" ]; then
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_NOTARY" 0.1.0 arm64
+if [ "$(cat "$OUT_NOTARY/Runba-0.1.0-macos-arm64.dmg")" = "old-sentinel" ] && [ "$(find "$OUT_NOTARY" ! -path "$OUT_NOTARY" -print | wc -l | tr -d '[:space:]')" = "1" ]; then
 	record_pass "公证失败不覆盖旧文件且不留下校验/清单/暂存目录"
 else
 	CASE_OUT=""
@@ -587,30 +587,30 @@ check_failure "桩环境：公证命令非零退出必须失败" 1 "公证提交
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_NOTARY_FAIL=1 \
 	RUNBA_MACOS_RELEASE=1 RUNBA_MACOS_SIGN_IDENTITY="Developer ID Application: Fake Test (TEAM456789)" \
 	RUNBA_MACOS_NOTARY_PROFILE="fake-profile" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-notary-fail" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-notary-fail" 0.1.0 arm64
 assert_out_clean "$WORK/out-stub-notary-fail" "公证失败后清理暂存"
 
 check_failure "桩环境：Gatekeeper spctl 拒绝必须失败且不产出正式文件" 1 "Gatekeeper 拒绝 Runba.app" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_SPCTL_FAIL=1 \
 	RUNBA_MACOS_RELEASE=1 RUNBA_MACOS_SIGN_IDENTITY="Developer ID Application: Fake Test (TEAM789012)" \
 	RUNBA_MACOS_NOTARY_PROFILE="fake-profile" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-spctl" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-stub-spctl" 0.1.0 arm64
 assert_out_clean "$WORK/out-stub-spctl" "Gatekeeper 拒绝后清理暂存且不提升产物"
 
 # 7. 图标派生与资源严格检查（仍为隔离桩工具，不代表真实 iconutil/sips 结果）。
 check_failure "桩环境：图标源像素尺寸不符被拒绝" 1 "图标源尺寸不符" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_SIPS_WRONG_DIM=1 \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-dim" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-dim" 0.1.0 arm64
 assert_out_clean "$WORK/out-icon-dim" "图标尺寸不符不创建输出目录"
 
 check_failure "桩环境：AppIcon.icns 文件头异常被拒绝" 1 "AppIcon.icns 文件头无效" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_ICONUTIL_BAD=1 \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-bad" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-bad" 0.1.0 arm64
 assert_out_clean "$WORK/out-icon-bad" "坏 icns 失败后清理暂存"
 
 check_failure "桩环境：Resources 额外文件被拒绝" 1 "应用包文件集合不符合最小布局" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_ICONUTIL_EXTRA=1 \
-	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-extra" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$WORK/out-icon-extra" 0.1.0 arm64
 assert_out_clean "$WORK/out-icon-extra" "Resources 额外文件失败后清理暂存"
 
 # 8. 成组发布：成功替换旧三件套并保留无关文件；每次产物均为桩文件，不是真实 DMG。
@@ -623,7 +623,7 @@ printf 'keep-root\n' > "$OUT_PUBLISH/keep.txt"
 printf 'keep-sub\n' > "$OUT_PUBLISH/sub/keep2.txt"
 if run_success "桩环境：成组发布成功" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_PUBLISH" 1.0.0 arm64; then
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_PUBLISH" 0.1.0 arm64; then
 	pub_ok=1
 	if [ "$(cat "$OUT_PUBLISH/$DMG_NAME")" = "fake-dmg" ] && [ "$(cat "$OUT_PUBLISH/keep.txt")" = "keep-root" ] && [ "$(cat "$OUT_PUBLISH/sub/keep2.txt")" = "keep-sub" ]; then :; else pub_ok=0; fi
 	if grep -Fq '"mode": "local-test"' "$OUT_PUBLISH/$MANIFEST_NAME" && grep -Fq '"formalRelease": false' "$OUT_PUBLISH/$MANIFEST_NAME"; then :; else pub_ok=0; fi
@@ -655,7 +655,7 @@ SNAP_RB_SHA=$(dir_snapshot "$OUT_RB_SHA")
 check_failure "桩环境：发布到校验文件时注入失败并恢复旧版" 1 "写入最终产物失败" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_MV_FAIL_BASENAME="$SHA_NAME" \
 	FAKE_MV_OUT_DIR="$OUT_RB_SHA" FAKE_MV_MARKER="$WORK/mv-rb-sha.marker" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_SHA" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_SHA" 0.1.0 arm64
 if grep -Fq "已恢复旧版产物组" "$WORK/stderr-$CASE_NO"; then
 	record_pass "中途失败输出回滚完成日志"
 else
@@ -671,7 +671,7 @@ SNAP_RB_MANIFEST=$(dir_snapshot "$OUT_RB_MANIFEST")
 check_failure "桩环境：发布到清单时注入失败并恢复旧版" 1 "写入最终产物失败" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_MV_FAIL_BASENAME="$MANIFEST_NAME" \
 	FAKE_MV_OUT_DIR="$OUT_RB_MANIFEST" FAKE_MV_MARKER="$WORK/mv-rb-manifest.marker" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_MANIFEST" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_MANIFEST" 0.1.0 arm64
 assert_snapshot_equal "$OUT_RB_MANIFEST" "$SNAP_RB_MANIFEST" "清单注入失败后旧版与无关文件完全恢复"
 
 OUT_RB_NEW="$WORK/out-rollback-new"
@@ -681,7 +681,7 @@ SNAP_RB_NEW=$(dir_snapshot "$OUT_RB_NEW")
 check_failure "桩环境：无旧产物时注入失败清理半成品" 1 "写入最终产物失败" \
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 FAKE_MV_FAIL_BASENAME="$SHA_NAME" \
 	FAKE_MV_OUT_DIR="$OUT_RB_NEW" FAKE_MV_MARKER="$WORK/mv-rb-new.marker" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_NEW" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_RB_NEW" 0.1.0 arm64
 assert_snapshot_equal "$OUT_RB_NEW" "$SNAP_RB_NEW" "无旧版回滚清除已提升半成品并保留无关文件"
 
 # 9b. 信号时序窗口：在备份 mv 已完成后、内存记账前注入 TERM；不依赖列表也须恢复旧版。
@@ -692,7 +692,7 @@ check_failure "桩环境：备份 mv 完成瞬间收到 TERM 恢复旧版" 143 "
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 \
 	FAKE_MV_SIGNAL=TERM FAKE_MV_SIGNAL_PHASE=backup FAKE_MV_SIGNAL_BASENAME="$DMG_NAME" \
 	FAKE_MV_SIGNAL_MARKER="$WORK/mv-sig-backup.marker" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_BACKUP" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_BACKUP" 0.1.0 arm64
 assert_snapshot_equal "$OUT_SIG_BACKUP" "$SNAP_SIG_BACKUP" "备份信号窗口恢复旧版与无关文件并清理暂存"
 
 OUT_SIG_INSTALL="$WORK/out-signal-install"
@@ -702,7 +702,7 @@ check_failure "桩环境：提升 mv 完成瞬间收到 TERM 恢复旧版" 143 "
 	env PATH="$SHIMS:$PATH" FAKE_LIPO_ARCH=arm64 \
 	FAKE_MV_SIGNAL=TERM FAKE_MV_SIGNAL_PHASE=install FAKE_MV_SIGNAL_BASENAME="$DMG_NAME" \
 	FAKE_MV_OUT_DIR="$OUT_SIG_INSTALL" FAKE_MV_SIGNAL_MARKER="$WORK/mv-sig-install.marker" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_INSTALL" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_INSTALL" 0.1.0 arm64
 assert_snapshot_equal "$OUT_SIG_INSTALL" "$SNAP_SIG_INSTALL" "提升信号窗口移除新文件并恢复旧版与无关文件"
 
 OUT_SIG_RECOVERY="$WORK/out-signal-recovery"
@@ -714,7 +714,7 @@ check_failure "桩环境：恢复期间再次收到 TERM 不中断回滚" 143 "�
 	FAKE_MV_SIGNAL_MARKER="$WORK/mv-sig-recovery.marker" \
 	FAKE_MV_SECOND_SIGNAL=TERM FAKE_MV_SECOND_SIGNAL_MARKER="$WORK/mv-sig-recovery-second.marker" \
 	FAKE_MV_OUT_DIR="$OUT_SIG_RECOVERY" \
-	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_RECOVERY" 1.0.0 arm64
+	bash "$PACKAGE_SH" "$BIN_OK" "$OUT_SIG_RECOVERY" 0.1.0 arm64
 assert_snapshot_equal "$OUT_SIG_RECOVERY" "$SNAP_SIG_RECOVERY" "恢复期二次信号未打断回滚且旧版与无关文件完整"
 if [ -e "$WORK/mv-sig-recovery-second.marker" ]; then
 	record_pass "恢复期二次 TERM 已实际注入"

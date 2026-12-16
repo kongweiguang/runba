@@ -1,6 +1,6 @@
 {
   "name": "note-panel",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "NSH 与 @runba/ui 示例：保存并复制便签",
@@ -13,7 +13,7 @@
     "inspect": "runba inspect ."
   },
   "dependencies": {
-    "@runba/sdk": "^1.0.0",
-    "@runba/ui": "^1.0.0"
+    "@runba/sdk": "^0.1.0",
+    "@runba/ui": "^0.1.0"
   }
 }

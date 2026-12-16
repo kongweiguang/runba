@@ -336,7 +336,7 @@ pub fn nsh_manifest(
         "license": "MIT",
         "icon": "icon.png",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "nsh",
         "entry": "dist/view.js",
@@ -429,7 +429,7 @@ pub fn catalog_version(
     let mut value = serde_json::json!({
         "version": version,
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "nsh",
         "download": {

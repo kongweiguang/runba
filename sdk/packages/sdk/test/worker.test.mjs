@@ -219,7 +219,7 @@ test(
             } else if (message.method === "storage.set") {
               result = {};
             } else if (message.method === "app.info") {
-              result = { version: "1.0.0", platform: "windows" };
+              result = { version: "0.1.0", platform: "windows" };
             } else if (message.method === "storage.delete") {
               status = "error";
               error = { code: "not-found", message: "missing key", retryable: false };
@@ -275,7 +275,7 @@ test(
       const payload = JSON.parse(success.output.text);
       assert.equal(payload.input, "hello");
       assert.equal(payload.stored, "prior");
-      assert.equal(payload.version, "1.0.0");
+      assert.equal(payload.version, "0.1.0");
       assert.equal(payload.roundtrip, "aGVsbG8=");
       assert.deepEqual(payload.globals, [
         "undefined",

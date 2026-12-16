@@ -55,7 +55,7 @@ const demoItems: DemoItem[] = [
 const gridItems = ["计算稿纸", "编码小助手", "随机密码", "JSON 编辑器", "二维码工具", "剪贴板历史"];
 
 const tableRows = [
-  { id: "r1", name: "JSON 编辑器", runtime: "nsh", version: "1.0.0", status: "已启用" },
+  { id: "r1", name: "JSON 编辑器", runtime: "nsh", version: "0.1.0", status: "已启用" },
   { id: "r2", name: "计算稿纸", runtime: "script", version: "1.2.0", status: "已启用" },
   { id: "r3", name: "剪贴板历史", runtime: "nsh", version: "0.9.1", status: "未授权" },
 ];
@@ -97,7 +97,7 @@ function App() {
   return (
     <Page
       title="Runba UI 组件库"
-      subtitle="@runba/ui v1.0.0 · 真实 NSH 0.9 TSX 组件画廊"
+      subtitle="@runba/ui v0.1.0 · 真实 NSH 0.9 TSX 组件画廊"
       eyebrow="P14u 公开 UI SDK"
       status={status()}
       headerActions={<Badge label="NSH 0.9" tone="primary" />}

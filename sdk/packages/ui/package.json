@@ -1,6 +1,6 @@
 {
   "name": "@runba/ui",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Runba 插件公开 UI 组件库（真实 NSH 0.9 TSX 组件，无 DOM 与占位实现）",
   "type": "module",
   "main": "./src/index.tsx",

@@ -15,7 +15,7 @@ import {
   scaffoldProject,
 } from "./scaffold.js";
 
-const VERSION = "1.0.0";
+const VERSION = "0.1.0";
 const HELP = `create-runba-plugin ${VERSION}
 
 用法：

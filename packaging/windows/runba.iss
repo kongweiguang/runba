@@ -6,10 +6,10 @@
 ; - 所有路径/锁/VCRUNTIME 预检都在安装前完成；打包阶段由测试模式独占故障注入验证中途失败回滚。
 
 #ifndef Version
-  #define Version "1.0.0"
+  #define Version "0.1.0"
 #endif
 #ifndef VersionNumeric
-  #define VersionNumeric "1.0.0.0"
+  #define VersionNumeric "0.1.0.0"
 #endif
 #ifndef Arch
   #define Arch "x64"

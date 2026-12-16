@@ -380,7 +380,7 @@ fn nsh_package_with_commands(plugin_id: &str, version: &str, permissions: &[&str
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "nsh",
         "entry": "dist/main.js",
@@ -425,7 +425,7 @@ fn action_package_with_text(plugin_id: &str, version: &str, text: &str) -> Vec<u
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "action",
         "commands": [{
@@ -713,7 +713,7 @@ globalThis.runbaMain = async function (request) {
         .expect("执行综合脚本");
     let out = outcome_json(&outcome, "综合脚本");
 
-    assert_eq!(out["app"]["version"], json!("1.0.0"));
+    assert_eq!(out["app"]["version"], json!("0.1.0"));
     assert!(out["app"]["platform"].is_string());
     assert_eq!(out["ctxText"], json!("frozen-input"));
     assert_eq!(out["dark"], json!(false));
@@ -1795,7 +1795,7 @@ fn declared_actions_use_injected_backends_only() {
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "action",
         "commands": [{

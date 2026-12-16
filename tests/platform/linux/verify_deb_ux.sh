@@ -28,7 +28,7 @@ export HOME="$WORK/home" TMPDIR="$WORK/tmp" XDG_RUNTIME_DIR="$WORK/runtime" XDG_
   XDG_DATA_HOME="$WORK/data" XDG_CACHE_HOME="$WORK/cache" XDG_STATE_HOME="$WORK/state" XDG_DATA_DIRS="$WORK/share"
 CHECKS_FILE="$WORK/checks.tsv"
 : >"$CHECKS_FILE"
-parse_and_check "$candidate/deb" 1.0.0 x64 "$candidate/bin"
+parse_and_check "$candidate/deb" 0.1.0 x64 "$candidate/bin"
 name="${DEB_FILE##*/}"
 [ "$(find "$DIST_DIR" -mindepth 1 -maxdepth 1 | wc -l)" -eq 3 ]
 [ -f "$DEB_FILE" ] && [ ! -L "$DEB_FILE" ] || exit 1

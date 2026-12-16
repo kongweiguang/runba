@@ -17,9 +17,9 @@ runba check
 runba test
 runba dev --command summarize --input "Runba 文本 示例"
 runba pack
-runba inspect dist/example.runba.word-count-1.0.0.runba
+runba inspect dist/example.runba.word-count-0.1.0.runba
 # 隔离安装试验（需先构建真实 runba-plugin-host；只写系统临时根）
-runba install dist/example.runba.word-count-1.0.0.runba --isolated-root $env:TEMP\runba-trial --yes
+runba install dist/example.runba.word-count-0.1.0.runba --isolated-root $env:TEMP\runba-trial --yes
 ```
 
 隔离安装不会进入桌面插件中心或正式数据目录；正式使用请在插件中心“本地导入”该包。

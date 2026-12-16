@@ -1,6 +1,6 @@
 {
   "name": "create-runba-plugin",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "npm create runba-plugin：离线脚手架，生成 action、script 或 nsh 三类 Runba 插件项目",
   "type": "module",
   "main": "./dist/index.js",

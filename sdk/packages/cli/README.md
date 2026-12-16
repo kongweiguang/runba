@@ -1,6 +1,6 @@
 <!-- @author kongweiguang -->
 
-# `@runba/cli` 1.0.0
+# `@runba/cli` 0.1.0
 
 Runba 插件开发命令行：在离线本机完成三类插件的目录开发、热重载、权限模拟、契约检查、测试、打包、静态检查和隔离安装试验。
 
@@ -170,9 +170,9 @@ runba check --json
 runba test
 runba dev --command count --input "你好 Runba"
 runba pack
-runba inspect dist/dev.runba.runba-tmp-demo-1.0.0.runba
+runba inspect dist/dev.runba.runba-tmp-demo-0.1.0.runba
 # 默认定位当前仓库 target/debug|release 的真实 runba-plugin-host，只写临时隔离根
-runba install dist/dev.runba.runba-tmp-demo-1.0.0.runba --isolated-root $env:TEMP\runba-trial --yes
+runba install dist/dev.runba.runba-tmp-demo-0.1.0.runba --isolated-root $env:TEMP\runba-trial --yes
 ```
 
 需要正式使用时，改在桌面 Runba 插件中心“本地导入”该 `.runba`，不要把隔离安装结果当作正式安装。

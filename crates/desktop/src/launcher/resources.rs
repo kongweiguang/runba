@@ -1987,7 +1987,7 @@ mod tests {
             "author": "Runba Test",
             "license": "MIT",
             "apiVersion": 1,
-            "minHostVersion": "1.0.0",
+            "minHostVersion": "0.1.0",
             "platforms": ["windows", "macos", "linux"],
             "runtime": "nsh",
             "entry": "dist/main.js",

@@ -161,7 +161,7 @@ try {
     throw new Error(`离线安装 tarball 后未找到 runba bin：${installedBin}`);
   }
   const version = run(process.execPath, [cli, "--version"]);
-  if (!/runba 1\.0\.0/u.test(version.stdout)) {
+  if (!/runba 0\.1\.0/u.test(version.stdout)) {
     throw new Error(`打包后 CLI 版本异常：${version.stdout}`);
   }
   const packedEnv = {

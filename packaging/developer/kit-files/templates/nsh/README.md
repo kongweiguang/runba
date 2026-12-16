@@ -25,7 +25,7 @@ runba check
 runba test
 runba dev --command panel --once   # 重新构建 NSH JS；视图渲染由宿主面板完成
 runba pack
-runba inspect dist/__PLUGIN_ID__-1.0.0.runba
+runba inspect dist/__PLUGIN_ID__-0.1.0.runba
 ```
 
 `runba dev` 对 `view` 命令只验证真实 `nsh build` 产物与热重载，不在终端假装渲染界面；真实界面、焦点、中文输入法与剪贴板写入需在宿主 NSH 面板验收。`runba install` 的隔离安装试验需要外部真实 `runba-plugin-host`；正式使用请在桌面 Runba 插件中心“本地导入”生成的 `.runba`。

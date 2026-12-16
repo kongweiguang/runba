@@ -1,7 +1,7 @@
 <!-- @author kongweiguang -->
 # @runba/ui
 
-Runba 插件公开 UI 组件库，版本 **1.0.0**。面向 **NSH 0.9.0 TSX 运行时**，使用真实 `View` / `Text` / `List` / `Image` 与 `nsh/base` 行为组件实现，不使用 DOM、HTML、WebView 或占位假控件。
+Runba 插件公开 UI 组件库，版本 **0.1.0**。面向 **NSH 0.9.0 TSX 运行时**，使用真实 `View` / `Text` / `List` / `Image` 与 `nsh/base` 行为组件实现，不使用 DOM、HTML、WebView 或占位假控件。
 
 - 运行时代码只依赖 NSH 提供的 `nsh` 与 `nsh/base` 模块，不引入第三方 npm 依赖。
 - 源码以 TSX 形式发布，直接由插件的 `nsh build` 编译；同时 `npm run build` 生成 `dist/*.d.ts` 供 TypeScript 检查。

@@ -53,7 +53,7 @@ runba check . --json          # 契约校验 + 内存/临时构建探测，不�
 runba test . --json           # 构建 + 契约冒烟 + test/**/*.test.mjs
 runba dev . --command count --input "你好 Runba" --once --json
 runba pack . --json           # 白名单 ZIP，输出 dist/<id>-<version>.runba
-runba inspect dist/dev.example.my-plugin-1.0.0.runba --json
+runba inspect dist/dev.example.my-plugin-0.1.0.runba --json
 ```
 
 - 模板命令 ID：`action` 为 `copy`/`open`，`script` 为 `count`，`nsh` 为 `panel`。
@@ -64,7 +64,7 @@ runba inspect dist/dev.example.my-plugin-1.0.0.runba --json
 ### 3. 隔离安装试验与正式安装边界
 
 ```powershell
-runba install dist/dev.example.my-plugin-1.0.0.runba --isolated-root "$env:TEMP\runba-trial" --yes --json
+runba install dist/dev.example.my-plugin-0.1.0.runba --isolated-root "$env:TEMP\runba-trial" --yes --json
 ```
 
 该命令只通过真实 `runba-plugin-host` 写入系统临时隔离根；套件不包含宿主桥，缺失时返回 `host-bridge-unavailable`。正式使用请在桌面 Runba **插件中心**“本地导入”`.runba` 或从市场安装；CLI 隔离安装不会出现在插件中心或真实启动器中。

@@ -144,7 +144,7 @@ namespace RunbaP25wx
 
 $script:AppDirSource = if ($AppDir -eq '') { Join-Path $script:RepoRoot 'target\debug' } else { [System.IO.Path]::GetFullPath($AppDir) }
 $script:MarketZipPath = if ($TestMarketZip -eq '') {
-    Join-Path $script:RepoRoot 'dist\developer\runba-offline-test-market-1.0.0.zip'
+    Join-Path $script:RepoRoot 'dist\developer\runba-offline-test-market-0.1.0.zip'
 } else {
     [System.IO.Path]::GetFullPath($TestMarketZip)
 }

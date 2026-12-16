@@ -89,7 +89,7 @@ impl PackageLimits {
 /// 管理器配置：宿主版本、平台、官方保留 ID 与包限额。
 ///
 /// 平台与宿主版本显式配置而不是在每次预检时读取全局状态，便于测试跨平台规则和
-/// 宿主升级流程；默认值从当前编译目标与 Runba 1.0.0 出发。
+/// 宿主升级流程；默认值取当前编译目标和工作区版本。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerConfig {
     pub host_version: String,
@@ -100,10 +100,10 @@ pub struct ManagerConfig {
 }
 
 impl Default for ManagerConfig {
-    /// 按当前操作系统与 1.0.0 宿主版本生成默认配置，并预置六款官方插件 ID。
+    /// 与同批构建的桌面宿主共享版本，避免独立插件桥对最低宿主版本作出不同判断。
     fn default() -> Self {
         Self {
-            host_version: "1.0.0".to_owned(),
+            host_version: env!("CARGO_PKG_VERSION").to_owned(),
             host_platform: current_platform(),
             official_publisher_id: DEFAULT_OFFICIAL_PUBLISHER_ID.to_owned(),
             official_plugin_ids: DEFAULT_OFFICIAL_PLUGIN_IDS

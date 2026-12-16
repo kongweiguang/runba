@@ -1,8 +1,8 @@
 <!-- @author kongweiguang -->
 
-# Runba 开发者离线套件 1.0.0
+# Runba 开发者离线套件 0.1.0
 
-本套件对应 Runba 1.0、插件协议与 API **v1**，解包即可离线使用；不依赖 Runba 源码仓库、npm 公网或本机已有项目。只包含已构建的分发产物、三类模板、示例、开发 Skill 与简明文档，不包含用户配置、私钥、缓存、`node_modules`、Rust `target` 或正式宿主安装包。
+本套件对应 Runba 0.1.0、插件协议与 API **v1**，解包即可离线使用；不依赖 Runba 源码仓库、npm 公网或本机已有项目。只包含已构建的分发产物、三类模板、示例、开发 Skill 与简明文档，不包含用户配置、私钥、缓存、`node_modules`、Rust `target` 或正式宿主安装包。
 
 ## 环境要求
 
@@ -19,11 +19,11 @@
 ├─ bin/                               runba / create-runba-plugin 启动脚本（.cmd 供 Windows，无后缀脚本供 Unix）
 ├─ docs/protocol-v1.md                协议 v1 简明参考；完整结构以 sdk/schema 与 sdk/data 为准
 ├─ kit.json                           套件与包版本清单
-├─ sdk/                               @runba/contracts 1.0.0 分发产物（dist、schema、data）
-│  ├─ packages/sdk/                   @runba/sdk 1.0.0（dist、README）
-│  ├─ packages/ui/                    @runba/ui 1.0.0（src TSX、类型声明、theme.json、README）
-│  ├─ packages/cli/                   @runba/cli 1.0.0（dist、README）
-│  ├─ packages/create-runba-plugin/   create-runba-plugin 1.0.0（dist、内置模板副本、README）
+├─ sdk/                               @runba/contracts 0.1.0 分发产物（dist、schema、data）
+│  ├─ packages/sdk/                   @runba/sdk 0.1.0（dist、README）
+│  ├─ packages/ui/                    @runba/ui 0.1.0（src TSX、类型声明、theme.json、README）
+│  ├─ packages/cli/                   @runba/cli 0.1.0（dist、README）
+│  ├─ packages/create-runba-plugin/   create-runba-plugin 0.1.0（dist、内置模板副本、README）
 │  ├─ templates/{action,script,nsh}/  三类最小模板源
 │  ├─ examples/                       quick-links（action）、word-count（script）、note-panel（nsh）
 │  └─ skills/runba-plugin-development/ 面向 Agent 的开发 Skill
@@ -50,7 +50,7 @@ runba check . --json
 runba test .
 runba dev --command count --input "你好 Runba" --once
 runba pack .
-runba inspect dist/dev.example.demo-1.0.0.runba --json
+runba inspect dist/dev.example.demo-0.1.0.runba --json
 ```
 
 不修改 `PATH` 时可直接调用套件启动器：
@@ -102,7 +102,7 @@ runba install <包或目录> [--json] [--isolated-root <临时目录>] [--host-b
 离线六包与对应的**测试签名市场快照**单独打包交付，不在本开发套件内，也不会自动安装到用户环境。该快照仅用于离线联调、验签与宿主/插件测试：
 
 - 使用公开测试密钥签名，目录下载地址为保留测试域 `https://cdn.runba.test/...`；
-- 包含六款官方插件 1.0.0 的原始 `.runba` 字节（未改动、未重打包），清单摘要、版本、权限与目录一致；按 P24k 隔离快照约定放在 `artifacts/`，签名目录的 `/packages/<文件名>` 由宿主映射到该目录；
+- 包含六款官方插件 的原始 `.runba` 字节（未改动、未重打包），清单摘要、版本、权限与目录一致；按 P24k 隔离快照约定放在 `artifacts/`，签名目录的 `/packages/<文件名>` 由宿主映射到该目录；
 - 不是正式市场快照，不包含正式私钥，不得作为正式来源发布或预装。
 
 ## 精简范围与边界

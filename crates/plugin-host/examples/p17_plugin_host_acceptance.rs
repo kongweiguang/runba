@@ -31,7 +31,7 @@ use serde_json::{Map, Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const EXPECTED_HOST_VERSION: &str = "1.0.0";
+const EXPECTED_HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LOCAL_SCRIPT_INSTANCE: &str = "11111111-1111-4111-8111-111111111111";
 #[cfg(feature = "p17-market")]
 const MARKET_SCRIPT_INSTANCE: &str = "22222222-2222-4222-8222-222222222222";
@@ -889,9 +889,9 @@ fn build_template_artifact(
     state.ensure(
         &format!("template_manifest_{key}"),
         manifest["id"] == json!(id)
-            && manifest["version"] == json!("1.0.0")
+            && manifest["version"] == json!("0.1.0")
             && manifest["runtime"] == json!(template),
-        format!("manifest id={id} version=1.0.0 runtime={template}"),
+        format!("manifest id={id} version=0.1.0 runtime={template}"),
         format!("模板清单与预期不一致：{manifest}"),
     )?;
     run_cli_check_and_pack(ctx, state, key, template, &project_dir, run_tests)
@@ -1666,7 +1666,7 @@ fn run_local_engine_phase(
         update_report
             .existing
             .as_ref()
-            .is_some_and(|item| item.version == "1.0.0")
+            .is_some_and(|item| item.version == "0.1.0")
             && update_report.source.kind == SourceKind::Local,
         format!(
             "existing={:?} source={}",
@@ -1687,7 +1687,7 @@ fn run_local_engine_phase(
         &update_receipt,
         &script_v2.id,
         "1.1.0",
-        Some("1.0.0"),
+        Some("0.1.0"),
         "local_update",
     )?;
     let new_epoch = engine
@@ -2474,7 +2474,7 @@ mod market {
         Ok(json!({
             "version": artifact.version,
             "apiVersion": 1,
-            "minHostVersion": "1.0.0",
+            "minHostVersion": "0.1.0",
             "platforms": ["windows", "macos", "linux"],
             "runtime": artifact.runtime,
             "download": {
@@ -2958,7 +2958,7 @@ mod market {
             update_report
                 .existing
                 .as_ref()
-                .is_some_and(|item| item.version == "1.0.0")
+                .is_some_and(|item| item.version == "0.1.0")
                 && update_report.source.kind == SourceKind::Market
                 && update_report.source.catalog_sequence == Some(2),
             format!(
@@ -2981,7 +2981,7 @@ mod market {
             "market_update_receipt",
             update_receipt.plugin_id == script_v2.id
                 && update_receipt.version == "1.1.0"
-                && update_receipt.previous_version.as_deref() == Some("1.0.0")
+                && update_receipt.previous_version.as_deref() == Some("0.1.0")
                 && update_receipt.state == PluginState::Active
                 && update_receipt.health_checked
                 && update_receipt.source.kind == SourceKind::Market

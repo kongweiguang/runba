@@ -20,7 +20,7 @@ PLUGIN_REPO="${P23_PLUGIN_REPO:-$REPO/../runba-plugins}"
 CALCULATOR_PLUGIN_JSON="$PLUGIN_REPO/plugins/calculator/plugin.json"
 CALCULATOR_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$CALCULATOR_PLUGIN_JSON")"
 CALCULATOR_PACKAGE="$PLUGIN_REPO/dist/artifacts/runba.calculator-$CALCULATOR_VERSION.runba"
-OFFICIAL_MARKET_ZIP="${P25_MARKET_ZIP:-$REPO/dist/developer/runba-offline-test-market-1.0.0.zip}"
+OFFICIAL_MARKET_ZIP="${P25_MARKET_ZIP:-$REPO/dist/developer/runba-offline-test-market-0.1.0.zip}"
 CLI_JS="$REPO/sdk/packages/cli/dist/cli.js"
 NODE_BIN="node"
 if [ -x /root/.nvm/versions/node/v24.18.0/bin/node ]; then
@@ -628,12 +628,12 @@ manifest = {
     "schemaVersion": 1,
     "id": plugin_id,
     "name": plugin_name,
-    "version": "1.0.0",
+    "version": "0.1.0",
     "description": "P25l5 Linux 真实打开请求验收",
     "author": "Runba Test",
     "license": "MIT",
     "apiVersion": 1,
-    "minHostVersion": "1.0.0",
+    "minHostVersion": "0.1.0",
     "platforms": ["windows", "macos", "linux"],
     "runtime": "script",
     "entry": "dist/main.js",

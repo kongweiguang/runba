@@ -1970,7 +1970,7 @@ mod tests {
         assert!(parse_desktop_version("[package]\nversion = \"1.2.3-rc1\"\n").is_err());
         assert!(parse_desktop_version("[package]\nversion = \"01.2.3\"\n").is_err());
         assert!(parse_desktop_version("[package]\nversion = \"1.2.65536\"\n").is_err());
-        assert!(parse_desktop_version("[dependencies]\nversion = \"1.0.0\"\n").is_err());
+        assert!(parse_desktop_version("[dependencies]\nversion = \"0.1.0\"\n").is_err());
     }
 
     /// 合成最小 PE/ELF/Mach-O 头，覆盖正向与错架构/通用二进制拒绝分支。
@@ -2089,17 +2089,17 @@ mod tests {
             platform: Platform::Linux,
             arch: Arch::X64,
         };
-        let mut good_probe = |_path: &Path| Ok("runba 1.0.0".to_owned());
-        validate_three_binaries(target, &bin_dir, "1.0.0", &mut good_probe).unwrap();
+        let mut good_probe = |_path: &Path| Ok("runba 0.1.0".to_owned());
+        validate_three_binaries(target, &bin_dir, "0.1.0", &mut good_probe).unwrap();
         let mut wrong_probe = |_path: &Path| Ok("runba 0.9.0".to_owned());
         assert!(
-            validate_three_binaries(target, &bin_dir, "1.0.0", &mut wrong_probe)
+            validate_three_binaries(target, &bin_dir, "0.1.0", &mut wrong_probe)
                 .unwrap_err()
                 .contains("版本不匹配")
         );
         fs::remove_file(bin_dir.join("runba-script-worker")).unwrap();
-        let mut good_probe = |_path: &Path| Ok("runba 1.0.0".to_owned());
-        assert!(validate_three_binaries(target, &bin_dir, "1.0.0", &mut good_probe).is_err());
+        let mut good_probe = |_path: &Path| Ok("runba 0.1.0".to_owned());
+        assert!(validate_three_binaries(target, &bin_dir, "0.1.0", &mut good_probe).is_err());
     }
 
     /// 构建与平台打包步骤必须精确匹配三包、--locked/--release、固定 target 与发行接口 v1 参数。
@@ -2140,7 +2140,7 @@ mod tests {
             target,
             &bin_dir,
             &out_linux,
-            "1.0.0",
+            "0.1.0",
             PackageMode::LocalTest,
         );
         assert_eq!(linux.program, "bash");
@@ -2152,7 +2152,7 @@ mod tests {
                     .into_owned(),
                 bin_dir.to_string_lossy().into_owned(),
                 out_linux.to_string_lossy().into_owned(),
-                "1.0.0".to_owned(),
+                "0.1.0".to_owned(),
                 "x64".to_owned()
             ]
         );
@@ -2166,7 +2166,7 @@ mod tests {
             },
             &bin_dir,
             &out_windows,
-            "1.0.0",
+            "0.1.0",
             PackageMode::LocalTest,
         );
         assert_eq!(windows.program, "pwsh");
@@ -2183,7 +2183,7 @@ mod tests {
                 "-OutDir".to_owned(),
                 out_windows.to_string_lossy().into_owned(),
                 "-Version".to_owned(),
-                "1.0.0".to_owned(),
+                "0.1.0".to_owned(),
                 "-Arch".to_owned(),
                 "arm64".to_owned()
             ]
@@ -2198,7 +2198,7 @@ mod tests {
             },
             &bin_dir,
             &out_macos,
-            "1.0.0",
+            "0.1.0",
             PackageMode::LocalTest,
         );
         assert_eq!(macos.program, "bash");
@@ -2210,7 +2210,7 @@ mod tests {
                     .into_owned(),
                 bin_dir.to_string_lossy().into_owned(),
                 out_macos.to_string_lossy().into_owned(),
-                "1.0.0".to_owned(),
+                "0.1.0".to_owned(),
                 "x64".to_owned()
             ]
         );
@@ -2220,7 +2220,7 @@ mod tests {
             target,
             &bin_dir,
             &out_linux,
-            "1.0.0",
+            "0.1.0",
             PackageMode::FormalRelease,
         );
         assert_eq!(
@@ -2235,7 +2235,7 @@ mod tests {
             },
             &bin_dir,
             &out_windows,
-            "1.0.0",
+            "0.1.0",
             PackageMode::FormalRelease,
         );
         assert_eq!(

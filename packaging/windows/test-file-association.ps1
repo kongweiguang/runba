@@ -190,7 +190,7 @@ try {
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
-            foreach ($a in @('/Q', '/DVersion=1.0.0', '/DVersionNumeric=1.0.0.0', '/DArch=x64', "/DSourceDir=$(Join-Path $root 'target\release')", "/DOutputDir=$tempOut", '/DOutputBaseFilename=association-probe', $IssPath)) {
+            foreach ($a in @('/Q', '/DVersion=0.1.0', '/DVersionNumeric=0.1.0.0', '/DArch=x64', "/DSourceDir=$(Join-Path $root 'target\release')", "/DOutputDir=$tempOut", '/DOutputBaseFilename=association-probe', $IssPath)) {
                 $psi.ArgumentList.Add($a)
             }
             $p = [System.Diagnostics.Process]::Start($psi)

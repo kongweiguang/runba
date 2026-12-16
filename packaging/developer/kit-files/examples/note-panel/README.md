@@ -13,7 +13,7 @@ runba check
 runba test
 runba dev --command panel --once
 runba pack
-runba inspect dist/example.runba.note-panel-1.0.0.runba
+runba inspect dist/example.runba.note-panel-0.1.0.runba
 ```
 
 `runba dev` 会重新构建 NSH JS 并提示视图渲染由宿主 NSH 面板完成；终端不会伪造界面。隔离安装试验需外部真实 `runba-plugin-host`，正式使用请在桌面插件中心本地导入。

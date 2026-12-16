@@ -1023,7 +1023,7 @@ mod tests {
               "author": "Example",
               "license": "MIT",
               "apiVersion": 1,
-              "minHostVersion": "1.0.0",
+              "minHostVersion": "0.1.0",
               "platforms": ["windows", "macos", "linux"],
               "runtime": "script",
               "entry": "dist/main.js",

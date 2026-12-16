@@ -28,9 +28,9 @@ runba check
 runba test
 runba dev --command copy
 runba pack
-runba inspect dist/__PLUGIN_ID__-1.0.0.runba
+runba inspect dist/__PLUGIN_ID__-0.1.0.runba
 # 隔离安装试验（先在主仓构建真实 runba-plugin-host；只写系统临时根）
-runba install dist/__PLUGIN_ID__-1.0.0.runba --isolated-root $env:TEMP\runba-trial --yes
+runba install dist/__PLUGIN_ID__-0.1.0.runba --isolated-root $env:TEMP\runba-trial --yes
 ```
 
 `runba install` 是临时隔离根中的安装试验，不会出现在真实启动器或插件中心；正式使用请在桌面 Runba 插件中心“本地导入”生成的 `.runba`。真实宿主桥缺失时 CLI 会报 `host-bridge-unavailable`，不会默认使用静态参考桥。

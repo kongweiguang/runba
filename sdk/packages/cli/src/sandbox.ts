@@ -282,7 +282,7 @@ function dispatchSimulatedMethod(
   const args = call.args;
   switch (call.method) {
     case "app.info":
-      return { version: "1.0.0", platform: currentPlatformName() };
+      return { version: "0.1.0", platform: currentPlatformName() };
     case "platform.info":
       return {
         platform: currentPlatformName(),

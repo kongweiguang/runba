@@ -100,12 +100,12 @@ pub fn script_manifest_with_id(
         "schemaVersion": 1,
         "id": id,
         "name": "脚本测试插件",
-        "version": "1.0.0",
+        "version": "0.1.0",
         "description": "用于 P12 运行时隔离回归",
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "script",
         "entry": "dist/main.js",
@@ -120,12 +120,12 @@ pub fn nsh_manifest() -> Manifest {
         "schemaVersion": 1,
         "id": "com.example.nsh",
         "name": "NSH 即时测试",
-        "version": "1.0.0",
+        "version": "0.1.0",
         "description": "验证 nsh instantEntry 路由",
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "nsh",
         "entry": "dist/view.js",
@@ -154,12 +154,12 @@ pub fn action_manifest() -> Manifest {
         "schemaVersion": 1,
         "id": "com.example.actions",
         "name": "声明式动作测试",
-        "version": "1.0.0",
+        "version": "0.1.0",
         "description": "验证 action 运行时不启动脚本进程",
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "action",
         "commands": [
@@ -346,7 +346,7 @@ impl HostCallHandler for FakeHost {
         let mut result = BTreeMap::new();
         match call.method {
             HostMethod::AppInfo => {
-                result.insert("version".to_owned(), Value::String("1.0.0".to_owned()));
+                result.insert("version".to_owned(), Value::String("0.1.0".to_owned()));
                 result.insert("platform".to_owned(), Value::String("windows".to_owned()));
                 Ok(result)
             }

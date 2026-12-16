@@ -2,7 +2,7 @@
 
 [package]
 name = "runba-plugin-manager"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.100.0"
 publish = false

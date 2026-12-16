@@ -115,9 +115,9 @@ function New-SyntheticRelease([string]$CaseDir, [switch]$InstallerOnly) {
     $dist = Join-Path $CaseDir 'dist'
     $payload = Join-Path $CaseDir 'payload'
     New-Item -ItemType Directory -Path $dist, $payload -Force | Out-Null
-    $setupName = 'Runba-1.0.0-windows-x64-setup.exe'
-    $zipName = 'Runba-1.0.0-windows-x64-portable.zip'
-    $manifestName = 'Runba-1.0.0-windows-x64-manifest.json'
+    $setupName = 'Runba-0.1.0-windows-x64-setup.exe'
+    $zipName = 'Runba-0.1.0-windows-x64-portable.zip'
+    $manifestName = 'Runba-0.1.0-windows-x64-manifest.json'
     $payloadData = [ordered]@{
         'runba.exe' = [System.Text.Encoding]::UTF8.GetBytes("RUNBA-TEST-PAYLOAD-EXE-$CaseDir")
         'runba-script-worker.exe' = [System.Text.Encoding]::UTF8.GetBytes("RUNBA-TEST-PAYLOAD-WORKER-$CaseDir")
@@ -183,13 +183,13 @@ function New-SyntheticRelease([string]$CaseDir, [switch]$InstallerOnly) {
     $manifest = [ordered]@{
         schemaVersion = 1
         product = 'Runba'
-        version = '1.0.0'
+        version = '0.1.0'
         arch = 'x64'
         generatedAtUtc = '2026-12-15T00:00:00.000Z'
         generator = 'packaging/windows/package.ps1'
         installerTool = 'Inno Setup 6'
         binaryVersionVerified = $true
-        reportedBinaryVersion = '1.0.0'
+        reportedBinaryVersion = '0.1.0'
         binaries = $binaries
         inputSignatureStatus = $inputSigs
         artifacts = $artifacts
@@ -406,7 +406,7 @@ try {
         $case2 = New-SyntheticRelease (Join-Path $script:TempRoot 'positive-p24x2-refresh')
         $refreshScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'release\windows-refresh-hashes.ps1'
         if (-not (Test-Path -LiteralPath $refreshScript -PathType Leaf)) { throw "P24x2 接口脚本不存在：$refreshScript" }
-        $refresh = Invoke-PwshScript -ScriptPath $refreshScript -Arguments @('-ArtifactsDir', $case2.dist, '-Version', '1.0.0', '-Arch', 'x64') -TimeoutMs 60000
+        $refresh = Invoke-PwshScript -ScriptPath $refreshScript -Arguments @('-ArtifactsDir', $case2.dist, '-Version', '0.1.0', '-Arch', 'x64') -TimeoutMs 60000
         $manifestAfterRefresh = Get-Content -LiteralPath $case2.manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $refreshStateOk = ($refresh.exitCode -eq 0) -and ([string]$manifestAfterRefresh.artifacts.setup.sha256 -eq $case2.signedSetupSha) -and ($manifestAfterRefresh.signing.performed -eq $false)
         $seal2 = Invoke-SigningGate $case2 -Seal
@@ -424,7 +424,7 @@ try {
     try {
         $caseF = New-SyntheticRelease (Join-Path $script:TempRoot 'positive-formal-installer-only') -InstallerOnly
         $refreshScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'release\windows-refresh-hashes.ps1'
-        $refreshF = Invoke-PwshScript -ScriptPath $refreshScript -Arguments @('-ArtifactsDir', $caseF.dist, '-Version', '1.0.0', '-Arch', 'x64') -TimeoutMs 60000
+        $refreshF = Invoke-PwshScript -ScriptPath $refreshScript -Arguments @('-ArtifactsDir', $caseF.dist, '-Version', '0.1.0', '-Arch', 'x64') -TimeoutMs 60000
         $manifestF = Get-Content -LiteralPath $caseF.manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $noPortableProp = ($null -eq $manifestF.artifacts.PSObject.Properties['portableZip'])
         $sumLinesF = @(Get-Content -LiteralPath $caseF.sumsPath -Encoding UTF8 | Where-Object { $_.Trim() -ne '' })

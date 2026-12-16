@@ -48,7 +48,7 @@ impl TestEnv {
         }
     }
 
-    /// 默认配置：当前平台、宿主 1.0.0、预置六款官方保留 ID。
+    /// 默认配置：当前平台、宿主 0.1.0、预置六款官方保留 ID。
     pub fn config(&self) -> ManagerConfig {
         ManagerConfig::default()
     }
@@ -205,7 +205,7 @@ pub fn script_manifest(id: &str, version: &str, permissions: &[&str]) -> Vec<u8>
         "author": "Runba Test",
         "license": "MIT",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "script",
         "entry": "dist/main.js",
@@ -236,7 +236,7 @@ pub fn nsh_manifest(id: &str, version: &str, permissions: &[&str]) -> Vec<u8> {
         "license": "MIT",
         "icon": "icon.png",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "nsh",
         "entry": "dist/view.js",
@@ -272,7 +272,7 @@ pub fn official_calculator_manifest(version: &str) -> Vec<u8> {
         "license": "MIT",
         "icon": "icon.png",
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": "nsh",
         "entry": "dist/view.js",
@@ -590,7 +590,7 @@ pub fn catalog_version(
     let mut value = serde_json::json!({
         "version": version,
         "apiVersion": 1,
-        "minHostVersion": "1.0.0",
+        "minHostVersion": "0.1.0",
         "platforms": ["windows", "macos", "linux"],
         "runtime": runtime,
         "download": {

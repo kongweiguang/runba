@@ -350,8 +350,8 @@ function Invoke-PreviewTests {
     $builtManifest = Read-PreviewJson (Join-Path $trialRoot 'preview-manifest.json')
     $manifestEntry = $builtManifest.sourceArtifacts
     Add-PreviewCheck 'source_artifacts_reused_by_current_checksums' (
-        ([string]$manifestEntry.windowsPortableZip.sha256 -eq (Get-Sha256Hex (Join-Path $script:RepoRoot 'dist\windows-x64\Runba-1.0.0-windows-x64-portable.zip'))) -and
-        ([string]$manifestEntry.offlineTestMarketZip.sha256 -eq (Get-Sha256Hex (Join-Path $script:RepoRoot 'dist\developer\runba-offline-test-market-1.0.0.zip')))
+        ([string]$manifestEntry.windowsPortableZip.sha256 -eq (Get-Sha256Hex (Join-Path $script:RepoRoot 'dist\windows-x64\Runba-0.1.0-windows-x64-portable.zip'))) -and
+        ([string]$manifestEntry.offlineTestMarketZip.sha256 -eq (Get-Sha256Hex (Join-Path $script:RepoRoot 'dist\developer\runba-offline-test-market-0.1.0.zip')))
     ) '预览清单记录当前适配产物摘要'
 
     # 1. 已有未知文件的输出目录不得被覆盖。
@@ -370,30 +370,30 @@ function Invoke-PreviewTests {
     # 2. 损坏输入：校验和不匹配、损坏 ZIP、ZIP 路径穿越、测试市场路径越界均拒绝且不产出目录。
     $badWinSums = Join-Path $script:TempRoot '损坏 校验和 Windows'
     [void](New-Item -ItemType Directory -Path $badWinSums -Force)
-    Write-PreviewUtf8 (Join-Path $badWinSums 'Runba-1.0.0-windows-x64-portable.zip') 'broken-zip'
-    Write-PreviewUtf8 (Join-Path $badWinSums 'SHA256SUMS.txt') (('0' * 64) + '  Runba-1.0.0-windows-x64-portable.zip' + [Environment]::NewLine)
+    Write-PreviewUtf8 (Join-Path $badWinSums 'Runba-0.1.0-windows-x64-portable.zip') 'broken-zip'
+    Write-PreviewUtf8 (Join-Path $badWinSums 'SHA256SUMS.txt') (('0' * 64) + '  Runba-0.1.0-windows-x64-portable.zip' + [Environment]::NewLine)
     $badOut1 = Join-Path $script:TempRoot '不应创建 1'
     $resBadWin = Invoke-PrepareForTest $badOut1 $badWinSums
     Add-PreviewCheck 'corrupt_windows_sha256sums_rejected' ($resBadWin.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $badOut1) -and ($resBadWin.Stderr + $resBadWin.Stdout) -match 'SHA-256|校验和') "exit=$($resBadWin.ExitCode)"
 
     $badDev = Join-Path $script:TempRoot '损坏 校验和 Developer'
     [void](New-Item -ItemType Directory -Path $badDev -Force)
-    Write-PreviewUtf8 (Join-Path $badDev 'runba-offline-test-market-1.0.0.zip') 'broken-market'
-    Write-PreviewUtf8 (Join-Path $badDev 'SHA256SUMS') (('0' * 64) + '  runba-offline-test-market-1.0.0.zip' + [Environment]::NewLine)
+    Write-PreviewUtf8 (Join-Path $badDev 'runba-offline-test-market-0.1.0.zip') 'broken-market'
+    Write-PreviewUtf8 (Join-Path $badDev 'SHA256SUMS') (('0' * 64) + '  runba-offline-test-market-0.1.0.zip' + [Environment]::NewLine)
     $badOut2 = Join-Path $script:TempRoot '不应创建 2'
     $resBadDev = Invoke-PrepareForTest $badOut2 '' $badDev
     Add-PreviewCheck 'corrupt_developer_sha256sums_rejected' ($resBadDev.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $badOut2) -and ($resBadDev.Stderr + $resBadDev.Stdout) -match 'SHA-256|校验和') "exit=$($resBadDev.ExitCode)"
 
     $zipSlipWin = Join-Path $script:TempRoot '损坏 路径穿越 Windows'
     [void](New-Item -ItemType Directory -Path $zipSlipWin -Force)
-    $syntheticZip = Join-Path $zipSlipWin 'Runba-1.0.0-windows-x64-portable.zip'
+    $syntheticZip = Join-Path $zipSlipWin 'Runba-0.1.0-windows-x64-portable.zip'
     New-PreviewSyntheticPortableZip $syntheticZip '../escape-portable.txt'
-    $winManifestText = [System.IO.File]::ReadAllText((Join-Path $script:RepoRoot 'dist\windows-x64\Runba-1.0.0-windows-x64-manifest.json'), [System.Text.Encoding]::UTF8)
+    $winManifestText = [System.IO.File]::ReadAllText((Join-Path $script:RepoRoot 'dist\windows-x64\Runba-0.1.0-windows-x64-manifest.json'), [System.Text.Encoding]::UTF8)
     $winManifestObj = $winManifestText | ConvertFrom-Json -Depth 30
     $winManifestObj.artifacts.portableZip.sha256 = Get-Sha256Hex $syntheticZip
     $winManifestObj.artifacts.portableZip.size = (Get-Item -LiteralPath $syntheticZip -Force).Length
-    Write-PreviewUtf8 (Join-Path $zipSlipWin 'Runba-1.0.0-windows-x64-manifest.json') (($winManifestObj | ConvertTo-Json -Depth 30) + [Environment]::NewLine)
-    Write-PreviewUtf8 (Join-Path $zipSlipWin 'SHA256SUMS.txt') ((Get-Sha256Hex $syntheticZip) + '  Runba-1.0.0-windows-x64-portable.zip' + [Environment]::NewLine)
+    Write-PreviewUtf8 (Join-Path $zipSlipWin 'Runba-0.1.0-windows-x64-manifest.json') (($winManifestObj | ConvertTo-Json -Depth 30) + [Environment]::NewLine)
+    Write-PreviewUtf8 (Join-Path $zipSlipWin 'SHA256SUMS.txt') ((Get-Sha256Hex $syntheticZip) + '  Runba-0.1.0-windows-x64-portable.zip' + [Environment]::NewLine)
     $badOut3 = Join-Path $script:TempRoot '不应创建 3'
     $resZipSlip = Invoke-PrepareForTest $badOut3 $zipSlipWin
     $escapedPortable = Join-Path $script:TempRoot 'escape-portable.txt'
@@ -404,9 +404,9 @@ function Invoke-PreviewTests {
 
     $zipSlipMarket = Join-Path $script:TempRoot '损坏 路径穿越 Market'
     [void](New-Item -ItemType Directory -Path $zipSlipMarket -Force)
-    $marketZipName = 'runba-offline-test-market-1.0.0.zip'
+    $marketZipName = 'runba-offline-test-market-0.1.0.zip'
     $maliciousMarketZip = Join-Path $zipSlipMarket $marketZipName
-    New-PreviewZipWithExtraEntry (Join-Path $script:RepoRoot ('dist\developer\' + $marketZipName)) $maliciousMarketZip 'runba-offline-test-market-1.0.0/../escape-market.txt' 'escape'
+    New-PreviewZipWithExtraEntry (Join-Path $script:RepoRoot ('dist\developer\' + $marketZipName)) $maliciousMarketZip 'runba-offline-test-market-0.1.0/../escape-market.txt' 'escape'
     $marketHash = Get-Sha256Hex $maliciousMarketZip
     $marketSize = (Get-Item -LiteralPath $maliciousMarketZip -Force).Length
     $devManifestObj = [System.IO.File]::ReadAllText((Join-Path $script:RepoRoot 'dist\developer\MANIFEST.json'), [System.Text.Encoding]::UTF8) | ConvertFrom-Json -Depth 40
@@ -499,7 +499,7 @@ function Invoke-PreviewTests {
     # 4. 隐藏启动：验证独立 profile/Test 隔离布局、无预装、无正式目录写入。
     $hostLogs = New-PreviewLogPair 'host1'
     $hostProc = Start-PreviewChild $script:CmdExe @('/d', '/c', 'Runba-Preview.cmd --hidden') $trialRoot $hostLogs.Stdout $hostLogs.Stderr $script:ChildEnv
-    $statusHidden = Wait-PreviewStatus $trialRoot { param($s) $s.running -eq $true -and $s.profile -eq 'runba-preview' -and $s.version -eq '1.0.0' } 35 '首次隐藏启动'
+    $statusHidden = Wait-PreviewStatus $trialRoot { param($s) $s.running -eq $true -and $s.profile -eq 'runba-preview' -and $s.version -eq '0.1.0' } 35 '首次隐藏启动'
     Add-PreviewCheck 'hidden_launch_status_isolated_profile' (
         $statusHidden.running -eq $true -and $statusHidden.profile -eq 'runba-preview' -and
         $statusHidden.visible -eq $false -and $statusHidden.shortcut.state -eq 'active'

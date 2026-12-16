@@ -239,7 +239,7 @@ export function formatScaffoldSummary(result: ScaffoldResult): string[] {
     "  runba test",
     "  runba dev" + (result.template === "action" ? " --command copy" : result.template === "script" ? ' --command count --input "你好"' : " --command panel"),
     "  runba pack",
-    "  runba inspect dist/" + `${result.pluginId}-1.0.0.runba`,
+    "  runba inspect dist/" + `${result.pluginId}-0.1.0.runba`,
     "  runba install . --isolated-root $env:TEMP\\runba-trial --yes    # 需先构建真实 runba-plugin-host；只写临时隔离根，正式使用请在插件中心本地导入",
     "  提示：本地未发布时，可在仓库的 sdk/packages/cli 执行 npm run build && npm link 提供 runba 命令；隔离安装不是插件中心正式导入。",
   ];

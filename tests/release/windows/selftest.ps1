@@ -227,7 +227,7 @@ try {
     Add-SelfCheck -Name 'safe_zip_extraction' -Pass ($badRejected -and $backslashRejected -and $goodHashOk) -Detail "traversalRejected=$badRejected backslashRejected=$backslashRejected goodExtractedHash=$goodHashOk badDetail=$badDetail"
 
     # 4. 测试市场真实 ZIP 布局校验（只读取 dist/developer，不运行成品）。
-    $marketZip = Join-Path $repo 'dist\developer\runba-offline-test-market-1.0.0.zip'
+    $marketZip = Join-Path $repo 'dist\developer\runba-offline-test-market-0.1.0.zip'
     $marketOk = $false
     $marketDetail = ''
     if (Test-Path -LiteralPath $marketZip -PathType Leaf) {

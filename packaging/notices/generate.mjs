@@ -800,7 +800,7 @@ function packagingInventory(upstream, dist, kitEntries, marketEntries) {
     classification: "unclear（模板/示例图标来源未声明）",
     role: `${kitIcons.length} 个套件模板/示例图标`,
     files: kitIcons.map((entry) => ({ name: entry.name, size: entry.size, sha256: entry.sha256 })),
-    distributedIn: "dist/developer/runba-developer-kit-1.0.0.zip",
+    distributedIn: "dist/developer/runba-developer-kit-0.1.0.zip",
     license: "未找到单独图标许可或来源声明",
   });
   const marketEntriesInfo = marketEntries.map((entry) => ({ name: entry.name, size: entry.size, sha256: entry.sha256 }));
@@ -809,7 +809,7 @@ function packagingInventory(upstream, dist, kitEntries, marketEntries) {
     classification: "project + official plugin packages",
     role: "离线测试市场 ZIP 内 catalog.json、catalog.json.minisig、public-key.txt（公开测试密钥）、expected.json、README.md、test-market.json 与六包",
     files: marketEntriesInfo,
-    distributedIn: "dist/developer/runba-offline-test-market-1.0.0.zip",
+    distributedIn: "dist/developer/runba-offline-test-market-0.1.0.zip",
     license: "测试签名/目录由项目生成；六包许可见插件章节；主仓项目许可未声明",
   });
   return { resources };
@@ -845,7 +845,7 @@ function sdkInventory(upstream, kitEntries, marketEntries, dist) {
     ["@runba/cli", "sdk/packages/cli/package.json", ["sdk/packages/cli/"]],
     ["create-runba-plugin", "sdk/packages/create-runba-plugin/package.json", ["sdk/packages/create-runba-plugin/"]],
   ];
-  const kitPrefix = "runba-developer-kit-1.0.0/";
+  const kitPrefix = "runba-developer-kit-0.1.0/";
   const packages = packageDefs.map(([name, manifestFile, prefixes]) => {
     const pkg = readJson(path.join(REPO_ROOT, ...manifestFile.split("/")));
     const prefixList = prefixes.map((prefix) => `${kitPrefix}${prefix}`);
@@ -867,8 +867,8 @@ function sdkInventory(upstream, kitEntries, marketEntries, dist) {
     packages,
     npmDevDependencies: npmDeps,
     developerKit: {
-      archive: "dist/developer/runba-developer-kit-1.0.0.zip",
-      sha256: dist.files.find((f) => f.name === "runba-developer-kit-1.0.0.zip")?.sha256 ?? null,
+      archive: "dist/developer/runba-developer-kit-0.1.0.zip",
+      sha256: dist.files.find((f) => f.name === "runba-developer-kit-0.1.0.zip")?.sha256 ?? null,
       entries: kitEntries.length,
       nodeModulesEntries: kitEntryNames.filter((name) => /(^|\/)node_modules(\/|$)/u.test(name)),
       licenseEntries: kitEntryNames.filter((name) => /(^|\/)(licen[cs]e|copying|notice)(\.|$)/iu.test(name)),
@@ -877,8 +877,8 @@ function sdkInventory(upstream, kitEntries, marketEntries, dist) {
       examples: ["note-panel", "quick-links", "word-count"],
     },
     offlineTestMarket: {
-      archive: "dist/developer/runba-offline-test-market-1.0.0.zip",
-      sha256: dist.files.find((f) => f.name === "runba-offline-test-market-1.0.0.zip")?.sha256 ?? null,
+      archive: "dist/developer/runba-offline-test-market-0.1.0.zip",
+      sha256: dist.files.find((f) => f.name === "runba-offline-test-market-0.1.0.zip")?.sha256 ?? null,
       entries: marketEntries.length,
       metadata: marketMetadata
         ? {
@@ -1014,8 +1014,8 @@ function distInventory() {
   const details = {};
   const windowsDir = path.join(DIST_ROOT, "windows-x64");
   if (fs.existsSync(windowsDir)) {
-    const manifestPath = path.join(windowsDir, "Runba-1.0.0-windows-x64-manifest.json");
-    const zipPath = path.join(windowsDir, "Runba-1.0.0-windows-x64-portable.zip");
+    const manifestPath = path.join(windowsDir, "Runba-0.1.0-windows-x64-manifest.json");
+    const zipPath = path.join(windowsDir, "Runba-0.1.0-windows-x64-portable.zip");
     details.windows = {
       manifest: fs.existsSync(manifestPath) ? readJson(manifestPath) : null,
       portableEntries: fs.existsSync(zipPath)
@@ -1025,21 +1025,21 @@ function distInventory() {
   }
   const linuxDir = path.join(DIST_ROOT, "linux-x64");
   if (fs.existsSync(linuxDir)) {
-    const debPath = path.join(linuxDir, "Runba-1.0.0-linux-x64.deb");
+    const debPath = path.join(linuxDir, "Runba-0.1.0-linux-x64.deb");
     details.linux = {
       deb: fs.existsSync(debPath) ? debDetails(debPath) : null,
-      appImage: fs.existsSync(path.join(linuxDir, "Runba-1.0.0-linux-x64.AppImage"))
-        ? { name: "Runba-1.0.0-linux-x64.AppImage", ...fileInfo(path.join(linuxDir, "Runba-1.0.0-linux-x64.AppImage")) }
+      appImage: fs.existsSync(path.join(linuxDir, "Runba-0.1.0-linux-x64.AppImage"))
+        ? { name: "Runba-0.1.0-linux-x64.AppImage", ...fileInfo(path.join(linuxDir, "Runba-0.1.0-linux-x64.AppImage")) }
         : null,
     };
   }
   const developerDir = path.join(DIST_ROOT, "developer");
   let kitEntries = [];
   let marketEntries = [];
-  if (fs.existsSync(path.join(developerDir, "runba-developer-kit-1.0.0.zip"))) {
-    kitEntries = zipEntries(path.join(developerDir, "runba-developer-kit-1.0.0.zip"));
-    marketEntries = fs.existsSync(path.join(developerDir, "runba-offline-test-market-1.0.0.zip"))
-      ? zipEntries(path.join(developerDir, "runba-offline-test-market-1.0.0.zip"))
+  if (fs.existsSync(path.join(developerDir, "runba-developer-kit-0.1.0.zip"))) {
+    kitEntries = zipEntries(path.join(developerDir, "runba-developer-kit-0.1.0.zip"));
+    marketEntries = fs.existsSync(path.join(developerDir, "runba-offline-test-market-0.1.0.zip"))
+      ? zipEntries(path.join(developerDir, "runba-offline-test-market-0.1.0.zip"))
       : [];
   }
   return {

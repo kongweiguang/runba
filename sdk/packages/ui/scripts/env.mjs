@@ -97,7 +97,7 @@ export function writeConsumerManifest(dir, name, id) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(
     path.join(dir, "nsh.json"),
-    `${JSON.stringify({ name, id, version: "1.0.0", build: 1 }, null, 2)}\n`,
+    `${JSON.stringify({ name, id, version: "0.1.0", build: 1 }, null, 2)}\n`,
     "utf8",
   );
 }

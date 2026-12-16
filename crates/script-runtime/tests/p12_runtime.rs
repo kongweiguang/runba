@@ -243,7 +243,7 @@ globalThis.runbaMain = async function (request) {
         .expect("宿主调用请求返回");
     assert_eq!(
         output_text(&assert_ok_output(&host_request, &host_outcome.response)),
-        "1.0.0|windows|x86_64|zh-hans,en"
+        "0.1.0|windows|x86_64|zh-hans,en"
     );
     let calls = host.calls();
     assert_eq!(calls.len(), 2);

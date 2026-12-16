@@ -19,10 +19,11 @@ use runba_plugin_manager::{
 #[test]
 fn preflight_install_persists_permissions_and_runtime_descriptor() {
     let env = TestEnv::new("p11-install");
+    assert_eq!(env.config().host_version, "0.1.0");
     let manager = env.manager();
     let package = nsh_package(
         "com.example.demo",
-        "1.0.0",
+        "0.1.0",
         &[
             "storage",
             "clipboard.write",
@@ -30,15 +31,16 @@ fn preflight_install_persists_permissions_and_runtime_descriptor() {
             "network:api.example.com",
         ],
     );
-    let path = env.write_package("demo-1.0.0.runba", &package);
+    let path = env.write_package("demo-0.1.0.runba", &package);
 
     let report = manager
         .preflight(PackageSource::local(&path))
         .expect("预检成功");
     assert_eq!(report.manifest.id.as_str(), "com.example.demo");
+    assert_eq!(report.manifest.min_host_version.as_str(), "0.1.0");
     assert_eq!(report.source.kind, SourceKind::Local);
     assert!(!report.source.official);
-    assert_eq!(report.source.origin, "demo-1.0.0.runba");
+    assert_eq!(report.source.origin, "demo-0.1.0.runba");
     assert_eq!(report.package.sha256, sha256_bytes(&package));
     assert_eq!(report.package.size, package.len() as u64);
     assert_eq!(report.package.file_count, 6);
@@ -100,7 +102,7 @@ fn preflight_install_persists_permissions_and_runtime_descriptor() {
         .confirm_install(&report.preflight_id, &approval)
         .expect("确认安装成功");
     assert_eq!(receipt.plugin_id, "com.example.demo");
-    assert_eq!(receipt.version, "1.0.0");
+    assert_eq!(receipt.version, "0.1.0");
     assert_eq!(receipt.previous_version, None);
     assert_eq!(receipt.state, PluginState::Active);
     assert!(receipt.health_checked);
@@ -198,7 +200,7 @@ fn preflight_install_persists_permissions_and_runtime_descriptor() {
         .get_plugin("com.example.demo")
         .expect("读取已安装插件");
     assert_eq!(details.summary.state, PluginState::Active);
-    assert_eq!(details.summary.version, "1.0.0");
+    assert_eq!(details.summary.version, "0.1.0");
     assert!(details.summary.last_failure.is_none());
     assert!(reopened.has_permission("com.example.demo", "clipboard.read"));
     assert!(reopened.has_permission("com.example.demo", "storage"));
@@ -335,7 +337,7 @@ fn preflight_enforces_manifest_entries_platform_and_host_version() {
     let mut manifest_value: serde_json::Value =
         serde_json::from_slice(&script_manifest("com.example.future", "1.0.0", &[]))
             .expect("解析清单");
-    manifest_value["minHostVersion"] = serde_json::Value::String("2.0.0".to_owned());
+    manifest_value["minHostVersion"] = serde_json::Value::String("0.1.1".to_owned());
     let manifest = serde_json::to_vec(&manifest_value).expect("序列化");
     let future_pkg = build_zip(&[
         ZipEntry::File("plugin.json", &manifest),

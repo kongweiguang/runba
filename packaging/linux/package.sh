@@ -92,7 +92,7 @@ parse_arguments() {
   [ -n "$OUT_DIR" ] || usage_error "OutDir 不能是根目录"
   [ -d "$BIN_DIR" ] || die "BinDir 不存在或不是目录：$BIN_DIR"
   if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
-    usage_error "版本号格式不合法：$VERSION（示例 1.0.0）"
+    usage_error "版本号格式不合法：$VERSION（示例 0.1.0）"
   fi
   case "$ARCH" in
     x64)

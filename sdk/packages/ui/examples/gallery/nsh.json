@@ -1,7 +1,7 @@
 {
   "name": "runba-ui-gallery",
   "id": "dev.runba.ui.gallery",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "build": 1,
   "resolve": {
     "alias": {

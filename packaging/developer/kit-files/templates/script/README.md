@@ -20,7 +20,7 @@ runba test
 runba dev --command count --input "你好 Runba" --once
 runba dev --command count --input "秘密" --deny storage --once   # 权限模拟拒绝路径
 runba pack
-runba inspect dist/__PLUGIN_ID__-1.0.0.runba
+runba inspect dist/__PLUGIN_ID__-0.1.0.runba
 ```
 
 `runba install` 的隔离安装试验需要外部真实 `runba-plugin-host`（本套件不包含宿主桥）；正式使用请在桌面 Runba 插件中心“本地导入”生成的 `.runba`。

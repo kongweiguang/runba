@@ -72,7 +72,7 @@ usage() {
   BinDir  已编译 Release 二进制的绝对目录，必须包含普通可执行文件且非符号链接：
           runba、runba-script-worker、runba-plugin-host
   OutDir  绝对输出目录；不存在时在 macOS 上创建，中间文件只写其隐藏暂存目录
-  version 纯数字 X.Y.Z（例如 1.0.0），同时写入 Info.plist 与产物文件名
+  version 纯数字 X.Y.Z（例如 0.1.0），同时写入 Info.plist 与产物文件名
   arch    arm64 或 x64（x64 对应 Mach-O x86_64）
 
 输出（仅全部门禁通过后写出）:
@@ -148,11 +148,11 @@ log() {
 validate_version() {
 	case "$VERSION" in
 		''|*[!0-9.]*)
-			usage_error "版本必须是纯数字 X.Y.Z（例如 1.0.0），当前：$VERSION"
+			usage_error "版本必须是纯数字 X.Y.Z（例如 0.1.0），当前：$VERSION"
 			;;
 	esac
 	if ! printf '%s\n' "$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
-		usage_error "版本必须是纯数字 X.Y.Z（例如 1.0.0），当前：$VERSION"
+		usage_error "版本必须是纯数字 X.Y.Z（例如 0.1.0），当前：$VERSION"
 	fi
 }
 

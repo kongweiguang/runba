@@ -79,7 +79,7 @@ test("隔离参考桥安装 script 到临时根，更新保留数据并展示权
     assert.equal(firstReport.hostBridgeKind, "reference");
     assert.match(firstReport.hostBridge, /test-only/);
     assert.equal(firstReport.receipt.plugin_id, "dev.example.test-script");
-    assert.equal(firstReport.receipt.version, "1.0.0");
+    assert.equal(firstReport.receipt.version, "0.1.0");
     assert.equal(firstReport.receipt.state, "active");
     assert.equal(firstReport.receipt.install_dir.startsWith(iso), true);
     assert.equal(firstReport.receipt.data_dir.startsWith(iso), true);
@@ -119,7 +119,7 @@ test("隔离参考桥安装 script 到临时根，更新保留数据并展示权
     assert.equal(second.code, 0, second.stderr);
     const secondReport = parseJsonOutput(second);
     assert.equal(secondReport.receipt.version, "1.1.0");
-    assert.equal(secondReport.receipt.previous_version, "1.0.0");
+    assert.equal(secondReport.receipt.previous_version, "0.1.0");
     assert.deepEqual(secondReport.preflight.permission_diff.added, ["clipboard.write"]);
     assert.deepEqual(secondReport.preflight.permission_diff.unchanged, ["storage"]);
     assert.deepEqual(secondReport.preflight.required_approval, ["storage", "clipboard.write"]);
@@ -273,7 +273,7 @@ test("隔离参考桥拒绝不完整权限确认并保持预检令牌", async ()
     send({ id: "3", action: "confirm", preflightId, approvedPermissions: ["storage"] });
     const accepted = await waitResponse(3);
     assert.equal(accepted.ok, true);
-    assert.equal(accepted.result.version, "1.0.0");
+    assert.equal(accepted.result.version, "0.1.0");
     child.stdin.end();
     await new Promise((resolvePromise) => child.once("exit", resolvePromise));
   } finally {

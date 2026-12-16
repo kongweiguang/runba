@@ -1,6 +1,6 @@
 <!-- @author kongweiguang -->
 
-# `@runba/sdk` 1.0.0
+# `@runba/sdk` 0.1.0
 
 Runba 插件公开 TypeScript SDK。它在 `@runba/contracts` 的 v1 生成类型和权限/宿主方法目录之上提供统一宿主调用、命令定义、上下文、资源、取消、敏感值、错误、生命周期与事件封装，可用于 `script`（QuickJS）与 `nsh`（TSX AppView）插件。
 

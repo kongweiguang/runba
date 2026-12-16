@@ -146,7 +146,7 @@ test("NSH createSDK 冻结 host.params，只经 runba.host 发送完整关联信
   const state = installNshState(async (_name, envelope) => {
     switch (envelope.method) {
       case "app.info":
-        return okResult(envelope, { version: "1.0.0", platform: "windows" });
+        return okResult(envelope, { version: "0.1.0", platform: "windows" });
       case "storage.get":
         return okResult(envelope, { value: "saved" });
       case "storage.set":
@@ -175,7 +175,7 @@ test("NSH createSDK 冻结 host.params，只经 runba.host 发送完整关联信
   state.params.generation = 99;
 
   const info = await sdk.host.call("app.info");
-  assert.deepEqual(info, { version: "1.0.0", platform: "windows" });
+  assert.deepEqual(info, { version: "0.1.0", platform: "windows" });
   const first = state.calls.at(-1);
   assert.equal(first.name, "runba.host");
   assert.equal(first.options, undefined);
@@ -365,10 +365,10 @@ test("NSH 主题/剪贴板订阅按实例、代次和订阅 ID 过滤，销毁�
       case "app.info":
         if (holdCall) {
           return await new Promise((resolve) => {
-            holdResolve = () => resolve(okResult(envelope, { version: "1.0.0", platform: "windows" }));
+            holdResolve = () => resolve(okResult(envelope, { version: "0.1.0", platform: "windows" }));
           });
         }
-        return okResult(envelope, { version: "1.0.0", platform: "windows" });
+        return okResult(envelope, { version: "0.1.0", platform: "windows" });
       default:
         return okResult(envelope, {});
     }

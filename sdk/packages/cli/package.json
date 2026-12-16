@@ -1,6 +1,6 @@
 {
   "name": "@runba/cli",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Runba 插件开发 CLI：dev 热重载、check、test、pack、inspect 与经宿主预检确认的隔离安装",
   "type": "module",
   "main": "./dist/index.js",

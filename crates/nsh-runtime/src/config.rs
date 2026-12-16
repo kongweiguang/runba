@@ -117,6 +117,7 @@ pub struct NshRuntimeConfig {
 
 impl Default for NshRuntimeConfig {
     /// 默认隐藏保留 5 分钟、最多 8 个隐藏实例、连续 2 次致命错误进入安全模式。
+    /// 独立运行时沿用工作区版本，让 app.info 与插件安装预检保持一致。
     fn default() -> Self {
         Self {
             vm: NshVmConfig::default(),
@@ -124,7 +125,7 @@ impl Default for NshRuntimeConfig {
             max_hidden_instances: 8,
             max_bundle_bytes: 8 * 1024 * 1024,
             safe_mode_threshold: 2,
-            host_version: "1.0.0".to_owned(),
+            host_version: env!("CARGO_PKG_VERSION").to_owned(),
             locales: vec!["zh-Hans".to_owned(), "en".to_owned()],
             fallback_to_last_good: true,
         }
